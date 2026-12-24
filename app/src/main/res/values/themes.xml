@@ -1,0 +1,258 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Base application theme. -->
+    <style name="Base.Theme.MTBrowser" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- Primary colors -->
+        <item name="colorPrimary">@color/mt_primary</item>
+        <item name="colorPrimaryContainer">@color/mt_primary_container</item>
+        <item name="colorOnPrimary">@color/mt_on_primary</item>
+        <item name="colorOnPrimaryContainer">@color/mt_on_primary_container</item>
+
+        <!-- Secondary colors -->
+        <item name="colorSecondary">@color/mt_secondary</item>
+        <item name="colorOnSecondary">@color/mt_on_secondary</item>
+
+        <!-- Surface colors -->
+        <item name="colorSurface">@color/mt_surface</item>
+        <item name="colorSurfaceVariant">@color/mt_surface_variant</item>
+        <item name="colorSurfaceContainer">@color/mt_surface_container</item>
+        <item name="colorSurfaceContainerHigh">@color/mt_surface_container_high</item>
+        <item name="colorOnSurface">@color/mt_on_surface</item>
+        <item name="colorOnSurfaceVariant">@color/mt_on_surface_variant</item>
+
+        <!-- Outline -->
+        <item name="colorOutline">@color/mt_outline</item>
+        <item name="colorOutlineVariant">@color/mt_outline_variant</item>
+
+        <!-- Error -->
+        <item name="colorError">@color/mt_error</item>
+        <item name="colorErrorContainer">@color/mt_error_container</item>
+        <item name="colorOnError">@color/mt_on_error</item>
+        <item name="colorOnErrorContainer">@color/mt_on_error_container</item>
+
+        <!-- Background -->
+        <item name="android:colorBackground">@color/mt_surface</item>
+
+        <!-- Window -->
+        <!-- Window -->
+        <item name="android:windowBackground">@color/mt_surface</item>
+        <item name="android:statusBarColor">@color/mt_surface</item>
+        <item name="android:navigationBarColor">@color/mt_surface</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">true</item>
+        <item name="android:enforceStatusBarContrast" tools:targetApi="q">false</item>
+        <item name="android:enforceNavigationBarContrast" tools:targetApi="q">false</item>
+
+        <!-- Shapes -->
+        <item name="shapeAppearanceCornerSmall">@style/ShapeAppearance.MTBrowser.Small</item>
+        <item name="shapeAppearanceCornerMedium">@style/ShapeAppearance.MTBrowser.Medium</item>
+        <item name="shapeAppearanceCornerLarge">@style/ShapeAppearance.MTBrowser.Large</item>
+
+        <!-- Elevation overlays -->
+        <item name="elevationOverlayEnabled">true</item>
+
+        <!-- Typography -->
+        <item name="textAppearanceHeadlineLarge">@style/TextAppearance.MTBrowser.HeadlineLarge</item>
+        <item name="textAppearanceHeadlineMedium">@style/TextAppearance.MTBrowser.HeadlineMedium</item>
+        <item name="textAppearanceHeadlineSmall">@style/TextAppearance.MTBrowser.HeadlineSmall</item>
+        <item name="textAppearanceTitleLarge">@style/TextAppearance.MTBrowser.TitleLarge</item>
+        <item name="textAppearanceTitleMedium">@style/TextAppearance.MTBrowser.TitleMedium</item>
+        <item name="textAppearanceTitleSmall">@style/TextAppearance.MTBrowser.TitleSmall</item>
+        <item name="textAppearanceBodyLarge">@style/TextAppearance.MTBrowser.BodyLarge</item>
+        <item name="textAppearanceBodyMedium">@style/TextAppearance.MTBrowser.BodyMedium</item>
+        <item name="textAppearanceBodySmall">@style/TextAppearance.MTBrowser.BodySmall</item>
+        <item name="textAppearanceLabelLarge">@style/TextAppearance.MTBrowser.LabelLarge</item>
+        <item name="textAppearanceLabelMedium">@style/TextAppearance.MTBrowser.LabelMedium</item>
+        <item name="textAppearanceLabelSmall">@style/TextAppearance.MTBrowser.LabelSmall</item>
+        <item name="materialButtonStyle">@style/Widget.MTBrowser.Button</item>
+        <item name="textInputStyle">@style/Widget.MTBrowser.TextInputLayout</item>
+        <item name="switchStyle">@style/Widget.MTBrowser.Switch</item>
+        <item name="materialSwitchStyle">@style/Widget.MTBrowser.Switch</item>
+        <item name="linearProgressIndicatorStyle">@style/Widget.MTBrowser.ProgressBar</item>
+        <item name="circularProgressIndicatorStyle">@style/Widget.MTBrowser.CircularProgress</item>
+        <item name="alertDialogTheme">@style/ThemeOverlay.MTBrowser.Dialog</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.MTBrowser.Dialog</item>
+        <item name="bottomSheetDialogTheme">@style/Theme.MTBrowser.BottomSheetDialog</item>
+        <item name="colorControlHighlight">@color/mt_ripple</item>
+        <item name="android:colorControlHighlight">@color/mt_ripple</item>
+    </style>
+
+    <!-- Shape Appearances -->
+    <style name="ShapeAppearance.MTBrowser.Small" parent="ShapeAppearance.Material3.SmallComponent">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">8dp</item>
+    </style>
+
+    <style name="ShapeAppearance.MTBrowser.Medium" parent="ShapeAppearance.Material3.MediumComponent">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">16dp</item>
+    </style>
+
+    <style name="ShapeAppearance.MTBrowser.Large" parent="ShapeAppearance.Material3.LargeComponent">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">24dp</item>
+    </style>
+
+    <!-- Text Appearances -->
+    <style name="TextAppearance.MTBrowser.HeadlineLarge" parent="TextAppearance.Material3.HeadlineLarge">
+        <item name="android:textColor">@color/mt_on_surface</item>
+        <item name="fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="TextAppearance.MTBrowser.HeadlineMedium" parent="TextAppearance.Material3.HeadlineMedium">
+        <item name="android:textColor">@color/mt_on_surface</item>
+        <item name="fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="TextAppearance.MTBrowser.HeadlineSmall" parent="TextAppearance.Material3.HeadlineSmall">
+        <item name="android:textColor">@color/mt_on_surface</item>
+        <item name="fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="TextAppearance.MTBrowser.TitleLarge" parent="TextAppearance.Material3.TitleLarge">
+        <item name="android:textColor">@color/mt_on_surface</item>
+        <item name="fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="TextAppearance.MTBrowser.TitleMedium" parent="TextAppearance.Material3.TitleMedium">
+        <item name="android:textColor">@color/mt_on_surface</item>
+        <item name="fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="TextAppearance.MTBrowser.TitleSmall" parent="TextAppearance.Material3.TitleSmall">
+        <item name="android:textColor">@color/mt_on_surface</item>
+        <item name="fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="TextAppearance.MTBrowser.BodyLarge" parent="TextAppearance.Material3.BodyLarge">
+        <item name="android:textColor">@color/mt_on_surface</item>
+    </style>
+
+    <style name="TextAppearance.MTBrowser.BodyMedium" parent="TextAppearance.Material3.BodyMedium">
+        <item name="android:textColor">@color/mt_on_surface</item>
+    </style>
+
+    <style name="TextAppearance.MTBrowser.BodySmall" parent="TextAppearance.Material3.BodySmall">
+        <item name="android:textColor">@color/mt_on_surface_variant</item>
+    </style>
+
+    <style name="TextAppearance.MTBrowser.LabelLarge" parent="TextAppearance.Material3.LabelLarge">
+        <item name="android:textColor">@color/mt_on_surface</item>
+        <item name="fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="TextAppearance.MTBrowser.LabelMedium" parent="TextAppearance.Material3.LabelMedium">
+        <item name="android:textColor">@color/mt_on_surface</item>
+        <item name="fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="TextAppearance.MTBrowser.LabelSmall" parent="TextAppearance.Material3.LabelSmall">
+        <item name="android:textColor">@color/mt_on_surface_variant</item>
+        <item name="fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="Theme.MTBrowser" parent="Base.Theme.MTBrowser" />
+
+    <style name="BottomNavigationItem">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_height">match_parent</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:background">?attr/selectableItemBackgroundBorderless</item>
+        <item name="android:clickable">true</item>
+        <item name="android:focusable">true</item>
+    </style>
+
+    <style name="BottomNavigationIcon">
+        <item name="android:layout_width">@dimen/icon_md</item>
+        <item name="android:layout_height">@dimen/icon_md</item>
+        <item name="android:layout_gravity">center</item>
+        <item name="android:contentDescription">@null</item>
+        <item name="android:tint">?attr/colorOnSurfaceVariant</item>
+    </style>
+
+    <style name="BottomNavigationLabel">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginTop">2dp</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:gravity">center</item>
+        <item name="android:includeFontPadding">false</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:paddingStart">2dp</item>
+        <item name="android:paddingEnd">2dp</item>
+        <item name="android:textColor">?attr/colorOnSurfaceVariant</item>
+        <item name="android:textSize">12sp</item>
+    </style>
+
+    <style name="BottomNavigationIndicator">
+        <item name="android:layout_width">@dimen/nav_indicator_width</item>
+        <item name="android:layout_height">@dimen/nav_indicator_height</item>
+        <item name="android:layout_gravity">center</item>
+        <item name="android:background">@drawable/bg_nav_indicator</item>
+        <item name="android:visibility">gone</item>
+    </style>
+
+    <!-- Component styles (shared by light + night; colors resolve per-theme) -->
+    <style name="Widget.MTBrowser.Button" parent="Widget.Material3.Button">
+        <item name="android:minHeight">48dp</item>
+        <item name="cornerRadius">12dp</item>
+        <item name="android:textAllCaps">false</item>
+    </style>
+
+    <style name="Widget.MTBrowser.Button.Tonal" parent="Widget.Material3.Button.TonalButton">
+        <item name="android:minHeight">48dp</item>
+        <item name="cornerRadius">12dp</item>
+        <item name="android:textAllCaps">false</item>
+    </style>
+
+    <style name="Widget.MTBrowser.Button.Text" parent="Widget.Material3.Button.TextButton">
+        <item name="android:minHeight">48dp</item>
+        <item name="cornerRadius">12dp</item>
+        <item name="android:textAllCaps">false</item>
+    </style>
+
+    <style name="Widget.MTBrowser.TextInputLayout" parent="Widget.Material3.TextInputLayout.OutlinedBox">
+        <item name="boxCornerRadiusTopStart">12dp</item>
+        <item name="boxCornerRadiusTopEnd">12dp</item>
+        <item name="boxCornerRadiusBottomStart">12dp</item>
+        <item name="boxCornerRadiusBottomEnd">12dp</item>
+    </style>
+
+    <style name="Widget.MTBrowser.Switch" parent="Widget.Material3.CompoundButton.MaterialSwitch">
+        <item name="android:minHeight">48dp</item>
+    </style>
+
+    <style name="Widget.MTBrowser.ProgressBar" parent="Widget.Material3.LinearProgressIndicator">
+        <item name="trackCornerRadius">2dp</item>
+        <item name="trackThickness">3dp</item>
+    </style>
+
+    <style name="Widget.MTBrowser.CircularProgress" parent="Widget.Material3.CircularProgressIndicator">
+        <item name="indicatorSize">40dp</item>
+        <item name="trackThickness">4dp</item>
+    </style>
+
+    <style name="ShapeAppearance.MTBrowser.BottomSheet" parent="ShapeAppearance.Material3.LargeComponent">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSizeTopLeft">24dp</item>
+        <item name="cornerSizeTopRight">24dp</item>
+        <item name="cornerSizeBottomLeft">0dp</item>
+        <item name="cornerSizeBottomRight">0dp</item>
+    </style>
+
+    <style name="ThemeOverlay.MTBrowser.Dialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="colorSurfaceContainerHigh">?attr/colorSurface</item>
+        <item name="shapeAppearanceCornerLarge">@style/ShapeAppearance.MTBrowser.Large</item>
+    </style>
+
+    <style name="Theme.MTBrowser.BottomSheetDialog" parent="Theme.Material3.DayNight.BottomSheetDialog">
+        <item name="bottomSheetStyle">@style/Widget.MTBrowser.BottomSheet</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">true</item>
+    </style>
+
+    <style name="Widget.MTBrowser.BottomSheet" parent="Widget.Material3.BottomSheet.Modal">
+        <item name="shapeAppearance">@style/ShapeAppearance.MTBrowser.BottomSheet</item>
+        <item name="backgroundTint">?attr/colorSurface</item>
+    </style>
+</resources>

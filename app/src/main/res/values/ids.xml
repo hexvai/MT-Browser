@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="favicon_tag" type="id" />
+    <item name="menuNewTab" type="id" />
+    <item name="menuBack" type="id" />
+    <item name="menuForward" type="id" />
+    <item name="menuIncognito" type="id" />
+    <item name="menuBlockAds" type="id" />
+    <item name="menuDisableAdblocker" type="id" />
+    <item name="menuMediaSniffer" type="id" />
+    <item name="menuPageResources" type="id" />
+    <item name="menuDownloads" type="id" />
+    <item name="menuDesktopSite" type="id" />
+    <item name="menuFilterList" type="id" />
+    <item name="menuHistory" type="id" />
+    <item name="menuClearCookie" type="id" />
+    <item name="menuExit" type="id" />
+</resources>

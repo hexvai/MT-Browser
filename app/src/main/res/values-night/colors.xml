@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark browser palette (used in night mode) -->
+    <color name="mt_primary">#8FBBFF</color>
+    <color name="mt_primary_light">#B3D2FF</color>
+    <color name="mt_primary_dark">#5B9BFF</color>
+    <color name="mt_primary_container">#10264B</color>
+    <color name="mt_on_primary">#06294F</color>
+    <color name="mt_on_primary_container">#D8E8FF</color>
+
+    <!-- Secondary / Accent -->
+    <color name="mt_secondary">#00C8FF</color>
+    <color name="mt_secondary_light">#65DEFF</color>
+    <color name="mt_on_secondary">#000000</color>
+
+    <!-- Surface / Background - fully clean dark -->
+    <color name="mt_surface">#03040A</color>
+    <color name="mt_surface_variant">#0B1020</color>
+    <color name="mt_surface_container">#0C1222</color>
+    <color name="mt_surface_container_high">#111A2D</color>
+    <color name="mt_on_surface">#F5F8FF</color>
+    <color name="mt_on_surface_variant">#A5B0C4</color>
+
+    <!-- Outline / Borders - Minimal -->
+    <color name="mt_outline">#33405A</color>
+    <color name="mt_outline_variant">#1C2941</color>
+
+    <!-- Error -->
+    <color name="mt_error">#FFB4AB</color>
+    <color name="mt_error_container">#93000A</color>
+    <color name="mt_on_error">#690005</color>
+    <color name="mt_on_error_container">#FFDAD6</color>
+
+    <!-- Status -->
+    <color name="mt_success">#4ADE80</color>
+    <color name="mt_warning">#FBBF24</color>
+    <color name="mt_incognito">#7C4DFF</color>
+
+    <!-- Gradients -->
+    <color name="mt_gradient_start">#5B9BFF</color>
+    <color name="mt_gradient_end">#00C8FF</color>
+
+    <!-- Shadows -->
+    <color name="mt_shadow">#99000000</color>
+
+    <!-- Dividers - Minimal -->
+    <color name="mt_divider">#1C2941</color>
+
+    <!-- Legacy support -->
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+
+    <color name="mt_pill_bg">#0B1020</color>
+    <color name="mt_pill_stroke">#26344F</color>
+
+    <!-- Always-light colors for the branded (always dark) home hero -->
+    <color name="mt_hero_on">#F5F8FF</color>
+    <color name="mt_hero_on_variant">#C6D4EC</color>
+    <color name="mt_hero_icon_bg">#33FFFFFF</color>
+    <color name="mt_hero_icon_stroke">#4DFFFFFF</color>
+    <color name="mt_ripple">#338FBBFF</color>
+</resources>

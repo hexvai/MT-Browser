@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Spacing scale: use these everywhere on the main screen. -->
+    <dimen name="space_4">4dp</dimen>
+    <dimen name="space_8">8dp</dimen>
+    <dimen name="space_12">12dp</dimen>
+    <dimen name="space_16">16dp</dimen>
+    <dimen name="space_24">24dp</dimen>
+    <dimen name="space_32">32dp</dimen>
+
+    <!-- Shared shape + touch sizes. -->
+    <dimen name="radius_default">12dp</dimen>
+    <dimen name="touch_target">48dp</dimen>
+
+    <!-- Main browser chrome. -->
+    <dimen name="top_bar_height">56dp</dimen>
+    <dimen name="address_bar_height">48dp</dimen>
+    <dimen name="search_bar_height">56dp</dimen>
+    <dimen name="tab_count_size">28dp</dimen>
+    <dimen name="home_logo_size">88dp</dimen>
+    <dimen name="floating_media_size">56dp</dimen>
+    <dimen name="floating_media_margin_bottom">88dp</dimen>
+
+    <!-- Bottom navigation. -->
+    <dimen name="bottom_nav_height">64dp</dimen>
+    <dimen name="bottom_nav_height_compact">56dp</dimen>
+    <dimen name="nav_indicator_width">56dp</dimen>
+    <dimen name="nav_indicator_height">28dp</dimen>
+
+    <!-- Icon sizes. -->
+    <dimen name="icon_sm">20dp</dimen>
+    <dimen name="icon_md">24dp</dimen>
+    <dimen name="icon_lg">32dp</dimen>
+
+    <!-- Tab switcher. -->
+    <dimen name="tabs_sheet_max_width">480dp</dimen>
+    <dimen name="tabs_header_height">56dp</dimen>
+    <dimen name="tab_row_min_height">64dp</dimen>
+</resources>

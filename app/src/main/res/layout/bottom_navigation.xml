@@ -1,0 +1,144 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="@dimen/bottom_nav_height"
+    android:background="?attr/colorSurface">
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_gravity="top"
+        android:background="?attr/colorOutlineVariant" />
+
+    <LinearLayout
+        android:id="@+id/bottomNavSurface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:gravity="center"
+        android:orientation="horizontal"
+        android:paddingStart="@dimen/space_8"
+        android:paddingEnd="@dimen/space_8">
+
+        <FrameLayout
+            android:id="@+id/navHome"
+            style="@style/BottomNavigationItem"
+            android:contentDescription="@string/home">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:gravity="center"
+                android:orientation="vertical">
+                <FrameLayout
+                    android:layout_width="@dimen/nav_indicator_width"
+                    android:layout_height="@dimen/nav_indicator_height">
+                    <View
+                        android:id="@+id/navHomeIndicator"
+                        style="@style/BottomNavigationIndicator" />
+                    <ImageView
+                        android:id="@+id/navHomeIcon"
+                        style="@style/BottomNavigationIcon"
+                        android:src="@drawable/ic_home" />
+                </FrameLayout>
+                <TextView
+                    android:id="@+id/navHomeLabel"
+                    style="@style/BottomNavigationLabel"
+                    android:text="@string/home" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <FrameLayout
+            android:id="@+id/navTabs"
+            style="@style/BottomNavigationItem"
+            android:contentDescription="@string/tabs">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:gravity="center"
+                android:orientation="vertical">
+                <FrameLayout
+                    android:layout_width="@dimen/nav_indicator_width"
+                    android:layout_height="@dimen/nav_indicator_height">
+                    <View
+                        android:id="@+id/navTabsIndicator"
+                        style="@style/BottomNavigationIndicator" />
+                    <ImageView
+                        android:id="@+id/navTabsIcon"
+                        style="@style/BottomNavigationIcon"
+                        android:src="@drawable/ic_tabs" />
+                    <TextView
+                        android:id="@+id/navTabsBadge"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:layout_gravity="top|end"
+                        android:layout_marginTop="1dp"
+                        android:layout_marginEnd="@dimen/space_8"
+                        android:background="@drawable/bg_nav_badge"
+                        android:gravity="center"
+                        android:includeFontPadding="false"
+                        android:text="1"
+                        android:textColor="?attr/colorOnPrimary"
+                        android:textSize="10sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+                </FrameLayout>
+                <TextView
+                    android:id="@+id/navTabsLabel"
+                    style="@style/BottomNavigationLabel"
+                    android:text="@string/tabs" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <FrameLayout
+            android:id="@+id/navDownloads"
+            style="@style/BottomNavigationItem"
+            android:contentDescription="@string/downloads">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:gravity="center"
+                android:orientation="vertical">
+                <FrameLayout
+                    android:layout_width="@dimen/nav_indicator_width"
+                    android:layout_height="@dimen/nav_indicator_height">
+                    <View
+                        android:id="@+id/navDownloadsIndicator"
+                        style="@style/BottomNavigationIndicator" />
+                    <ImageView
+                        android:id="@+id/navDownloadsIcon"
+                        style="@style/BottomNavigationIcon"
+                        android:src="@drawable/ic_download" />
+                </FrameLayout>
+                <TextView
+                    android:id="@+id/navDownloadsLabel"
+                    style="@style/BottomNavigationLabel"
+                    android:text="@string/downloads" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <FrameLayout
+            android:id="@+id/navMenu"
+            style="@style/BottomNavigationItem"
+            android:contentDescription="@string/menu">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:gravity="center"
+                android:orientation="vertical">
+                <FrameLayout
+                    android:layout_width="@dimen/nav_indicator_width"
+                    android:layout_height="@dimen/nav_indicator_height">
+                    <View
+                        android:id="@+id/navMenuIndicator"
+                        style="@style/BottomNavigationIndicator" />
+                    <ImageView
+                        android:id="@+id/navMenuIcon"
+                        style="@style/BottomNavigationIcon"
+                        android:src="@drawable/ic_menu" />
+                </FrameLayout>
+                <TextView
+                    android:id="@+id/navMenuLabel"
+                    style="@style/BottomNavigationLabel"
+                    android:text="@string/menu" />
+            </LinearLayout>
+        </FrameLayout>
+    </LinearLayout>
+</FrameLayout>

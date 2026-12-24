@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.google.android.material.textfield.TextInputLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/settingsHostInputLayout"
+    style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_marginStart="@dimen/space_16"
+    android:layout_marginTop="@dimen/space_4"
+    android:layout_marginEnd="@dimen/space_16"
+    android:layout_marginBottom="@dimen/space_4"
+    android:hint="@string/add_host_hint"
+    app:boxCornerRadiusBottomEnd="@dimen/radius_default"
+    app:boxCornerRadiusBottomStart="@dimen/radius_default"
+    app:boxCornerRadiusTopEnd="@dimen/radius_default"
+    app:boxCornerRadiusTopStart="@dimen/radius_default"
+    app:endIconContentDescription="@string/add_host"
+    app:endIconDrawable="@drawable/ic_add"
+    app:endIconMode="custom">
+
+    <com.google.android.material.textfield.TextInputEditText
+        android:id="@+id/settingsHostInput"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:imeOptions="actionDone"
+        android:inputType="textUri"
+        android:maxLines="1"
+        android:singleLine="true"
+        android:textColor="?attr/colorOnSurface"
+        android:textSize="15sp" />
+</com.google.android.material.textfield.TextInputLayout>
