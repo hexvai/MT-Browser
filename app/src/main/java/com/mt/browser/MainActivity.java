@@ -1430,9 +1430,10 @@ public class MainActivity extends AppCompatActivity {
      */
     private void fitMenuScrollHeight(@NonNull BottomSheetDialog dialog, @NonNull View content,
                                      @Nullable View scroll) {
-        if (scroll == null || !dialog.isShowing()) {
+        if (scroll == null || !dialog.isShowing() || !(content instanceof ViewGroup)) {
             return;
         }
+        ViewGroup contentGroup = (ViewGroup) content;
         View sheet = dialog.findViewById(com.google.android.material.R.id.design_bottom_sheet);
         if (sheet == null || !(sheet.getParent() instanceof View)) {
             return;
@@ -1445,8 +1446,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         int chrome = 0;
-        for (int i = 0; i < content.getChildCount(); i++) {
-            View child = content.getChildAt(i);
+        for (int i = 0; i < contentGroup.getChildCount(); i++) {
+            View child = contentGroup.getChildAt(i);
             if (child == scroll || child.getVisibility() == View.GONE) {
                 continue;
             }
