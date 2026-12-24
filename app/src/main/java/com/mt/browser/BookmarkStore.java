@@ -115,6 +115,51 @@ public final class BookmarkStore {
         save(items);
     }
 
+    /**
+     * Merges imported bookmarks into the existing list, skipping URLs that are already
+     * present. Returns how many new bookmarks were added.
+     */
+    public int importBookmarks(@NonNull List<Bookmark> incoming) {
+        List<Bookmark> items = getAll();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (Bookmark bookmark : items) {
+            seen.add(urlKey(bookmark.url));
+        }
+        int added = 0;
+        for (Bookmark bookmark : incoming) {
+            if (bookmark == null) {
+                continue;
+            }
+            String url = bookmark.url == null ? "" : bookmark.url.trim();
+            if (url.isEmpty()) {
+                continue;
+            }
+            if (!seen.add(urlKey(url))) {
+                continue;
+            }
+            String title = bookmark.title == null ? "" : bookmark.title.trim();
+            if (title.isEmpty()) {
+                title = url;
+            }
+            items.add(new Bookmark(newId(items), title, url));
+            added++;
+        }
+        if (added > 0) {
+            save(items);
+        }
+        return added;
+    }
+
+    @NonNull
+    private static String urlKey(@NonNull String url) {
+        String key = url.trim().toLowerCase(java.util.Locale.ROOT);
+        int end = key.length();
+        while (end > 0 && key.charAt(end - 1) == '/') {
+            end--;
+        }
+        return key.substring(0, end);
+    }
+
     private void save(@NonNull List<Bookmark> items) {
         prefs.edit().putString(KEY_ITEMS, encode(items)).apply();
     }

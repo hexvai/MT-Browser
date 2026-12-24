@@ -310,6 +310,113 @@ public final class HistoryStore {
         return escaped.toString();
     }
 
+    /**
+     * Returns all non-incognito history entries (newest first, up to the stored limit)
+     * for backup export. Callback runs on the main thread.
+     */
+    public void getHistoryForExport(@NonNull HistoryCallback<List<HistoryItem>> callback) {
+        executor.execute(() -> {
+            SQLiteDatabase db = dbHelper.getReadableDatabase();
+            List<HistoryItem> items = new ArrayList<>();
+            Cursor cursor = null;
+            try {
+                cursor = db.query(TABLE_HISTORY, COLUMNS, "incognito = 0", null,
+                        null, null, "visit_time DESC", String.valueOf(MAX_ENTRIES));
+                if (cursor.moveToFirst()) {
+                    do {
+                        items.add(new HistoryItem(
+                                cursor.getLong(0),
+                                cursor.getString(1),
+                                cursor.getString(2),
+                                cursor.getLong(3),
+                                cursor.getInt(4),
+                                cursor.getInt(5) == 1
+                        ));
+                    } while (cursor.moveToNext());
+                }
+            } catch (Exception ignored) {
+                // Return whatever was collected.
+            } finally {
+                if (cursor != null) {
+                    cursor.close();
+                }
+            }
+            List<HistoryItem> result = items;
+            mainHandler.post(() -> callback.onResult(result));
+        });
+    }
+
+    /**
+     * Inserts imported history entries, skipping exact url+visitTime duplicates so
+     * importing the same backup twice is harmless. Returns the number of rows added
+     * (or -1 on failure). Callback runs on the main thread.
+     */
+    public void importHistoryItems(@NonNull List<HistoryItem> incoming,
+                                   @NonNull HistoryCallback<Integer> callback) {
+        executor.execute(() -> {
+            int added = 0;
+            boolean ok = false;
+            SQLiteDatabase db = null;
+            Cursor cursor = null;
+            try {
+                db = dbHelper.getWritableDatabase();
+                db.beginTransaction();
+                java.util.Set<String> existing = new java.util.HashSet<>();
+                cursor = db.query(TABLE_HISTORY, new String[]{"url", "visit_time"},
+                        null, null, null, null, null);
+                if (cursor.moveToFirst()) {
+                    do {
+                        existing.add(cursor.getString(0) + "|" + cursor.getLong(1));
+                    } while (cursor.moveToNext());
+                }
+                cursor.close();
+                cursor = null;
+
+                for (HistoryItem item : incoming) {
+                    if (item == null || item.url == null || item.visitTime <= 0L) {
+                        continue;
+                    }
+                    String url = item.url.trim();
+                    if (url.isEmpty()) {
+                        continue;
+                    }
+                    if (!existing.add(url + "|" + item.visitTime)) {
+                        continue;
+                    }
+                    String title = item.title == null || item.title.trim().isEmpty()
+                            ? url : item.title.trim();
+                    ContentValues values = new ContentValues();
+                    values.put("title", title);
+                    values.put("url", url);
+                    values.put("visit_time", item.visitTime);
+                    values.put("visit_count", Math.max(1, item.visitCount));
+                    values.put("incognito", 0);
+                    if (db.insert(TABLE_HISTORY, null, values) != -1L) {
+                        added++;
+                    }
+                }
+                enforceMaxEntries(db);
+                db.setTransactionSuccessful();
+                ok = true;
+            } catch (Exception ignored) {
+                // ok stays false; report failure below.
+            } finally {
+                if (cursor != null) {
+                    cursor.close();
+                }
+                if (db != null) {
+                    try {
+                        db.endTransaction();
+                    } catch (Exception ignored) {
+                        // Nothing to do.
+                    }
+                }
+            }
+            final int result = ok ? added : -1;
+            mainHandler.post(() -> callback.onResult(result));
+        });
+    }
+
     public void deleteItem(long id, @Nullable HistoryCallback<Boolean> callback) {
         executor.execute(() -> {
             boolean deleted;

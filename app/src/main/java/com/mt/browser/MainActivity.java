@@ -150,6 +150,38 @@ public class MainActivity extends AppCompatActivity {
     private BookmarkStore bookmarkStore;
     private FaviconLoader faviconLoader;
     private HistoryStore historyStore;
+    private BottomSheetDialog bookmarksSheet;
+    private BottomSheetDialog historySheet;
+
+    /** Which data set a pending export/import file picker is for. */
+    private enum BackupTarget { BOOKMARKS, HISTORY }
+
+    private BackupTarget pendingExportTarget;
+    private BackupTarget pendingImportTarget;
+    private final java.util.concurrent.ExecutorService backupExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    private final ActivityResultLauncher<String> backupExportLauncher =
+            registerForActivityResult(new ActivityResultContracts.CreateDocument("application/json"),
+                    uri -> {
+                        BackupTarget target = pendingExportTarget;
+                        pendingExportTarget = null;
+                        if (uri == null || target == null) {
+                            return;
+                        }
+                        exportBackup(target, uri);
+                    });
+
+    private final ActivityResultLauncher<String[]> backupImportLauncher =
+            registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
+                BackupTarget target = pendingImportTarget;
+                pendingImportTarget = null;
+                if (uri == null || target == null) {
+                    return;
+                }
+                importBackup(target, uri);
+            });
+
     private final ActivityResultLauncher<Intent> downloadsLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(),
                     result -> {
@@ -1405,7 +1437,7 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
                 View parent = (View) sheetView.getParent();
-                fitMenuScrollHeight(dialog, content, scroll);
+                fitSheetScrollHeight(dialog, content, scroll);
                 final int[] lastSize = {parent.getWidth(), parent.getHeight()};
                 parent.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
                     int newWidth = r - l;
@@ -1418,18 +1450,18 @@ public class MainActivity extends AppCompatActivity {
                     if (!dialog.isShowing()) {
                         return;
                     }
-                    scroll.post(() -> fitMenuScrollHeight(dialog, content, scroll));
+                    scroll.post(() -> fitSheetScrollHeight(dialog, content, scroll));
                 });
             });
         }
     }
 
     /**
-     * Sizes the menu scroll viewport to its content, capped by the real space inside the
-     * bottom sheet. Keeps the glass panel within the screen so no card or header is cut off.
+     * Sizes a sheet's scroll viewport to its content, capped by the real space inside the
+     * bottom sheet. Keeps the panel within the screen so nothing is cut off.
      */
-    private void fitMenuScrollHeight(@NonNull BottomSheetDialog dialog, @NonNull View content,
-                                     @Nullable View scroll) {
+    private void fitSheetScrollHeight(@NonNull BottomSheetDialog dialog, @NonNull View content,
+                                      @Nullable View scroll) {
         if (scroll == null || !dialog.isShowing() || !(content instanceof ViewGroup)) {
             return;
         }
@@ -1463,7 +1495,11 @@ public class MainActivity extends AppCompatActivity {
         if (available <= 0) {
             return;
         }
-        View container = scroll.findViewById(R.id.menuContainer);
+        if (!(scroll instanceof ViewGroup)) {
+            return;
+        }
+        ViewGroup scrollGroup = (ViewGroup) scroll;
+        View container = scrollGroup.getChildCount() > 0 ? scrollGroup.getChildAt(0) : null;
         if (container == null) {
             return;
         }
@@ -1701,23 +1737,209 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showBookmarksDialog() {
+        BottomSheetDialog dialog = new MTBottomSheetDialog(this);
+        bookmarksSheet = dialog;
+        View content = getLayoutInflater().inflate(R.layout.dialog_bookmarks, null);
+        LinearLayout list = content.findViewById(R.id.bookmarksList);
+        TextView emptyState = content.findViewById(R.id.bookmarksEmptyState);
+        View scroll = content.findViewById(R.id.bookmarksScroll);
+
+        View closeBtn = content.findViewById(R.id.bookmarksCloseBtn);
+        if (closeBtn != null) {
+            closeBtn.setOnClickListener(v -> dialog.dismiss());
+        }
+        View addBtn = content.findViewById(R.id.bookmarksAddBtn);
+        if (addBtn != null) {
+            addBtn.setOnClickListener(v -> {
+                dialog.dismiss();
+                showBookmarkDialog(null);
+            });
+        }
+        View importBtn = content.findViewById(R.id.bookmarksImportBtn);
+        if (importBtn != null) {
+            importBtn.setOnClickListener(v -> requestImportBackup(BackupTarget.BOOKMARKS));
+        }
+        View exportBtn = content.findViewById(R.id.bookmarksExportBtn);
+        if (exportBtn != null) {
+            exportBtn.setOnClickListener(v -> requestExportBackup(BackupTarget.BOOKMARKS));
+        }
+
+        populateBookmarksSheetList(list, emptyState, dialog);
+
+        dialog.setContentView(content);
+        dialog.setOnDismissListener(d -> {
+            if (bookmarksSheet == dialog) {
+                bookmarksSheet = null;
+            }
+        });
+        dialog.show();
+        if (scroll != null) {
+            scroll.post(() -> {
+                if (dialog.isShowing()) {
+                    fitSheetScrollHeight(dialog, content, scroll);
+                }
+            });
+        }
+    }
+
+    private void populateBookmarksSheetList(@NonNull LinearLayout list,
+                                            @NonNull TextView emptyState,
+                                            @NonNull BottomSheetDialog dialog) {
+        list.removeAllViews();
         List<BookmarkStore.Bookmark> bookmarks = bookmarkStore.getAll();
-        String[] titles = new String[bookmarks.size()];
-        for (int i = 0; i < bookmarks.size(); i++) {
-            String host = extractDomain(bookmarks.get(i).url);
-            titles[i] = host.isEmpty() ? bookmarks.get(i).title
-                    : bookmarks.get(i).title + "\n" + host;
+        emptyState.setVisibility(bookmarks.isEmpty() ? View.VISIBLE : View.GONE);
+        for (final BookmarkStore.Bookmark bookmark : bookmarks) {
+            View row = getLayoutInflater().inflate(R.layout.item_bookmark_row, list, false);
+            TextView title = row.findViewById(R.id.bookmarkRowTitle);
+            TextView domain = row.findViewById(R.id.bookmarkRowDomain);
+            ImageView favicon = row.findViewById(R.id.bookmarkRowFavicon);
+            title.setText(bookmark.title);
+            String host = extractDomain(bookmark.url);
+            domain.setText(host.isEmpty() ? bookmark.url : host);
+            if (faviconLoader != null) {
+                faviconLoader.load(bookmark.url, favicon, iconFor(bookmark.url));
+            } else {
+                favicon.setImageResource(iconFor(bookmark.url));
+            }
+            row.setOnClickListener(v -> {
+                dialog.dismiss();
+                openBookmark(bookmark.url);
+            });
+            row.setOnLongClickListener(v -> {
+                dialog.dismiss();
+                showBookmarkOptions(bookmark);
+                return true;
+            });
+            list.addView(row);
         }
-        AlertDialog.Builder builder = new AlertDialog.Builder(this)
-                .setTitle(R.string.bookmarks);
-        if (titles.length == 0) {
-            builder.setMessage(R.string.bookmarks_empty);
-        } else {
-            builder.setItems(titles, (dialog, which) -> openBookmark(bookmarks.get(which).url));
+    }
+
+    private void refreshBookmarksSheet() {
+        if (bookmarksSheet != null && bookmarksSheet.isShowing()) {
+            bookmarksSheet.dismiss();
+            showBookmarksDialog();
         }
-        builder.setPositiveButton(R.string.add_bookmark, (dialog, which) ->
-                showBookmarkDialog(null));
-        builder.setNegativeButton(R.string.close, null).show();
+    }
+
+    private void refreshHistorySheet() {
+        if (historySheet != null && historySheet.isShowing()) {
+            historySheet.dismiss();
+            showHistoryDialog();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Bookmark / history backup (export and import JSON files)
+    // ---------------------------------------------------------------------------------
+
+    private void requestExportBackup(@NonNull BackupTarget target) {
+        pendingExportTarget = target;
+        String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
+                .format(new java.util.Date());
+        String prefix = target == BackupTarget.BOOKMARKS
+                ? "mt-browser-bookmarks-" : "mt-browser-history-";
+        try {
+            backupExportLauncher.launch(prefix + stamp + ".json");
+        } catch (ActivityNotFoundException e) {
+            pendingExportTarget = null;
+            Toast.makeText(this, R.string.backup_export_failed, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void requestImportBackup(@NonNull BackupTarget target) {
+        pendingImportTarget = target;
+        try {
+            backupImportLauncher.launch(new String[]{
+                    "application/json", "text/plain", "application/octet-stream", "*/*"});
+        } catch (ActivityNotFoundException e) {
+            pendingImportTarget = null;
+            Toast.makeText(this, R.string.backup_import_failed, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void exportBackup(@NonNull BackupTarget target, @NonNull Uri uri) {
+        if (target == BackupTarget.BOOKMARKS) {
+            final List<BookmarkStore.Bookmark> bookmarks = bookmarkStore.getAll();
+            backupExecutor.execute(() -> {
+                try {
+                    String json = BackupUtils.encodeBookmarks(bookmarks);
+                    BackupUtils.writeText(this, uri, json);
+                    runOnUiThread(() -> Toast.makeText(this,
+                            getString(R.string.backup_export_bookmarks_done, bookmarks.size()),
+                            Toast.LENGTH_SHORT).show());
+                } catch (Exception e) {
+                    android.util.Log.e("MTBrowser", "Bookmark export failed", e);
+                    runOnUiThread(() -> Toast.makeText(this, R.string.backup_export_failed,
+                            Toast.LENGTH_SHORT).show());
+                }
+            });
+            return;
+        }
+        historyStore.getHistoryForExport(items -> {
+            if (items == null) {
+                Toast.makeText(this, R.string.backup_export_failed, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            backupExecutor.execute(() -> {
+                try {
+                    String json = BackupUtils.encodeHistory(items);
+                    BackupUtils.writeText(this, uri, json);
+                    runOnUiThread(() -> Toast.makeText(this,
+                            getString(R.string.backup_export_history_done, items.size()),
+                            Toast.LENGTH_SHORT).show());
+                } catch (Exception e) {
+                    android.util.Log.e("MTBrowser", "History export failed", e);
+                    runOnUiThread(() -> Toast.makeText(this, R.string.backup_export_failed,
+                            Toast.LENGTH_SHORT).show());
+                }
+            });
+        });
+    }
+
+    private void importBackup(@NonNull BackupTarget target, @NonNull Uri uri) {
+        backupExecutor.execute(() -> {
+            try {
+                String json = BackupUtils.readText(this, uri, BackupUtils.MAX_BACKUP_BYTES);
+                if (target == BackupTarget.BOOKMARKS) {
+                    List<BookmarkStore.Bookmark> parsed = BackupUtils.decodeBookmarks(json);
+                    int added = bookmarkStore.importBookmarks(parsed);
+                    runOnUiThread(() -> {
+                        Toast.makeText(this, added > 0
+                                        ? getString(R.string.backup_import_bookmarks_done, added)
+                                        : getString(R.string.backup_import_none),
+                                Toast.LENGTH_SHORT).show();
+                        if (added > 0) {
+                            renderBookmarks();
+                            refreshBookmarksSheet();
+                        }
+                    });
+                } else {
+                    List<HistoryStore.HistoryItem> parsed = BackupUtils.decodeHistory(json);
+                    historyStore.importHistoryItems(parsed, added -> {
+                        if (added == null || added < 0) {
+                            Toast.makeText(this, R.string.backup_import_failed,
+                                    Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        Toast.makeText(this, added > 0
+                                        ? getString(R.string.backup_import_history_done, added)
+                                        : getString(R.string.backup_import_none),
+                                Toast.LENGTH_SHORT).show();
+                        if (added > 0) {
+                            refreshHistorySheet();
+                        }
+                    });
+                }
+            } catch (BackupUtils.WrongBackupTypeException e) {
+                int message = target == BackupTarget.BOOKMARKS
+                        ? R.string.backup_wrong_bookmarks : R.string.backup_wrong_history;
+                runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                android.util.Log.e("MTBrowser", "Backup import failed", e);
+                runOnUiThread(() -> Toast.makeText(this, R.string.backup_invalid_file,
+                        Toast.LENGTH_LONG).show());
+            }
+        });
     }
 
     private void shareCurrentPage() {
@@ -2256,6 +2478,7 @@ public class MainActivity extends AppCompatActivity {
     /** Shows history bottom sheet. */
     private void showHistoryDialog() {
         BottomSheetDialog dialog = new MTBottomSheetDialog(this);
+        historySheet = dialog;
         View content = getLayoutInflater().inflate(R.layout.dialog_history, null);
         LinearLayout historyList = content.findViewById(R.id.historyList);
         LinearLayout emptyState = content.findViewById(R.id.historyEmptyState);
@@ -2340,7 +2563,21 @@ public class MainActivity extends AppCompatActivity {
             showClearHistoryRangeDialog(dialog);
         });
 
+        View importBtn = content.findViewById(R.id.historyImportBtn);
+        if (importBtn != null) {
+            importBtn.setOnClickListener(v -> requestImportBackup(BackupTarget.HISTORY));
+        }
+        View exportBtn = content.findViewById(R.id.historyExportBtn);
+        if (exportBtn != null) {
+            exportBtn.setOnClickListener(v -> requestExportBackup(BackupTarget.HISTORY));
+        }
+
         dialog.setContentView(content);
+        dialog.setOnDismissListener(d -> {
+            if (historySheet == dialog) {
+                historySheet = null;
+            }
+        });
         dialog.show();
     }
 
@@ -5357,6 +5594,7 @@ public class MainActivity extends AppCompatActivity {
         if (historyStore != null) {
             historyStore.shutdown();
         }
+        backupExecutor.shutdown();
         if (faviconLoader != null) {
             faviconLoader.shutdown();
         }
