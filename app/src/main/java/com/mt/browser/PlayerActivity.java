@@ -30,8 +30,8 @@ import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
-import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -53,6 +53,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
+import okhttp3.ConnectionPool;
+import okhttp3.OkHttpClient;
 
 /**
  * Plays a detected media link (HLS m3u8, DASH mpd, MP4/MKV/TS...) with Media3 ExoPlayer.
@@ -89,6 +92,22 @@ public class PlayerActivity extends AppCompatActivity {
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
 
+    /**
+     * Shared Media3 HTTP client. OkHttp pools and reuses keep-alive connections (HTTP/2
+     * where available), making HLS/DASH playlist and segment fetching noticeably faster
+     * than opening a fresh HttpURLConnection for each request.
+     */
+    private static final OkHttpClient PLAYER_HTTP_CLIENT = new OkHttpClient.Builder()
+            .connectionPool(new ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .followRedirects(true)
+            // Preserve the previous player policy: allow same-protocol redirects only.
+            .followSslRedirects(false)
+            .build();
+
     /** Headers that must never be replayed from a WebView capture. */
     private static final Set<String> BLOCKED_HEADERS = new LinkedHashSet<>();
 
@@ -112,7 +131,7 @@ public class PlayerActivity extends AppCompatActivity {
     @Nullable
     private ExoPlayer player;
     private PlayerView playerView;
-    private DefaultHttpDataSource.Factory httpFactory;
+    private OkHttpDataSource.Factory httpFactory;
     private FrameLayout errorOverlay;
     private TextView errorMessage;
     private TextView errorDetail;
@@ -232,10 +251,7 @@ public class PlayerActivity extends AppCompatActivity {
                     headerProfiles.size() - 1));
         }
 
-        httpFactory = new DefaultHttpDataSource.Factory()
-                .setAllowCrossProtocolRedirects(false)
-                .setConnectTimeoutMs(20000)
-                .setReadTimeoutMs(30000);
+        httpFactory = new OkHttpDataSource.Factory(PLAYER_HTTP_CLIENT);
         applyHeaderProfile(headerProfiles.get(headerIndex));
 
         DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(httpFactory)
@@ -441,8 +457,8 @@ public class PlayerActivity extends AppCompatActivity {
         return out;
     }
 
-    /** Applies a header profile. User-Agent must go through setUserAgent(), otherwise
-     *  DefaultHttpDataSource overrides it with the ExoPlayer UA. */
+    /** Applies a header profile. User-Agent is set via setUserAgent() so the
+     *  OkHttp data source sends exactly one browser UA on every request. */
     private void applyHeaderProfile(@NonNull Map<String, String> profile) {
         Map<String, String> headers = new HashMap<>();
         String userAgent = null;
@@ -454,9 +470,7 @@ public class PlayerActivity extends AppCompatActivity {
             }
         }
         httpFactory.setDefaultRequestProperties(headers);
-        if (userAgent != null) {
-            httpFactory.setUserAgent(userAgent);
-        }
+        httpFactory.setUserAgent(userAgent != null ? userAgent : defaultUserAgent());
     }
 
     @NonNull
