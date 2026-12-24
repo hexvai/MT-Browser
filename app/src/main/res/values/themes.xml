@@ -255,4 +255,68 @@
         <item name="shapeAppearance">@style/ShapeAppearance.MTBrowser.BottomSheet</item>
         <item name="backgroundTint">?attr/colorSurface</item>
     </style>
+
+    <!-- Always-dark premium tab switcher. Independent of the browser's day/night theme. -->
+    <style name="Theme.MTBrowser.TabSwitcher" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/tab_switcher_accent</item>
+        <item name="colorOnPrimary">@color/tab_switcher_on_accent</item>
+        <item name="colorPrimaryContainer">@color/tab_switcher_surface_high</item>
+        <item name="colorOnPrimaryContainer">@color/tab_switcher_text_primary</item>
+        <item name="colorSecondary">@color/tab_switcher_accent</item>
+        <item name="colorOnSecondary">@color/tab_switcher_on_accent</item>
+        <item name="colorSurface">@color/tab_switcher_card</item>
+        <item name="colorOnSurface">@color/tab_switcher_text_primary</item>
+        <item name="colorSurfaceVariant">@color/tab_switcher_surface_high</item>
+        <item name="colorOnSurfaceVariant">@color/tab_switcher_text_secondary</item>
+        <item name="colorOutline">@color/tab_switcher_card_stroke</item>
+        <item name="colorOutlineVariant">@color/tab_switcher_divider</item>
+        <item name="colorSurfaceContainer">@color/tab_switcher_card</item>
+        <item name="colorSurfaceContainerHigh">@color/tab_switcher_card</item>
+        <item name="colorSurfaceContainerHighest">@color/tab_switcher_surface_high</item>
+        <item name="colorSurfaceContainerLow">@color/tab_switcher_card</item>
+        <item name="colorSurfaceContainerLowest">@color/tab_switcher_background</item>
+        <item name="colorControlHighlight">@color/tab_switcher_ripple</item>
+        <item name="android:colorControlHighlight">@color/tab_switcher_ripple</item>
+        <item name="android:colorBackground">@color/tab_switcher_background</item>
+        <item name="android:windowBackground">@color/tab_switcher_background</item>
+        <item name="android:statusBarColor">@color/tab_switcher_background</item>
+        <item name="android:navigationBarColor">@color/tab_switcher_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">false</item>
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowAnimationStyle">@style/Animation.MTBrowser.TabSwitcher</item>
+    </style>
+
+    <style name="Animation.MTBrowser.TabSwitcher" parent="@android:style/Animation.Dialog">
+        <item name="android:windowEnterAnimation">@anim/tab_overview_enter</item>
+        <item name="android:windowExitAnimation">@anim/tab_overview_exit</item>
+    </style>
+
+    <style name="Theme.MTBrowser.TabActionSheet" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/tab_switcher_accent</item>
+        <item name="colorOnPrimary">@color/tab_switcher_on_accent</item>
+        <item name="colorSurface">@color/tab_switcher_card</item>
+        <item name="colorOnSurface">@color/tab_switcher_text_primary</item>
+        <item name="colorSurfaceVariant">@color/tab_switcher_surface_high</item>
+        <item name="colorOnSurfaceVariant">@color/tab_switcher_text_secondary</item>
+        <item name="colorOutline">@color/tab_switcher_card_stroke</item>
+        <item name="colorOutlineVariant">@color/tab_switcher_divider</item>
+        <item name="colorSurfaceContainer">@color/tab_switcher_card</item>
+        <item name="colorSurfaceContainerHigh">@color/tab_switcher_card</item>
+        <item name="colorControlHighlight">@color/tab_switcher_ripple</item>
+        <item name="android:colorControlHighlight">@color/tab_switcher_ripple</item>
+        <item name="android:colorBackground">@color/tab_switcher_background</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.6</item>
+        <item name="android:windowAnimationStyle">@style/Animation.MTBrowser.TabActionSheet</item>
+    </style>
+
+    <style name="Animation.MTBrowser.TabActionSheet" parent="@android:style/Animation.Dialog">
+        <item name="android:windowEnterAnimation">@anim/tab_action_sheet_enter</item>
+        <item name="android:windowExitAnimation">@anim/tab_action_sheet_exit</item>
+    </style>
 </resources>

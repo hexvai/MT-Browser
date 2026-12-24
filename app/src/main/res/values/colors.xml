@@ -59,4 +59,25 @@
     <color name="mt_hero_icon_bg">#33FFFFFF</color>
     <color name="mt_hero_icon_stroke">#4DFFFFFF</color>
     <color name="mt_ripple">#1F0B63CE</color>
+
+    <!-- Always-dark premium tab switcher palette -->
+    <color name="tab_switcher_background">#FF05070D</color>
+    <color name="tab_switcher_card">#FF101827</color>
+    <color name="tab_switcher_card_stroke">#FF1B293E</color>
+    <color name="tab_switcher_surface_high">#FF162338</color>
+    <color name="tab_switcher_accent">#FF579BFF</color>
+    <color name="tab_switcher_accent_soft">#24579BFF</color>
+    <color name="tab_switcher_accent_stroke">#66579BFF</color>
+    <color name="tab_switcher_on_accent">#FF07101E</color>
+    <color name="tab_switcher_text_primary">#FFF2F6FD</color>
+    <color name="tab_switcher_text_secondary">#FF8FA3C0</color>
+    <color name="tab_switcher_preview_bg">#FF0A101C</color>
+    <color name="tab_switcher_placeholder_icon">#FF2B4266</color>
+    <color name="tab_switcher_private">#FFB7A6FF</color>
+    <color name="tab_switcher_danger">#FFFF8A93</color>
+    <color name="tab_switcher_danger_text">#FFFF9AA2</color>
+    <color name="tab_switcher_icon">#FFB9D3FA</color>
+    <color name="tab_switcher_close_icon">#FFE6EEFA</color>
+    <color name="tab_switcher_ripple">#3D579BFF</color>
+    <color name="tab_switcher_divider">#FF1B293E</color>
 </resources>

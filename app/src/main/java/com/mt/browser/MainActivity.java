@@ -10,6 +10,11 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -17,9 +22,12 @@ import android.os.Environment;
 import android.os.Message;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -54,14 +62,20 @@ import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.app.AppCompatDelegate;
-import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.appcompat.app.AppCompatDialog;
+import androidx.appcompat.widget.PopupMenu;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.recyclerview.widget.DefaultItemAnimator;
+import androidx.recyclerview.widget.GridLayoutManager;
+import androidx.recyclerview.widget.ItemTouchHelper;
 import androidx.recyclerview.widget.RecyclerView;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
-import androidx.core.view.WindowCompat;
-import androidx.core.view.WindowInsetsCompat;
-import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.webkit.ScriptHandler;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
@@ -152,6 +166,16 @@ public class MainActivity extends AppCompatActivity {
     private HistoryStore historyStore;
     private BottomSheetDialog bookmarksSheet;
     private BottomSheetDialog historySheet;
+
+    // Modern tab overview switcher.
+    private AppCompatDialog tabSwitcherDialog;
+    private AppCompatDialog tabActionSheet;
+    private TabOverviewAdapter tabOverviewAdapter;
+    private RecyclerView tabOverviewGrid;
+    private TextView tabOverviewCount;
+    private static final int MENU_TAB_CLOSE_ALL = 1;
+    private static final int TAB_PREVIEW_WIDTH_PX = 280;
+    private static final int TAB_PREVIEW_MAX_HEIGHT_PX = 500;
 
     /** Which data set a pending export/import file picker is for. */
     private enum BackupTarget { BOOKMARKS, HISTORY }
@@ -460,6 +484,9 @@ public class MainActivity extends AppCompatActivity {
                     tab.title = "";
                     tab.cosmeticInjected = false;
                     tab.pageHost = extractDomain(url);
+                    tab.preview = null;
+                    tab.previewUnavailable = false;
+                    refreshTabCard(tab);
                 }
                 if (view == webView) {
                     showProgress();
@@ -479,6 +506,7 @@ public class MainActivity extends AppCompatActivity {
                         tab.clearHistoryPending = false;
                         view.clearHistory();
                     }
+                    refreshTabCard(tab);
                 }
                 if (view == webView) {
                     hideProgress();
@@ -514,6 +542,7 @@ public class MainActivity extends AppCompatActivity {
                         String title = tab.title != null && !tab.title.isEmpty() ? tab.title : url;
                         historyStore.addVisit(title, url, false);
                     }
+                    refreshTabCard(tab);
                 }
                 if (view == webView) {
                     updateUrlBar(url);
@@ -665,6 +694,7 @@ public class MainActivity extends AppCompatActivity {
                 }
                 String cleaned = title == null ? "" : title.trim();
                 tab.title = cleaned.isEmpty() ? tab.url : cleaned;
+                refreshTabCard(tab);
                 if (view == webView) {
                     updatePageTitle();
                 }
@@ -2957,6 +2987,8 @@ public class MainActivity extends AppCompatActivity {
         boolean clearHistoryPending;
         boolean cosmeticInjected;
         String pendingUrl; // lazy-restore: loaded on first select
+        Bitmap preview; // cached screenshot for the tab overview
+        boolean previewUnavailable;
 
         Tab(@NonNull WebView webView) {
             this.webView = webView;
@@ -3017,6 +3049,12 @@ public class MainActivity extends AppCompatActivity {
         if (index < 0 || index >= tabs.size()) {
             return;
         }
+        Tab previous = getActiveTab();
+        Tab next = tabs.get(index);
+        if (previous != null && previous != next && tabs.contains(previous)) {
+            // Keep a screenshot of the page we are leaving for the tab overview.
+            captureTabPreview(previous);
+        }
         activeTabIndex = index;
         for (int i = 0; i < tabs.size(); i++) {
             WebView wv = tabs.get(i).webView;
@@ -3054,33 +3092,99 @@ public class MainActivity extends AppCompatActivity {
         applyStartScreen(tab);
     }
 
+    /** Releases every resource owned by a permanently closed tab. */
+    private void releaseTab(@NonNull Tab tab) {
+        removeScriptlets(tab);
+        if (tab.sniffer != null) {
+            tab.sniffer.release();
+            tab.sniffer = null;
+        }
+        tab.preview = null;
+        tab.previewUnavailable = false;
+        WebView wv = tab.webView;
+        tab.webView = null;
+        if (wv == null) {
+            return;
+        }
+        if (tab.incognito) {
+            clearSiteDataFor(tab.url);
+            wv.clearCache(true);
+        }
+        webContainer.removeView(wv);
+        wv.stopLoading();
+        wv.setWebChromeClient(null);
+        wv.setWebViewClient(null);
+        wv.removeJavascriptInterface(MediaBridge.NAME);
+        wv.destroy();
+    }
+
+    /** Grabs a small software-rendered screenshot of the tab's current viewport. */
+    private void captureTabPreview(@Nullable Tab tab) {
+        if (tab == null || tab.start || tab.previewUnavailable) {
+            return;
+        }
+        WebView wv = tab.webView;
+        if (wv == null || tab.pendingUrl != null) {
+            return;
+        }
+        int width = wv.getWidth();
+        int height = wv.getHeight();
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        try {
+            int outWidth = TAB_PREVIEW_WIDTH_PX;
+            int outHeight = Math.max(1, Math.round(outWidth * (height / (float) width)));
+            if (outHeight > TAB_PREVIEW_MAX_HEIGHT_PX) {
+                outHeight = TAB_PREVIEW_MAX_HEIGHT_PX;
+                outWidth = Math.max(1, Math.round(outHeight * (width / (float) height)));
+            }
+            Bitmap bitmap = Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bitmap);
+            canvas.drawColor(0xFF0A101C);
+            canvas.scale(outWidth / (float) width, outHeight / (float) height);
+            wv.draw(canvas);
+            // Some WebView builds cannot rasterise into a software canvas and leave
+            // the backing colour untouched. Treat that as "no preview yet" instead of
+            // showing an empty dark rectangle.
+            boolean hasContent = false;
+            int stepX = Math.max(1, outWidth / 8);
+            int stepY = Math.max(1, outHeight / 12);
+            for (int y = 2; y < outHeight && !hasContent; y += stepY) {
+                for (int x = 2; x < outWidth; x += stepX) {
+                    if (bitmap.getPixel(x, y) != 0xFF0A101C) {
+                        hasContent = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasContent) {
+                bitmap.recycle();
+                return;
+            }
+            tab.preview = bitmap;
+        } catch (Throwable t) {
+            tab.previewUnavailable = true;
+            android.util.Log.w("MTBrowser", "Tab preview capture failed", t);
+        }
+    }
+
     private void closeTab(int index) {
         if (index < 0 || index >= tabs.size()) {
             return;
         }
         Tab removed = tabs.remove(index);
-        removeScriptlets(removed);
-        if (removed.sniffer != null) {
-            removed.sniffer.release();
-            removed.sniffer = null;
-        }
-        if (removed.incognito) {
-            clearSiteDataFor(removed.url);
-            removed.webView.clearCache(true);
-        }
-
-        webContainer.removeView(removed.webView);
-        removed.webView.stopLoading();
-        removed.webView.setWebChromeClient(null);
-        removed.webView.setWebViewClient(null);
-        removed.webView.removeJavascriptInterface(MediaBridge.NAME);
-        removed.webView.destroy();
+        releaseTab(removed);
 
         if (tabs.isEmpty()) {
             activeTabIndex = -1;
             webView = null;
             rebuildTabStrip();
             addStartTab(true);
+            if (tabOverviewAdapter != null && tabSwitcherDialog != null
+                    && tabSwitcherDialog.isShowing()) {
+                tabOverviewAdapter.notifyDataSetChanged();
+            }
             return;
         }
 
@@ -3095,6 +3199,31 @@ public class MainActivity extends AppCompatActivity {
         activeTabIndex = -1;
         rebuildTabStrip();
         selectTab(newActive);
+        notifyTabOverviewRemoved(index);
+    }
+
+    /** Keeps a visible overview grid in sync when a tab closes from any path. */
+    private void notifyTabOverviewRemoved(int index) {
+        if (tabOverviewAdapter == null || tabSwitcherDialog == null
+                || !tabSwitcherDialog.isShowing()) {
+            return;
+        }
+        tabOverviewAdapter.notifyItemRemoved(index);
+        if (!tabs.isEmpty()) {
+            tabOverviewAdapter.notifyItemRangeChanged(0, tabs.size());
+        }
+    }
+
+    /** Refreshes one card when its title or URL changes while the overview is open. */
+    private void refreshTabCard(@Nullable Tab tab) {
+        if (tab == null || tabOverviewAdapter == null || tabSwitcherDialog == null
+                || !tabSwitcherDialog.isShowing()) {
+            return;
+        }
+        int index = tabs.indexOf(tab);
+        if (index >= 0) {
+            tabOverviewAdapter.notifyItemChanged(index);
+        }
     }
 
     private void rebuildTabStrip() {
@@ -3118,154 +3247,420 @@ public class MainActivity extends AppCompatActivity {
                 navTabsBadge.setVisibility(View.GONE);
             }
         }
+        if (tabOverviewCount != null && tabSwitcherDialog != null
+                && tabSwitcherDialog.isShowing()) {
+            updateTabOverviewHeader();
+        }
     }
 
-    /** Tab square button: lists open tabs in a left-side dialog; tap to switch, swipe/long-press to close. */
+    /** Full-screen premium tab overview: preview grid, swipe/X to close, long-press actions. */
     private void showTabsDialog() {
         if (tabs.isEmpty()) {
             addStartTab(true);
             return;
         }
+        if (tabSwitcherDialog != null && tabSwitcherDialog.isShowing()) {
+            if (tabOverviewAdapter != null) {
+                tabOverviewAdapter.notifyDataSetChanged();
+            }
+            updateTabOverviewHeader();
+            return;
+        }
 
-        androidx.appcompat.app.AlertDialog.Builder builder =
-                new androidx.appcompat.app.AlertDialog.Builder(this);
-        View content = getLayoutInflater().inflate(R.layout.dialog_tabs, null);
-        RecyclerView tabList = content.findViewById(R.id.tabList);
-        View newTabBtn = content.findViewById(R.id.btnNewTab);
-        View closeBtn = content.findViewById(R.id.btnCloseTabs);
-        TextView titleView = content.findViewById(R.id.dialogTitle);
+        // Refresh the screenshot of the page currently on screen before covering it.
+        captureTabPreview(getActiveTab());
 
-        titleView.setText(getResources().getQuantityString(
-                R.plurals.tabs_title, tabs.size(), tabs.size()));
+        final AppCompatDialog dialog = new AppCompatDialog(
+                this, R.style.Theme_MTBrowser_TabSwitcher);
+        tabSwitcherDialog = dialog;
+        View content = dialog.getLayoutInflater().inflate(R.layout.dialog_tabs, null);
+        View overflowBtn = content.findViewById(R.id.tabOverviewOverflow);
+        View newTabBtn = content.findViewById(R.id.tabOverviewNewTab);
+        RecyclerView grid = content.findViewById(R.id.tabOverviewGrid);
+        tabOverviewCount = content.findViewById(R.id.tabOverviewCount);
+        tabOverviewGrid = grid;
 
-        tabList.setLayoutManager(new LinearLayoutManager(this));
-        tabList.setHasFixedSize(false);
+        grid.setLayoutManager(new GridLayoutManager(this, calculateTabGridSpanCount()));
+        grid.setItemAnimator(new DefaultItemAnimator());
+        grid.setHasFixedSize(false);
+        grid.setClipToPadding(false);
+        grid.setClipChildren(false);
 
-        builder.setView(content);
-        final androidx.appcompat.app.AlertDialog dialog = builder.create();
-        dialog.setOnDismissListener(ignored -> setBottomNavActive(R.id.navHome));
-
-        tabList.setAdapter(new TabListAdapter(dialog, titleView));
+        TabOverviewAdapter adapter = new TabOverviewAdapter(dialog);
+        tabOverviewAdapter = adapter;
+        grid.setAdapter(adapter);
+        new ItemTouchHelper(new TabSwipeCallback()).attachToRecyclerView(grid);
 
         newTabBtn.setOnClickListener(v -> {
+            if (tabs.size() >= MAX_TABS) {
+                Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
+                return;
+            }
             dialog.dismiss();
             if (addStartTab(true) == null) {
                 Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
             }
         });
-        closeBtn.setOnClickListener(v -> dialog.dismiss());
+        overflowBtn.setOnClickListener(v -> showTabOverviewMenu(dialog, overflowBtn));
 
+        ViewCompat.setOnApplyWindowInsetsListener(content, (v, insets) -> {
+            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return insets;
+        });
+
+        dialog.setContentView(content);
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.setOnDismissListener(d -> {
+            if (tabSwitcherDialog == dialog) {
+                tabSwitcherDialog = null;
+                tabOverviewAdapter = null;
+                tabOverviewGrid = null;
+                tabOverviewCount = null;
+            }
+            if (tabActionSheet != null && tabActionSheet.isShowing()) {
+                tabActionSheet.dismiss();
+            }
+            setBottomNavActive(R.id.navHome);
+        });
+
+        updateTabOverviewHeader();
         setBottomNavActive(R.id.navTabs);
+
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(0xFF05070D));
+            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT);
+            WindowCompat.setDecorFitsSystemWindows(window, false);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            window.setStatusBarColor(0xFF05070D);
+            window.setNavigationBarColor(0xFF05070D);
+            WindowInsetsControllerCompat controller =
+                    WindowCompat.getInsetsController(window, window.getDecorView());
+            controller.setAppearanceLightStatusBars(false);
+            controller.setAppearanceLightNavigationBars(false);
+        }
         dialog.show();
-        if (dialog.getWindow() != null) {
-            dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
-            WindowManager.LayoutParams params = dialog.getWindow().getAttributes();
-            params.gravity = Gravity.START | Gravity.FILL_VERTICAL;
-            int screenWidth = getResources().getDisplayMetrics().widthPixels;
-            params.width = Math.min((int) (screenWidth * 0.88f),
-                    getResources().getDimensionPixelSize(R.dimen.tabs_sheet_max_width));
-            params.height = WindowManager.LayoutParams.MATCH_PARENT;
-            params.dimAmount = 0.32f;
-            params.flags |= WindowManager.LayoutParams.FLAG_DIM_BEHIND;
-            dialog.getWindow().setAttributes(params);
+    }
+
+    /** Phones always use a 2-column grid; wide tablets get 3–4 columns. */
+    private int calculateTabGridSpanCount() {
+        Configuration cfg = getResources().getConfiguration();
+        if (cfg.smallestScreenWidthDp < 600) {
+            return 2;
+        }
+        return cfg.screenWidthDp >= 900 ? 4 : 3;
+    }
+
+    private void updateTabOverviewHeader() {
+        if (tabOverviewCount == null) {
+            return;
+        }
+        int count = tabs.size();
+        tabOverviewCount.setText(String.valueOf(count));
+        tabOverviewCount.setContentDescription(getResources().getQuantityString(
+                R.plurals.tab_count_desc, count, count));
+    }
+
+    private void showTabOverviewMenu(@NonNull AppCompatDialog overview, @NonNull View anchor) {
+        PopupMenu popup = new PopupMenu(overview.getContext(), anchor);
+        MenuItem closeAll = popup.getMenu().add(Menu.NONE, MENU_TAB_CLOSE_ALL, 0,
+                R.string.tab_overview_close_all);
+        closeAll.setIcon(R.drawable.ic_lucide_trash);
+        popup.setForceShowIcon(true);
+        popup.setOnMenuItemClickListener(item -> {
+            if (item.getItemId() == MENU_TAB_CLOSE_ALL) {
+                confirmCloseAllTabs(overview);
+                return true;
+            }
+            return false;
+        });
+        popup.show();
+    }
+
+    private void confirmCloseAllTabs(@NonNull AppCompatDialog overview) {
+        if (tabs.isEmpty()) {
+            return;
+        }
+        new com.google.android.material.dialog.MaterialAlertDialogBuilder(
+                overview.getContext())
+                .setTitle(R.string.tab_close_all_title)
+                .setMessage(getString(R.string.tab_close_all_message, tabs.size()))
+                .setPositiveButton(R.string.tab_close_all_confirm,
+                        (d, which) -> closeAllTabsFromOverview())
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void closeAllTabsFromOverview() {
+        if (tabSwitcherDialog != null && tabSwitcherDialog.isShowing()) {
+            tabSwitcherDialog.dismiss();
+        }
+        List<Tab> all = new ArrayList<>(tabs);
+        tabs.clear();
+        activeTabIndex = -1;
+        webView = null;
+        mediaSniffer = null;
+        for (Tab tab : all) {
+            releaseTab(tab);
+        }
+        rebuildTabStrip();
+        addStartTab(true);
+    }
+
+    /** Closes one tab from the overview while keeping the switcher open when useful. */
+    private void closeTabFromOverview(int index) {
+        if (index < 0 || index >= tabs.size()) {
+            return;
+        }
+        closeTab(index);
+        if (tabs.size() <= 1
+                && tabSwitcherDialog != null && tabSwitcherDialog.isShowing()) {
+            tabSwitcherDialog.dismiss();
         }
     }
 
-    /** Flat list of open tabs shown in the tab switcher. */
-    private final class TabListAdapter extends RecyclerView.Adapter<TabListAdapter.TabHolder> {
+    private void duplicateTabFromOverview(@NonNull Tab source) {
+        if (!tabs.contains(source)) {
+            return;
+        }
+        if (tabs.size() >= MAX_TABS) {
+            Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Tab copy = addStartTab(false);
+        if (copy == null) {
+            Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        copy.incognito = source.incognito;
+        if (copy.incognito) {
+            copy.webView.getSettings().setSaveFormData(false);
+            CookieManager.getInstance().setAcceptThirdPartyCookies(copy.webView, false);
+        }
+        if (source.desktopSite) {
+            copy.desktopSite = true;
+            copy.mobileUserAgent = copy.webView.getSettings().getUserAgentString();
+            copy.webView.getSettings().setUserAgentString(DESKTOP_USER_AGENT);
+        }
+        String sourceTitle = source.title == null ? "" : source.title;
+        if (!source.start && source.url != null && !source.url.trim().isEmpty()) {
+            copy.start = false;
+            copy.url = source.url;
+            copy.pageHost = extractDomain(copy.url);
+            copy.title = sourceTitle.isEmpty() ? copy.url : sourceTitle;
+            copy.webView.loadUrl(copy.url);
+        } else {
+            copy.title = sourceTitle.isEmpty() ? getString(R.string.new_tab) : sourceTitle;
+        }
+        if (tabOverviewAdapter != null) {
+            int pos = tabs.indexOf(copy);
+            if (pos >= 0) {
+                tabOverviewAdapter.notifyItemInserted(pos);
+                updateTabOverviewHeader();
+                if (tabOverviewGrid != null) {
+                    tabOverviewGrid.smoothScrollToPosition(pos);
+                }
+            }
+        }
+    }
 
-        private final androidx.appcompat.app.AlertDialog dialog;
-        private final TextView titleView;
+    /** Closes every tab except the chosen one and switches to it. */
+    private void closeOtherTabsFromOverview(@NonNull Tab keep) {
+        if (!tabs.contains(keep)) {
+            return;
+        }
+        if (tabSwitcherDialog != null && tabSwitcherDialog.isShowing()) {
+            tabSwitcherDialog.dismiss();
+        }
+        List<Tab> closing = new ArrayList<>();
+        for (Tab tab : tabs) {
+            if (tab != keep) {
+                closing.add(tab);
+            }
+        }
+        for (Tab tab : closing) {
+            tabs.remove(tab);
+            releaseTab(tab);
+        }
+        activeTabIndex = -1;
+        webView = null;
+        mediaSniffer = null;
+        rebuildTabStrip();
+        int keepIndex = tabs.indexOf(keep);
+        if (keepIndex >= 0) {
+            selectTab(keepIndex);
+        } else {
+            addStartTab(true);
+        }
+    }
 
-        TabListAdapter(androidx.appcompat.app.AlertDialog dialog, TextView titleView) {
+    /** Dark bottom action sheet shown when a tab card is long-pressed. */
+    private void showTabActions(@NonNull final Tab tab) {
+        if (tabSwitcherDialog == null || !tabSwitcherDialog.isShowing()) {
+            return;
+        }
+        if (!tabs.contains(tab)) {
+            return;
+        }
+        if (tabActionSheet != null && tabActionSheet.isShowing()) {
+            tabActionSheet.dismiss();
+        }
+        final AppCompatDialog sheet = new AppCompatDialog(
+                this, R.style.Theme_MTBrowser_TabActionSheet);
+        tabActionSheet = sheet;
+        View content = sheet.getLayoutInflater().inflate(R.layout.dialog_tab_actions, null);
+        ImageView favicon = content.findViewById(R.id.tabActionFavicon);
+        TextView titleView = content.findViewById(R.id.tabActionTitle);
+        TextView domainView = content.findViewById(R.id.tabActionDomain);
+        LinearLayout actionList = content.findViewById(R.id.tabActionList);
+
+        bindTabFavicon(favicon, tab);
+        titleView.setText(tabOverviewTitle(tab));
+        domainView.setText(tabOverviewDomain(tab));
+        final boolean hasUrl = !tab.start && tab.url != null && !tab.url.trim().isEmpty();
+
+        addTabAction(sheet, actionList, R.drawable.ic_lucide_duplicate,
+                R.string.tab_action_duplicate, false, v -> {
+                    sheet.dismiss();
+                    duplicateTabFromOverview(tab);
+                });
+        addTabAction(sheet, actionList, R.drawable.ic_lucide_share,
+                R.string.tab_action_share, false, v -> {
+                    sheet.dismiss();
+                    if (hasUrl) {
+                        shareText(tab.url);
+                    } else {
+                        Toast.makeText(this, R.string.tab_no_link, Toast.LENGTH_SHORT).show();
+                    }
+                });
+        addTabAction(sheet, actionList, R.drawable.ic_lucide_copy,
+                R.string.tab_action_copy_url, false, v -> {
+                    sheet.dismiss();
+                    if (hasUrl) {
+                        copyToClipboard(tab.url);
+                    } else {
+                        Toast.makeText(this, R.string.tab_no_link, Toast.LENGTH_SHORT).show();
+                    }
+                });
+        addTabAction(sheet, actionList, R.drawable.ic_lucide_close_others,
+                R.string.tab_action_close_others, true, v -> {
+                    sheet.dismiss();
+                    closeOtherTabsFromOverview(tab);
+                });
+
+        sheet.setContentView(content);
+        sheet.setCancelable(true);
+        sheet.setCanceledOnTouchOutside(true);
+        final int baseTop = content.getPaddingTop();
+        final int baseBottom = content.getPaddingBottom();
+        ViewCompat.setOnApplyWindowInsetsListener(content, (v, insets) -> {
+            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            // Keep the sheet card colour behind the navigation bar, rows above it.
+            v.setPadding(bars.left, baseTop, bars.right, baseBottom + bars.bottom);
+            return insets;
+        });
+        sheet.setOnDismissListener(d -> {
+            if (tabActionSheet == sheet) {
+                tabActionSheet = null;
+            }
+        });
+
+        Window window = sheet.getWindow();
+        if (window != null) {
+            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT);
+            window.setGravity(Gravity.BOTTOM);
+            WindowCompat.setDecorFitsSystemWindows(window, false);
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.dimAmount = 0.6f;
+            window.setAttributes(lp);
+        }
+        sheet.show();
+    }
+
+    private void addTabAction(@NonNull AppCompatDialog sheet, @NonNull LinearLayout list,
+                              int iconRes, int labelRes, boolean danger,
+                              @NonNull View.OnClickListener click) {
+        View row = sheet.getLayoutInflater().inflate(R.layout.item_tab_action, list, false);
+        ImageView icon = row.findViewById(R.id.tabActionIcon);
+        TextView label = row.findViewById(R.id.tabActionLabel);
+        icon.setImageResource(iconRes);
+        icon.setColorFilter(getColor(danger
+                ? R.color.tab_switcher_danger : R.color.tab_switcher_icon));
+        label.setText(labelRes);
+        if (danger) {
+            label.setTextColor(getColor(R.color.tab_switcher_danger_text));
+        }
+        row.setOnClickListener(click);
+        list.addView(row);
+    }
+
+    private void bindTabFavicon(@NonNull ImageView target, @NonNull Tab tab) {
+        String url = tab.url == null ? "" : tab.url;
+        if (tab.start || url.isEmpty()) {
+            target.setTag(R.id.favicon_tag, null);
+            target.setImageResource(R.drawable.ic_tab_fallback_globe);
+            return;
+        }
+        if (faviconLoader != null) {
+            faviconLoader.load(url, target, R.drawable.ic_tab_fallback_globe);
+        } else {
+            target.setTag(R.id.favicon_tag, null);
+            target.setImageResource(R.drawable.ic_tab_fallback_globe);
+        }
+    }
+
+    @NonNull
+    private String tabOverviewTitle(@NonNull Tab tab) {
+        String title = tab.title == null ? "" : tab.title.trim();
+        if (title.isEmpty() || title.startsWith("http://") || title.startsWith("https://")) {
+            String host = extractDomain(tab.url);
+            if (!host.isEmpty()) {
+                title = host;
+            }
+        }
+        if (title.isEmpty()) {
+            title = tab.start ? getString(R.string.new_tab) : getString(R.string.tab_start_page);
+        }
+        return title;
+    }
+
+    @NonNull
+    private String tabOverviewDomain(@NonNull Tab tab) {
+        if (tab.start || tab.url == null || tab.url.trim().isEmpty()) {
+            return getString(R.string.tab_start_page);
+        }
+        String host = extractDomain(tab.url);
+        return host.isEmpty() ? tab.url.trim() : host;
+    }
+
+    /** Two-column card grid bound live to the existing {@link #tabs} list. */
+    private final class TabOverviewAdapter extends RecyclerView.Adapter<TabOverviewAdapter.TabCardHolder> {
+
+        private final AppCompatDialog dialog;
+
+        TabOverviewAdapter(@NonNull AppCompatDialog dialog) {
             this.dialog = dialog;
-            this.titleView = titleView;
         }
 
         @NonNull
         @Override
-        public TabHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
-            View row = getLayoutInflater().inflate(R.layout.item_tab, parent, false);
-            return new TabHolder(row);
+        public TabCardHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+            View card = dialog.getLayoutInflater().inflate(R.layout.item_tab, parent, false);
+            return new TabCardHolder(card);
         }
 
         @Override
-        public void onBindViewHolder(@NonNull TabHolder holder, int position) {
+        public void onBindViewHolder(@NonNull TabCardHolder holder, int position) {
             if (position < 0 || position >= tabs.size()) {
                 return;
             }
-            Tab tab = tabs.get(position);
-            boolean selected = position == activeTabIndex;
-
-            String title = tab.title == null || tab.title.isEmpty()
-                    ? getString(R.string.new_tab) : tab.title;
-            if (tab.incognito) {
-                title = getString(R.string.private_tab) + " · " + title;
-            }
-            holder.title.setText(title);
-
-            String domain = extractDomain(tab.url);
-            holder.domain.setText(domain);
-            holder.domain.setVisibility(domain.isEmpty() ? View.GONE : View.VISIBLE);
-
-            if (selected) {
-                int onContainer = resolveThemeColor(
-                        com.google.android.material.R.attr.colorOnPrimaryContainer);
-                holder.itemView.setBackgroundColor(resolveThemeColor(
-                        com.google.android.material.R.attr.colorPrimaryContainer));
-                holder.title.setTextColor(onContainer);
-                holder.domain.setTextColor(onContainer);
-                holder.domain.setAlpha(0.72f);
-                holder.close.setColorFilter(onContainer);
-            } else {
-                holder.itemView.setBackgroundColor(resolveThemeColor(
-                        com.google.android.material.R.attr.colorSurface));
-                holder.title.setTextColor(resolveThemeColor(
-                        com.google.android.material.R.attr.colorOnSurface));
-                holder.domain.setTextColor(resolveThemeColor(
-                        com.google.android.material.R.attr.colorOnSurfaceVariant));
-                holder.domain.setAlpha(1f);
-                holder.close.setColorFilter(resolveThemeColor(
-                        com.google.android.material.R.attr.colorOnSurfaceVariant));
-            }
-
-            holder.itemView.setOnClickListener(v -> {
-                int pos = holder.getBindingAdapterPosition();
-                if (pos == RecyclerView.NO_POSITION) {
-                    return;
-                }
-                dialog.dismiss();
-                selectTab(pos);
-            });
-
-            holder.close.setOnClickListener(v -> {
-                int pos = holder.getBindingAdapterPosition();
-                if (pos == RecyclerView.NO_POSITION || pos >= tabs.size()) {
-                    return;
-                }
-                closeTab(pos);
-                if (tabs.size() <= 1) {
-                    dialog.dismiss();
-                } else {
-                    titleView.setText(getResources().getQuantityString(
-                            R.plurals.tabs_title, tabs.size(), tabs.size()));
-                    notifyDataSetChanged();
-                }
-            });
-
-            holder.itemView.setOnLongClickListener(v -> {
-                int pos = holder.getBindingAdapterPosition();
-                if (pos == RecyclerView.NO_POSITION || pos >= tabs.size()) {
-                    return true;
-                }
-                closeTab(pos);
-                if (tabs.size() <= 1) {
-                    dialog.dismiss();
-                } else {
-                    notifyDataSetChanged();
-                }
-                return true;
-            });
+            holder.bind(tabs.get(position), position == activeTabIndex);
         }
 
         @Override
@@ -3273,17 +3668,174 @@ public class MainActivity extends AppCompatActivity {
             return tabs.size();
         }
 
-        final class TabHolder extends RecyclerView.ViewHolder {
+        final class TabCardHolder extends RecyclerView.ViewHolder {
             final TextView title;
             final TextView domain;
+            final ImageView preview;
+            final ImageView placeholder;
+            final ImageView favicon;
+            final View activeDot;
+            final View privateIcon;
             final ImageButton close;
+            Tab boundTab;
 
-            TabHolder(@NonNull View itemView) {
+            TabCardHolder(@NonNull View itemView) {
                 super(itemView);
                 title = itemView.findViewById(R.id.tabTitle);
                 domain = itemView.findViewById(R.id.tabDomain);
+                preview = itemView.findViewById(R.id.tabPreviewImage);
+                placeholder = itemView.findViewById(R.id.tabPreviewPlaceholder);
+                favicon = itemView.findViewById(R.id.tabFavicon);
+                activeDot = itemView.findViewById(R.id.tabActiveDot);
+                privateIcon = itemView.findViewById(R.id.tabPrivateIcon);
                 close = itemView.findViewById(R.id.btnCloseTab);
+
+                itemView.setOnClickListener(v -> {
+                    Tab target = boundTab;
+                    if (target == null) {
+                        return;
+                    }
+                    int index = tabs.indexOf(target);
+                    if (index < 0) {
+                        return;
+                    }
+                    // Switching must reuse the existing WebView so page state and scroll survive.
+                    dialog.dismiss();
+                    selectTab(index);
+                });
+                itemView.setOnLongClickListener(v -> {
+                    Tab target = boundTab;
+                    if (target == null || !tabs.contains(target)) {
+                        return true;
+                    }
+                    showTabActions(target);
+                    return true;
+                });
+                close.setOnClickListener(v -> {
+                    Tab target = boundTab;
+                    if (target == null) {
+                        return;
+                    }
+                    int index = tabs.indexOf(target);
+                    if (index >= 0) {
+                        closeTabFromOverview(index);
+                    }
+                });
             }
+
+            void bind(@NonNull Tab tab, boolean selected) {
+                boundTab = tab;
+                String titleText = tabOverviewTitle(tab);
+                String domainText = tabOverviewDomain(tab);
+                title.setText(titleText);
+                domain.setText(domainText);
+                activeDot.setVisibility(selected ? View.VISIBLE : View.INVISIBLE);
+                privateIcon.setVisibility(tab.incognito ? View.VISIBLE : View.GONE);
+                bindTabFavicon(favicon, tab);
+
+                itemView.setBackgroundResource(selected
+                        ? R.drawable.bg_tab_card_active : R.drawable.bg_tab_card);
+                itemView.setElevation(dp(selected ? 4 : 2));
+
+                String desc = titleText + ", " + domainText;
+                if (selected) {
+                    desc += ", " + getString(R.string.tab_overview_current);
+                }
+                itemView.setContentDescription(desc);
+
+                if (tab.preview != null) {
+                    preview.setImageBitmap(tab.preview);
+                    preview.setVisibility(View.VISIBLE);
+                    placeholder.setVisibility(View.GONE);
+                } else {
+                    preview.setImageDrawable(null);
+                    preview.setVisibility(View.GONE);
+                    placeholder.setVisibility(View.VISIBLE);
+                    if (!tab.start && !tab.previewUnavailable && tab.pendingUrl == null
+                            && tab.webView != null) {
+                        final Tab target = tab;
+                        itemView.post(() -> {
+                            if (target.webView == null || target.preview != null
+                                    || target.start
+                                    || target.webView.getProgress() < 100) {
+                                return;
+                            }
+                            if (tabSwitcherDialog == null || !tabSwitcherDialog.isShowing()) {
+                                return;
+                            }
+                            if (!tabs.contains(target)) {
+                                return;
+                            }
+                            captureTabPreview(target);
+                            if (target.preview != null && tabOverviewAdapter != null) {
+                                int index = tabs.indexOf(target);
+                                if (index >= 0) {
+                                    tabOverviewAdapter.notifyItemChanged(index);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /** Horizontal swipe-to-dismiss with a subtle red reveal and X cue. */
+    private final class TabSwipeCallback extends ItemTouchHelper.SimpleCallback {
+        private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint xPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final float radius = dp(18);
+        private final float inset = dp(1);
+        private final float xInset = dp(28);
+        private final float xHalf = dp(7);
+
+        TabSwipeCallback() {
+            super(0, ItemTouchHelper.LEFT | ItemTouchHelper.RIGHT);
+            xPaint.setStyle(Paint.Style.STROKE);
+            xPaint.setStrokeWidth(dp(2));
+            xPaint.setStrokeCap(Paint.Cap.ROUND);
+            xPaint.setColor(0xFFFF7A82);
+        }
+
+        @Override
+        public boolean onMove(@NonNull RecyclerView recyclerView,
+                              @NonNull RecyclerView.ViewHolder viewHolder,
+                              @NonNull RecyclerView.ViewHolder target) {
+            return false;
+        }
+
+        @Override
+        public void onSwiped(@NonNull RecyclerView.ViewHolder viewHolder, int direction) {
+            int position = viewHolder.getBindingAdapterPosition();
+            if (position == RecyclerView.NO_POSITION) {
+                return;
+            }
+            closeTabFromOverview(position);
+        }
+
+        @Override
+        public void onChildDraw(@NonNull Canvas c, @NonNull RecyclerView recyclerView,
+                                @NonNull RecyclerView.ViewHolder viewHolder,
+                                float dX, float dY, int actionState,
+                                boolean isCurrentlyActive) {
+            View item = viewHolder.itemView;
+            if (actionState == ItemTouchHelper.ACTION_STATE_SWIPE && dX != 0f) {
+                float progress = Math.min(1f,
+                        Math.abs(dX) / Math.max(1f, item.getWidth() * 0.45f));
+                float left = item.getLeft() + inset;
+                float top = item.getTop() + inset;
+                float right = item.getRight() - inset;
+                float bottom = item.getBottom() - inset;
+                bgPaint.setColor(Color.argb(Math.round(52 * progress), 255, 90, 99));
+                c.drawRoundRect(left, top, right, bottom, radius, radius, bgPaint);
+                xPaint.setAlpha(Math.round(235 * progress));
+                float cx = dX > 0 ? left + xInset : right - xInset;
+                float cy = (top + bottom) / 2f;
+                c.drawLine(cx - xHalf, cy - xHalf, cx + xHalf, cy + xHalf, xPaint);
+                c.drawLine(cx + xHalf, cy - xHalf, cx - xHalf, cy + xHalf, xPaint);
+            }
+            super.onChildDraw(c, recyclerView, viewHolder, dX, dY, actionState,
+                    isCurrentlyActive);
         }
     }
 
@@ -4270,6 +4822,8 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         tab.start = true;
+        tab.preview = null;
+        tab.previewUnavailable = false;
         if (tab.webView != null) {
             tab.webView.onPause();
         }
@@ -5566,6 +6120,13 @@ public class MainActivity extends AppCompatActivity {
         if (activeTab != null && activeTab.start) {
             renderBookmarks();
         }
+        if (tabOverviewGrid != null && tabSwitcherDialog != null
+                && tabSwitcherDialog.isShowing()) {
+            if (tabOverviewGrid.getLayoutManager() instanceof GridLayoutManager) {
+                ((GridLayoutManager) tabOverviewGrid.getLayoutManager())
+                        .setSpanCount(calculateTabGridSpanCount());
+            }
+        }
     }
 
     @Override
@@ -5587,6 +6148,14 @@ public class MainActivity extends AppCompatActivity {
             fileChooserCallback.onReceiveValue(null);
             fileChooserCallback = null;
         }
+        if (tabActionSheet != null) {
+            tabActionSheet.dismiss();
+            tabActionSheet = null;
+        }
+        if (tabSwitcherDialog != null) {
+            tabSwitcherDialog.dismiss();
+            tabSwitcherDialog = null;
+        }
         if (isClearCookiesOnExit() && isFinishing()) {
             CookieManager.getInstance().removeAllCookies(null);
             CookieManager.getInstance().flush();
@@ -5604,21 +6173,12 @@ public class MainActivity extends AppCompatActivity {
         FastDownloadManager.get(this).removeListener(mediaDownloadListener);
         mediaDownloadRows.clear();
         for (Tab tab : new ArrayList<>(tabs)) {
-            removeScriptlets(tab);
-            if (tab.sniffer != null) {
-                tab.sniffer.release();
-                tab.sniffer = null;
-            }
-            WebView wv = tab.webView;
-            webContainer.removeView(wv);
-            wv.stopLoading();
-            wv.setWebChromeClient(null);
-            wv.setWebViewClient(null);
-            wv.removeJavascriptInterface(MediaBridge.NAME);
-            wv.destroy();
+            releaseTab(tab);
         }
         tabs.clear();
+        activeTabIndex = -1;
         webView = null;
+        mediaSniffer = null;
         super.onDestroy();
     }
 }
