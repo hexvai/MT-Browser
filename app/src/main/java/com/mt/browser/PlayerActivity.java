@@ -2,12 +2,17 @@ package com.mt.browser;
 
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.GestureDetector;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.WebSettings;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
@@ -76,6 +81,10 @@ public class PlayerActivity extends AppCompatActivity {
     /** Empty string means "let ExoPlayer auto-detect the format". */
     private static final String MIME_AUTO = "";
 
+    /** Seconds skipped per double-tap on the left/right half of the video. */
+    private static final long DOUBLE_TAP_SEEK_MS = 10_000L;
+    private static final long SEEK_FEEDBACK_VISIBLE_MS = 650L;
+
     private static final String FALLBACK_BROWSER_UA =
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
@@ -102,11 +111,43 @@ public class PlayerActivity extends AppCompatActivity {
 
     @Nullable
     private ExoPlayer player;
+    private PlayerView playerView;
     private DefaultHttpDataSource.Factory httpFactory;
     private FrameLayout errorOverlay;
     private TextView errorMessage;
     private TextView errorDetail;
     private TextView playerTitle;
+    private View seekFeedback;
+    private ImageView seekFeedbackIcon;
+    private TextView seekFeedbackText;
+    private GestureDetector doubleTapDetector;
+
+    private long previousDownTime;
+    private float previousDownRawX;
+    private float previousDownRawY;
+    private int doubleTapSlop;
+    private boolean controlsVisibleOnFirstTap;
+    private boolean doubleTapHandled;
+    private boolean swallowTouchUntilUp;
+
+    private final Runnable hideSeekFeedbackRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (seekFeedback == null) {
+                return;
+            }
+            seekFeedback.animate().cancel();
+            seekFeedback.animate()
+                    .alpha(0f)
+                    .setDuration(180)
+                    .withEndAction(() -> {
+                        if (seekFeedback != null) {
+                            seekFeedback.setVisibility(View.GONE);
+                        }
+                    })
+                    .start();
+        }
+    };
 
     private String currentUrl;
     private String currentTitle;
@@ -150,12 +191,27 @@ public class PlayerActivity extends AppCompatActivity {
             return;
         }
 
-        PlayerView playerView = findViewById(R.id.playerView);
+        playerView = findViewById(R.id.playerView);
         playerTitle = findViewById(R.id.playerTitle);
         errorOverlay = findViewById(R.id.errorOverlay);
         errorMessage = findViewById(R.id.errorMessage);
         errorDetail = findViewById(R.id.errorDetail);
         Button errorRetryBtn = findViewById(R.id.errorRetryBtn);
+        seekFeedback = findViewById(R.id.seekFeedback);
+        seekFeedbackIcon = findViewById(R.id.seekFeedbackIcon);
+        seekFeedbackText = findViewById(R.id.seekFeedbackText);
+        doubleTapSlop = ViewConfiguration.get(this).getScaledDoubleTapSlop();
+        doubleTapDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onDown(@NonNull MotionEvent e) {
+                return true;
+            }
+
+            @Override
+            public boolean onDoubleTap(@NonNull MotionEvent e) {
+                return handleDoubleTapSeek(e);
+            }
+        });
 
         if (currentTitle != null && !currentTitle.isEmpty()) {
             playerTitle.setText(currentTitle);
@@ -548,6 +604,163 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     // ---------------------------------------------------------------------------------
+    // Double-tap seek (left half rewinds, right half forwards)
+    // ---------------------------------------------------------------------------------
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN && playerView != null) {
+            long now = SystemClock.uptimeMillis();
+            double dx = ev.getRawX() - previousDownRawX;
+            double dy = ev.getRawY() - previousDownRawY;
+            boolean followUpTap = previousDownTime > 0
+                    && now - previousDownTime <= ViewConfiguration.getDoubleTapTimeout()
+                    && dx * dx + dy * dy <= (double) doubleTapSlop * doubleTapSlop;
+            if (!followUpTap) {
+                // Only honour controller hit areas when controls were already open before
+                // the gesture; a quick second tap after revealing controls must still seek.
+                controlsVisibleOnFirstTap =
+                        playerView.isControllerFullyVisible();
+            }
+            previousDownTime = now;
+            previousDownRawX = ev.getRawX();
+            previousDownRawY = ev.getRawY();
+        }
+        if (doubleTapDetector != null) {
+            doubleTapDetector.onTouchEvent(ev);
+        }
+        if (doubleTapHandled) {
+            doubleTapHandled = false;
+            swallowTouchUntilUp = true;
+        }
+        if (swallowTouchUntilUp) {
+            // Consume the rest of the second tap so it cannot also click a control.
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                swallowTouchUntilUp = false;
+            }
+            return true;
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    private boolean handleDoubleTapSeek(@NonNull MotionEvent e) {
+        if (player == null || playerView == null) {
+            return false;
+        }
+        if (errorOverlay != null && errorOverlay.getVisibility() == View.VISIBLE) {
+            return false;
+        }
+        if (controlsVisibleOnFirstTap && isTapOnPlayerControls(e)) {
+            return false;
+        }
+        int state = player.getPlaybackState();
+        if (state == Player.STATE_IDLE) {
+            return false;
+        }
+
+        int[] location = new int[2];
+        playerView.getLocationOnScreen(location);
+        float tapX = e.getRawX() - location[0];
+        boolean forward = tapX >= playerView.getWidth() / 2f;
+
+        long position = player.getCurrentPosition();
+        long duration = player.getDuration();
+        long target = forward ? position + DOUBLE_TAP_SEEK_MS : position - DOUBLE_TAP_SEEK_MS;
+        if (target < 0) {
+            target = 0;
+        }
+        if (duration != C.TIME_UNSET && duration > 0 && target > duration) {
+            target = duration;
+        }
+        player.seekTo(target);
+        if (state == Player.STATE_ENDED) {
+            player.play();
+        }
+        showSeekFeedback(forward);
+        doubleTapHandled = true;
+        return true;
+    }
+
+    /** True when the touch lands on an interactive playback control. */
+    private boolean isTapOnPlayerControls(@NonNull MotionEvent e) {
+        if (playerView == null || !playerView.isControllerFullyVisible()) {
+            return false;
+        }
+        View controller = playerView.findViewById(
+                androidx.media3.ui.R.id.exo_controller);
+        if (controller == null || controller.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        int[] rootLoc = new int[2];
+        playerView.getLocationOnScreen(rootLoc);
+        float x = e.getRawX() - rootLoc[0];
+        float y = e.getRawY() - rootLoc[1];
+        return isPointOnControl(controller, playerView, rootLoc, x, y);
+    }
+
+    private boolean isPointOnControl(@NonNull View view, @NonNull View root,
+                                     @NonNull int[] rootLoc, float x, float y) {
+        if (view.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        if (view != root) {
+            int[] loc = new int[2];
+            view.getLocationOnScreen(loc);
+            float left = loc[0] - rootLoc[0];
+            float top = loc[1] - rootLoc[1];
+            if (x < left || x > left + view.getWidth()
+                    || y < top || y > top + view.getHeight()) {
+                return false;
+            }
+            int id = view.getId();
+            if (view.isClickable() || view.isLongClickable()
+                    || id == androidx.media3.ui.R.id.exo_bottom_bar
+                    || id == androidx.media3.ui.R.id.exo_progress
+                    || id == androidx.media3.ui.R.id.exo_progress_placeholder) {
+                return true;
+            }
+        }
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup) view;
+            for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                if (isPointOnControl(group.getChildAt(i), root, rootLoc, x, y)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void showSeekFeedback(boolean forward) {
+        if (seekFeedback == null) {
+            return;
+        }
+        if (seekFeedbackIcon != null) {
+            seekFeedbackIcon.setImageResource(forward
+                    ? R.drawable.ic_player_fast_forward
+                    : R.drawable.ic_player_fast_rewind);
+        }
+        if (seekFeedbackText != null) {
+            seekFeedbackText.setText((forward ? "+" : "-")
+                    + (DOUBLE_TAP_SEEK_MS / 1000L) + "s");
+        }
+        seekFeedback.animate().cancel();
+        seekFeedback.removeCallbacks(hideSeekFeedbackRunnable);
+        seekFeedback.setVisibility(View.VISIBLE);
+        seekFeedback.setAlpha(0f);
+        seekFeedback.setScaleX(0.92f);
+        seekFeedback.setScaleY(0.92f);
+        seekFeedback.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(120)
+                .start();
+        seekFeedback.postDelayed(hideSeekFeedbackRunnable, SEEK_FEEDBACK_VISIBLE_MS);
+    }
+
+    // ---------------------------------------------------------------------------------
     // Lifecycle / window
     // ---------------------------------------------------------------------------------
 
@@ -612,11 +825,20 @@ public class PlayerActivity extends AppCompatActivity {
                     && player.getPlaybackState() != Player.STATE_ENDED;
             player.pause();
         }
+        if (seekFeedback != null) {
+            seekFeedback.removeCallbacks(hideSeekFeedbackRunnable);
+            seekFeedback.animate().cancel();
+            seekFeedback.setVisibility(View.GONE);
+        }
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
     @Override
     protected void onDestroy() {
+        if (seekFeedback != null) {
+            seekFeedback.removeCallbacks(hideSeekFeedbackRunnable);
+            seekFeedback.animate().cancel();
+        }
         if (player != null) {
             player.release();
             player = null;
