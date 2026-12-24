@@ -35,7 +35,7 @@ public final class BookmarkStore {
     private static final String PREFS = "mt_bookmarks";
     private static final String KEY_ITEMS = "items";
     private static final String KEY_DEFAULTS_VERSION = "defaults_version";
-    private static final int DEFAULTS_VERSION = 2;
+    private static final int DEFAULTS_VERSION = 3;
 
     private final SharedPreferences prefs;
 
@@ -48,24 +48,38 @@ public final class BookmarkStore {
                     .putInt(KEY_DEFAULTS_VERSION, DEFAULTS_VERSION)
                     .apply();
         } else if (prefs.getInt(KEY_DEFAULTS_VERSION, 1) < DEFAULTS_VERSION) {
+            // v3 removes the old default YouTube/Tezy shortcuts and adds Google, while
+            // keeping any bookmarks the user added themselves.
             List<Bookmark> items = decode(prefs.getString(KEY_ITEMS, "[]"));
-            boolean hasTezy = false;
-            for (Bookmark bookmark : items) {
-                if (bookmark.title.equalsIgnoreCase("Tezy")
-                        || bookmark.url.equalsIgnoreCase("https://www.mykamababa.com/")) {
-                    hasTezy = true;
-                    break;
+            boolean hasGoogle = false;
+            for (int i = items.size() - 1; i >= 0; i--) {
+                Bookmark bookmark = items.get(i);
+                if ("default-youtube".equals(bookmark.id)
+                        || "default-tezy".equals(bookmark.id)) {
+                    items.remove(i);
+                } else if (isGoogleHome(bookmark.url)) {
+                    hasGoogle = true;
                 }
             }
-            if (!hasTezy) {
-                items.add(new Bookmark("default-tezy", "Tezy",
-                        "https://www.mykamababa.com/"));
+            if (!hasGoogle) {
+                items.add(0, new Bookmark("default-google",
+                        app.getString(R.string.bookmark_google),
+                        "https://www.google.com/"));
             }
             prefs.edit()
                     .putString(KEY_ITEMS, encode(items))
                     .putInt(KEY_DEFAULTS_VERSION, DEFAULTS_VERSION)
                     .apply();
         }
+    }
+
+    private static boolean isGoogleHome(@NonNull String url) {
+        String value = url.trim().toLowerCase(java.util.Locale.ROOT);
+        return value.equals("https://www.google.com/")
+                || value.equals("https://google.com/")
+                || value.equals("https://www.google.com")
+                || value.equals("https://google.com")
+                || value.equals("google.com");
     }
 
     @NonNull
@@ -108,13 +122,12 @@ public final class BookmarkStore {
     @NonNull
     private static List<Bookmark> defaults(@NonNull Context context) {
         List<Bookmark> items = new ArrayList<>();
+        items.add(new Bookmark("default-google",
+                context.getString(R.string.bookmark_google), "https://www.google.com/"));
         items.add(new Bookmark("default-facebook",
                 context.getString(R.string.bookmark_facebook), "https://www.facebook.com/"));
-        items.add(new Bookmark("default-youtube",
-                context.getString(R.string.bookmark_youtube), "https://www.youtube.com/"));
         items.add(new Bookmark("default-instagram",
                 context.getString(R.string.bookmark_instagram), "https://www.instagram.com/"));
-        items.add(new Bookmark("default-tezy", "Tezy", "https://www.mykamababa.com/"));
         return items;
     }
 

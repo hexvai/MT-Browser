@@ -80,6 +80,8 @@ public class MainActivity extends AppCompatActivity {
 
     private static final String HOME_URL = "https://duckduckgo.com/";
     private static final String SEARCH_URL = "https://duckduckgo.com/?q=";
+    // Engine indices: 0 = DuckDuckGo, 1 = Google, 2 = Bing. Default: Google.
+    private static final int DEFAULT_SEARCH_ENGINE = 1;
     private static final String DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -1744,7 +1746,7 @@ public class MainActivity extends AppCompatActivity {
     private void showSearchEngineDialog() {
         String[] engines = {"DuckDuckGo", "Google", "Bing"};
         int selected = getSharedPreferences(PREF_BROWSER_SETTINGS, MODE_PRIVATE)
-                .getInt(KEY_SEARCH_ENGINE, 0);
+                .getInt(KEY_SEARCH_ENGINE, DEFAULT_SEARCH_ENGINE);
         final int clamped = Math.max(0, Math.min(selected, engines.length - 1));
         new AlertDialog.Builder(this)
                 .setTitle(R.string.search_engine)
@@ -4033,7 +4035,7 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         int engine = getSharedPreferences(PREF_BROWSER_SETTINGS, MODE_PRIVATE)
-                .getInt(KEY_SEARCH_ENGINE, 0);
+                .getInt(KEY_SEARCH_ENGINE, DEFAULT_SEARCH_ENGINE);
         String searchUrl = engine == 1
                 ? "https://www.google.com/search?q="
                 : engine == 2 ? "https://www.bing.com/search?q=" : SEARCH_URL;
