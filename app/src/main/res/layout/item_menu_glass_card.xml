@@ -32,12 +32,12 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:ellipsize="end"
+        android:ellipsize="none"
         android:fontFamily="sans-serif-medium"
         android:gravity="center"
         android:includeFontPadding="false"
         android:lineSpacingExtra="1dp"
-        android:maxLines="2"
+        android:maxLines="3"
         android:textColor="#DDE5F7"
         android:textSize="11.5sp" />
 </LinearLayout>

@@ -1258,15 +1258,6 @@ public class MainActivity extends AppCompatActivity {
         boolean wide = widthDp >= 480f;
 
         android.widget.ScrollView scroll = content.findViewById(R.id.menuScroll);
-        if (scroll != null) {
-            int available = Math.max(dp(160), metrics.heightPixels - dp(150));
-            int scrollHeight = Math.min(Math.min(
-                    Math.round(metrics.heightPixels * 0.66f), available), dp(720));
-            scrollHeight = Math.max(scrollHeight, dp(160));
-            ViewGroup.LayoutParams lp = scroll.getLayoutParams();
-            lp.height = scrollHeight;
-            scroll.setLayoutParams(lp);
-        }
         LinearLayout container = content.findViewById(R.id.menuContainer);
 
         // Primary browser actions.
@@ -1398,8 +1389,101 @@ public class MainActivity extends AppCompatActivity {
         if (sheet != null) {
             sheet.setBackgroundColor(android.graphics.Color.TRANSPARENT);
         }
-        dialog.getBehavior().setState(
+        com.google.android.material.bottomsheet.BottomSheetBehavior<FrameLayout> behavior =
+                dialog.getBehavior();
+        behavior.setSkipCollapsed(true);
+        behavior.setState(
                 com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED);
+        if (scroll != null) {
+            scroll.post(() -> {
+                if (!dialog.isShowing()) {
+                    return;
+                }
+                View sheetView = dialog.findViewById(
+                        com.google.android.material.R.id.design_bottom_sheet);
+                if (sheetView == null || !(sheetView.getParent() instanceof View)) {
+                    return;
+                }
+                View parent = (View) sheetView.getParent();
+                fitMenuScrollHeight(dialog, content, scroll);
+                final int[] lastSize = {parent.getWidth(), parent.getHeight()};
+                parent.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                    int newWidth = r - l;
+                    int newHeight = b - t;
+                    if (newWidth == lastSize[0] && newHeight == lastSize[1]) {
+                        return;
+                    }
+                    lastSize[0] = newWidth;
+                    lastSize[1] = newHeight;
+                    if (!dialog.isShowing()) {
+                        return;
+                    }
+                    scroll.post(() -> fitMenuScrollHeight(dialog, content, scroll));
+                });
+            });
+        }
+    }
+
+    /**
+     * Sizes the menu scroll viewport to its content, capped by the real space inside the
+     * bottom sheet. Keeps the glass panel within the screen so no card or header is cut off.
+     */
+    private void fitMenuScrollHeight(@NonNull BottomSheetDialog dialog, @NonNull View content,
+                                     @Nullable View scroll) {
+        if (scroll == null || !dialog.isShowing()) {
+            return;
+        }
+        View sheet = dialog.findViewById(com.google.android.material.R.id.design_bottom_sheet);
+        if (sheet == null || !(sheet.getParent() instanceof View)) {
+            return;
+        }
+        View parent = (View) sheet.getParent();
+        int parentHeight = parent.getHeight();
+        int parentWidth = parent.getWidth();
+        if (parentHeight <= 0 || parentWidth <= 0) {
+            return;
+        }
+
+        int chrome = 0;
+        for (int i = 0; i < content.getChildCount(); i++) {
+            View child = content.getChildAt(i);
+            if (child == scroll || child.getVisibility() == View.GONE) {
+                continue;
+            }
+            chrome += child.getHeight();
+            ViewGroup.LayoutParams lp = child.getLayoutParams();
+            if (lp instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                chrome += mlp.topMargin + mlp.bottomMargin;
+            }
+        }
+
+        int available = parentHeight - chrome - dp(6);
+        if (available <= 0) {
+            return;
+        }
+        View container = scroll.findViewById(R.id.menuContainer);
+        if (container == null) {
+            return;
+        }
+        int width = container.getWidth();
+        if (width <= 0) {
+            width = scroll.getWidth() - scroll.getPaddingLeft() - scroll.getPaddingRight();
+        }
+        if (width <= 0) {
+            width = parentWidth;
+        }
+        container.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int natural = container.getMeasuredHeight()
+                + scroll.getPaddingTop() + scroll.getPaddingBottom();
+        int target = Math.min(natural, available);
+        ViewGroup.LayoutParams lp = scroll.getLayoutParams();
+        if (lp != null && lp.height != target) {
+            lp.height = target;
+            scroll.setLayoutParams(lp);
+        }
     }
 
     private static final class MenuGlassSpec {
@@ -1426,17 +1510,18 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.VERTICAL);
-        int hPad = dp(compact ? 10 : 16);
+        int hPad = dp(compact ? 8 : 16);
         grid.setPadding(hPad, 0, hPad, dp(4));
         container.addView(grid, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        int cardHeight = dp(wide ? 96 : compact ? 82 : 88);
-        int margin = dp(compact ? 3 : 4);
+        int cardMinHeight = dp(wide ? 96 : compact ? 82 : 88);
+        int margin = dp(compact ? 2 : 4);
         for (int i = 0; i < specs.size(); i += 4) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setBaselineAligned(false);
+            row.setMinimumHeight(cardMinHeight + margin * 2);
             for (int j = 0; j < 4; j++) {
                 int idx = i + j;
                 LinearLayout.LayoutParams cellParams = new LinearLayout.LayoutParams(
@@ -1445,14 +1530,16 @@ public class MainActivity extends AppCompatActivity {
                 if (idx < specs.size()) {
                     View cell = getLayoutInflater().inflate(
                             R.layout.item_menu_glass_card, row, false);
+                    cell.setMinimumHeight(cardMinHeight);
                     bindGlassMenuCell(cell, specs.get(idx), idx % 2 == 1, compact, wide);
                     row.addView(cell, cellParams);
                 } else {
                     row.addView(new View(this), cellParams);
                 }
             }
+            // Wrap content so taller labels (large fonts / narrow screens) are never clipped.
             grid.addView(row, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, cardHeight + margin * 2));
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
     }
 
