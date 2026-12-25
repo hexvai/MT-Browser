@@ -223,14 +223,14 @@ final class PermissionManager {
                 == PackageManager.PERMISSION_GRANTED) {
             return;
         }
-        if (host.browserPrefs != null
-                && host.browserPrefs.getBoolean("notif_perm_asked", false)
+        if (host.browserSettings.prefs() != null
+                && host.browserSettings.prefs().getBoolean("notif_perm_asked", false)
                 && !host.shouldShowRequestPermissionRationale(
                         Manifest.permission.POST_NOTIFICATIONS)) {
             return; // permanently denied: do not nag on every download
         }
-        if (host.browserPrefs != null) {
-            host.browserPrefs.edit().putBoolean("notif_perm_asked", true).apply();
+        if (host.browserSettings.prefs() != null) {
+            host.browserSettings.prefs().edit().putBoolean("notif_perm_asked", true).apply();
         }
         host.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
                 REQUEST_NOTIFICATIONS);
