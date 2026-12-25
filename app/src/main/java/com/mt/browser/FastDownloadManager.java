@@ -145,6 +145,13 @@ public final class FastDownloadManager {
         public volatile int partsCount;
         /** Caller supplied a display name with its own extension; keep it if possible. */
         volatile boolean keepFileName;
+        /**
+         * Whether an empty in-memory cookie may be filled from the default profile's
+         * CookieManager on retry/resume. Disabled for downloads started from private
+         * tabs or with an explicitly captured cookie, so normal-profile cookies can
+         * never leak into them after a pause or process restart.
+         */
+        volatile boolean allowGlobalCookieFallback = true;
         /** Bumped on pause/cancel/resume/retry so stale worker threads can't touch state. */
         volatile int runToken;
         /** True while a worker owns the on-disk files. Guarded by synchronized(task). */
@@ -230,6 +237,7 @@ public final class FastDownloadManager {
                 o.put("connections", connections);
                 o.put("partsCount", partsCount);
                 o.put("keepFileName", keepFileName);
+                o.put("cookieFallback", allowGlobalCookieFallback);
             } catch (Exception ignored) {
             }
             return o;
@@ -251,6 +259,7 @@ public final class FastDownloadManager {
             t.etag = emptyToNull(o.optString("etag", ""));
             t.lastModified = emptyToNull(o.optString("lastModified", ""));
             t.keepFileName = o.optBoolean("keepFileName", false);
+            t.allowGlobalCookieFallback = o.optBoolean("cookieFallback", true);
             t.partsCount = Math.max(0, Math.min(16, o.optInt("partsCount", 0)));
             t.fileUri = emptyToNull(o.optString("fileUri", ""));
             t.error = emptyToNull(o.optString("error", ""));
@@ -282,6 +291,7 @@ public final class FastDownloadManager {
 
     private final Context appContext;
     private final SharedPreferences prefs;
+    private final DownloadStore store;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Map<String, Task> tasks = new LinkedHashMap<>();
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
@@ -295,7 +305,6 @@ public final class FastDownloadManager {
     private final ExecutorService ioPool = new ThreadPoolExecutor(
             16, 16, 30L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(128),
             new ThreadPoolExecutor.AbortPolicy());
-    private final ExecutorService persistPool = Executors.newSingleThreadExecutor();
     private volatile long lastServiceEnsureAt = 0;
     private final ScheduledExecutorService monitorPool =
             Executors.newSingleThreadScheduledExecutor();
@@ -328,10 +337,13 @@ public final class FastDownloadManager {
     private FastDownloadManager(@NonNull Context context) {
         appContext = context.getApplicationContext();
         prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        store = new DownloadStore(appContext);
         loadTasks();
+        reconcileWorkState();
         cleanupStaleWorkDirs();
         // Publish the singleton first, then re-schedule queued/running tasks that
-        // survived a process restart (paused tasks stay paused).
+        // survived a process restart (paused tasks stay paused, failed tasks keep
+        // their part files for Retry).
         mainHandler.post(this::resumeRecoveredTasks);
     }
 
@@ -428,7 +440,7 @@ public final class FastDownloadManager {
                               @Nullable String contentDisposition, @Nullable String mimeType,
                               @Nullable String referer) {
         return startTask(url, userAgent, contentDisposition, mimeType, referer,
-                null, null, null);
+                null, null, null, true);
     }
 
     /**
@@ -447,8 +459,25 @@ public final class FastDownloadManager {
                               @Nullable String contentDisposition, @Nullable String mimeType,
                               @Nullable String referer, @Nullable Map<String, String> extraHeaders,
                               @Nullable String forcedName, @Nullable String forcedCookie) {
+        // Callers of this overload have already resolved the cookie from the
+        // originating tab's profile. Never fall back to the default CookieManager.
         return startTask(url, userAgent, contentDisposition, mimeType, referer,
-                forcedName, forcedCookie, extraHeaders);
+                forcedName, forcedCookie, extraHeaders, false);
+    }
+
+    /**
+     * Full-control variant. When {@code allowGlobalCookieFallback} is false, an empty
+     * cookie is never filled from the default profile's CookieManager (not even after
+     * a process restart), so private-profile credentials cannot leak into the task.
+     */
+    @Nullable
+    public Task startDownload(@NonNull String url, @Nullable String userAgent,
+                              @Nullable String contentDisposition, @Nullable String mimeType,
+                              @Nullable String referer, @Nullable Map<String, String> extraHeaders,
+                              @Nullable String forcedName, @Nullable String forcedCookie,
+                              boolean allowGlobalCookieFallback) {
+        return startTask(url, userAgent, contentDisposition, mimeType, referer,
+                forcedName, forcedCookie, extraHeaders, allowGlobalCookieFallback);
     }
 
     @Nullable
@@ -456,7 +485,8 @@ public final class FastDownloadManager {
                            @Nullable String contentDisposition, @Nullable String mimeType,
                            @Nullable String referer, @Nullable String forcedName,
                            @Nullable String forcedCookie,
-                           @Nullable Map<String, String> extraHeaders) {
+                           @Nullable Map<String, String> extraHeaders,
+                           boolean allowGlobalCookieLookup) {
         if (!isHttpUrl(url)) {
             return null;
         }
@@ -470,16 +500,21 @@ public final class FastDownloadManager {
 
         String cookie = forcedCookie;
         if (cookie == null) {
-            try {
-                cookie = CookieManager.getInstance().getCookie(url);
-            } catch (Exception ignored) {
-                // CookieManager may not be initialised yet.
+            if (allowGlobalCookieLookup) {
+                try {
+                    cookie = CookieManager.getInstance().getCookie(url);
+                } catch (Exception ignored) {
+                    // CookieManager may not be initialised yet.
+                }
+            } else {
+                cookie = "";
             }
         }
 
         Task task = new Task(UUID.randomUUID().toString(), url, fileName,
                 mimeType, userAgent, cookie, referer, getConnections());
         task.keepFileName = forcedName != null && !forcedName.trim().isEmpty();
+        task.allowGlobalCookieFallback = allowGlobalCookieLookup;
         task.extraHeaders.putAll(sanitizeExtraHeaders(extraHeaders));
 
         Task duplicate = null;
@@ -503,7 +538,6 @@ public final class FastDownloadManager {
             }
             return duplicate;
         }
-        persist();
         enqueueRun(task);
         return task;
     }
@@ -531,10 +565,10 @@ public final class FastDownloadManager {
             task.status = STATUS_PAUSED;
             task.error = null;
             task.speedBps = 0;
+            saveTask(task);
             calls = new ArrayList<>(task.calls);
         }
         cancelCalls(calls);
-        persist();
         notifyChanged();
         return true;
     }
@@ -571,13 +605,13 @@ public final class FastDownloadManager {
             task.error = ERROR_CANCELED;
             task.speedBps = 0;
             task.partsCount = 0;
+            saveTask(task);
             calls = new ArrayList<>(task.calls);
         }
         cancelCalls(calls);
         // Safe even while a worker is unwinding: the worker sees the bumped token,
         // stops touching state, and its finally block cleans the directory again.
         deleteWorkDir(task);
-        persist();
         notifyChanged();
     }
 
@@ -595,6 +629,7 @@ public final class FastDownloadManager {
                     task.error = ERROR_CANCELED;
                     task.speedBps = 0;
                     task.partsCount = 0;
+                    saveTask(task);
                     active.add(task);
                     calls.addAll(task.calls);
                 }
@@ -605,7 +640,6 @@ public final class FastDownloadManager {
             deleteWorkDir(task);
         }
         if (!active.isEmpty()) {
-            persist();
             notifyChanged();
         }
     }
@@ -628,7 +662,7 @@ public final class FastDownloadManager {
             tasks.remove(id);
         }
         deleteWorkDir(task);
-        persist();
+        deleteTask(id);
         notifyChanged();
     }
 
@@ -669,8 +703,8 @@ public final class FastDownloadManager {
         }
         for (Task task : removed) {
             deleteWorkDir(task);
+            deleteTask(task.id);
         }
-        persist();
         notifyChanged();
     }
 
@@ -683,7 +717,6 @@ public final class FastDownloadManager {
         controlPool.shutdownNow();
         ioPool.shutdownNow();
         monitorPool.shutdownNow();
-        persistPool.shutdown();
     }
 
     // ------------------------------------------------------------------
@@ -705,6 +738,9 @@ public final class FastDownloadManager {
             task.speedBps = 0;
             task.finishedAt = 0;
             token = ++task.runToken;
+            // Persist QUEUED before scheduling so a process death right after a
+            // Retry/Resume still auto-resumes instead of reverting to FAILED/PAUSED.
+            saveTask(task);
         }
         ensureService();
         notifyChanged();
@@ -752,12 +788,14 @@ public final class FastDownloadManager {
             task.speedBps = 0;
             task.error = null;
             task.workerRunning = true;
+            saveTask(task);
         }
         ensureService();
         notifyChanged();
 
         File tempDir = workDir(task);
         long[] last = {SystemClock.elapsedRealtime(), task.downloaded.get()};
+        final long[] lastCheckpoint = {0L};
         ScheduledFuture<?> monitor = monitorPool.scheduleAtFixedRate(() -> {
             long now = SystemClock.elapsedRealtime();
             long downloaded = task.downloaded.get();
@@ -767,13 +805,21 @@ public final class FastDownloadManager {
             }
             last[0] = now;
             last[1] = downloaded;
+            if (now - lastCheckpoint[0] >= 2000L) {
+                lastCheckpoint[0] = now;
+                // Periodic durable progress checkpoint for display after process death;
+                // actual resume bytes always come from the part files on disk.
+                store.updateProgress(task.id, downloaded);
+            }
             notifyChanged();
         }, 0, 500, TimeUnit.MILLISECONDS);
 
         try {
-            if (task.cookie == null || task.cookie.isEmpty()) {
+            if (task.allowGlobalCookieFallback
+                    && (task.cookie == null || task.cookie.isEmpty())) {
                 // Cookies are never persisted; recover the session cookie for retries
-                // and for downloads restored after process death.
+                // and for downloads restored after process death when default-profile
+                // cookie lookup was allowed for this task.
                 try {
                     String restored = CookieManager.getInstance().getCookie(task.url);
                     if (restored != null && !restored.isEmpty()) {
@@ -787,11 +833,23 @@ public final class FastDownloadManager {
             }
 
             Probe probe = probe(task, token);
+            if (task.partsCount <= 0 && partBytes(tempDir) > 0) {
+                // Backward-compatible recovery: old snapshots may not have persisted
+                // partsCount. A lone part_0 is unambiguously a single-stream payload;
+                // multi-part layouts always have persisted metadata before downloads.
+                int inferred = inferLegacyPartsCount(tempDir, probe.totalBytes);
+                if (inferred > 0) {
+                    task.partsCount = inferred;
+                    task.connections = inferred;
+                }
+            }
             boolean hadPartial = task.partsCount > 0 && partBytes(tempDir) > 0;
             boolean remoteChanged = false;
             if (hadPartial) {
-                if (probe.totalBytes <= 0
-                        || (task.totalBytes > 0 && probe.totalBytes != task.totalBytes)) {
+                // A probe without a usable length/validator cannot prove the remote
+                // changed; keep the partial bytes and let Range/If-Range validate.
+                if (probe.totalBytes > 0 && task.totalBytes > 0
+                        && probe.totalBytes != task.totalBytes) {
                     remoteChanged = true;
                 }
                 if (validatorChanged(task.etag, probe.etag)
@@ -804,10 +862,18 @@ public final class FastDownloadManager {
                 resetWorkDir(tempDir, task);
             }
 
-            task.totalBytes = probe.totalBytes;
-            task.finalUrl = probe.finalUrl;
-            task.etag = probe.etag;
-            task.lastModified = probe.lastModified;
+            if (probe.totalBytes > 0 || task.totalBytes <= 0) {
+                task.totalBytes = probe.totalBytes;
+            }
+            if (probe.finalUrl != null) {
+                task.finalUrl = probe.finalUrl;
+            }
+            if (probe.etag != null && !probe.etag.isEmpty()) {
+                task.etag = probe.etag;
+            }
+            if (probe.lastModified != null && !probe.lastModified.isEmpty()) {
+                task.lastModified = probe.lastModified;
+            }
             if (probe.contentDisposition != null
                     && !(task.keepFileName && hasFileExtension(task.fileName))) {
                 String probedName = URLUtil.guessFileName(
@@ -856,7 +922,7 @@ public final class FastDownloadManager {
             }
             boolean mergedReady = parts > 1 && stagedMerged.isFile()
                     && task.totalBytes > 0 && stagedMerged.length() == task.totalBytes;
-            persist();
+            saveTask(task);
 
             if (mergedReady) {
                 // Interrupted while copying to Downloads: the merged payload is
@@ -965,7 +1031,7 @@ public final class FastDownloadManager {
                 }
                 task.notifyAll();
             }
-            persist();
+            saveTask(task);
             notifyChanged();
         }
     }
@@ -979,7 +1045,7 @@ public final class FastDownloadManager {
             task.error = message;
             task.speedBps = 0;
         }
-        persist();
+        saveTask(task);
         notifyChanged();
     }
 
@@ -1047,11 +1113,7 @@ public final class FastDownloadManager {
                 throw new IOException(ERROR_CANCELED);
             }
             long existing = part.isFile() ? part.length() : 0;
-            if (task.totalBytes <= 0 && existing > 0) {
-                // No known length to validate a resume offset against: start clean.
-                deleteQuietly(part);
-                existing = 0;
-            } else if (task.totalBytes > 0 && existing > task.totalBytes) {
+            if (task.totalBytes > 0 && existing > task.totalBytes) {
                 deleteQuietly(part);
                 existing = 0;
             }
@@ -1115,27 +1177,47 @@ public final class FastDownloadManager {
                     deleteQuietly(part);
                     task.downloaded.set(0);
                     offset = 0;
-                    String newEtag = response.header("ETag");
-                    String newModified = response.header("Last-Modified");
-                    if (newEtag != null && !newEtag.isEmpty()) {
-                        task.etag = newEtag;
-                    }
-                    if (newModified != null && !newModified.isEmpty()) {
-                        task.lastModified = newModified;
-                    }
+                    String freshEtag = response.header("ETag");
+                    String freshModified = response.header("Last-Modified");
+                    task.etag = freshEtag != null && !freshEtag.isEmpty() ? freshEtag : null;
+                    task.lastModified = freshModified != null && !freshModified.isEmpty()
+                            ? freshModified : null;
                 } else if (code == 206) {
                     String contentRange = response.header("Content-Range");
                     long rangeStart = parseRangeStart(contentRange);
                     if (rangeStart >= 0 && rangeStart != offset) {
-                        throw new IOException("Unexpected range");
+                        // Cannot safely append: drop the partial and restart cleanly.
+                        deleteQuietly(part);
+                        task.downloaded.set(0);
+                        task.totalBytes = -1;
+                        task.etag = null;
+                        task.lastModified = null;
+                        throw new IOException(ERROR_INCOMPLETE);
                     }
                     long rangeTotal = parseRangeTotal(contentRange);
+                    String respEtag = response.header("ETag");
+                    String respModified = response.header("Last-Modified");
+                    if (validatorChanged(task.etag, respEtag)
+                            || validatorChanged(task.lastModified, respModified)) {
+                        // Server ignored If-Range and sent bytes from a different
+                        // representation: discard the partial file and restart.
+                        deleteQuietly(part);
+                        task.downloaded.set(0);
+                        task.etag = respEtag != null && !respEtag.isEmpty() ? respEtag : null;
+                        task.lastModified = respModified != null && !respModified.isEmpty()
+                                ? respModified : null;
+                        task.totalBytes = rangeTotal > 0 ? rangeTotal : -1;
+                        throw new IOException(ERROR_INCOMPLETE);
+                    }
                     if (rangeTotal > 0 && task.totalBytes > 0
                             && rangeTotal != task.totalBytes) {
                         // Remote size changed under a resumed request: restart next attempt.
                         deleteQuietly(part);
                         task.downloaded.set(0);
                         task.totalBytes = rangeTotal;
+                        task.etag = respEtag != null && !respEtag.isEmpty() ? respEtag : null;
+                        task.lastModified = respModified != null && !respModified.isEmpty()
+                                ? respModified : null;
                         throw new IOException(ERROR_INCOMPLETE);
                     }
                     if (rangeTotal > 0 && task.totalBytes <= 0) {
@@ -1143,6 +1225,23 @@ public final class FastDownloadManager {
                     }
                 } else if (code == 416) {
                     long size = part.isFile() ? part.length() : 0;
+                    long rangeTotal = parseRangeTotal(response.header("Content-Range"));
+                    if (rangeTotal >= 0 && task.totalBytes > 0
+                            && rangeTotal != task.totalBytes) {
+                        // The partial no longer matches the remote length.
+                        deleteQuietly(part);
+                        task.downloaded.set(0);
+                        task.totalBytes = rangeTotal;
+                        task.etag = null;
+                        task.lastModified = null;
+                        throw new IOException(ERROR_INCOMPLETE);
+                    }
+                    if (rangeTotal > 0 && size == rangeTotal && task.totalBytes <= 0) {
+                        // 416 "bytes */TOTAL" on a chunked/unknown-length payload:
+                        // the part already holds the complete representation.
+                        task.totalBytes = rangeTotal;
+                        return size;
+                    }
                     if (task.totalBytes > 0 && size >= task.totalBytes) {
                         return size;
                     }
@@ -1151,6 +1250,8 @@ public final class FastDownloadManager {
                     deleteQuietly(part);
                     task.downloaded.set(0);
                     task.totalBytes = -1;
+                    task.etag = null;
+                    task.lastModified = null;
                     throw new IOException(ERROR_INCOMPLETE);
                 } else if (!response.isSuccessful()) {
                     throw new IOException("HTTP " + code);
@@ -1161,9 +1262,15 @@ public final class FastDownloadManager {
                 }
                 long length = body.contentLength();
                 if (code == 200) {
-                    if (length > 0) {
-                        task.totalBytes = length;
-                    }
+                    // A full representation is authoritative even when chunked
+                    // (length == -1); old totals/validators must not leak resumed state.
+                    task.totalBytes = length >= 0 ? length : -1;
+                    task.etag = response.header("ETag") != null
+                            && !response.header("ETag").isEmpty()
+                            ? response.header("ETag") : null;
+                    task.lastModified = response.header("Last-Modified") != null
+                            && !response.header("Last-Modified").isEmpty()
+                            ? response.header("Last-Modified") : null;
                 } else {
                     long expectedRemaining = task.totalBytes > 0
                             ? task.totalBytes - offset : -1;
@@ -1358,6 +1465,14 @@ public final class FastDownloadManager {
                 long respTotal = parseRangeTotal(contentRange);
                 if (respTotal > 0 && task.totalBytes > 0 && respTotal != task.totalBytes) {
                     throw new RangeUnsupportedException("Remote size changed");
+                }
+                String respEtag = response.header("ETag");
+                String respModified = response.header("Last-Modified");
+                if (validatorChanged(task.etag, respEtag)
+                        || validatorChanged(task.lastModified, respModified)) {
+                    // If-Range was ignored by the server; continuing would splice bytes
+                    // from two different file revisions. Fall back to a clean fetch.
+                    throw new RangeUnsupportedException("Remote file changed");
                 }
                 ResponseBody body = response.body();
                 if (body == null) {
@@ -1618,6 +1733,57 @@ public final class FastDownloadManager {
         }
     }
 
+    /**
+     * Infers the part layout for snapshots written before {@code partsCount} was
+     * persisted. A lone part_0 is unambiguously a single stream; a contiguous set of
+     * part_0..part_N-1 with plausible lengths maps to N fixed ranges, while gaps or
+     * oversized parts are rejected so the worker starts clean instead of merging
+     * bytes from a different layout.
+     */
+    private static int inferLegacyPartsCount(@NonNull File dir, long totalBytes) {
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return 0;
+        }
+        int count = 0;
+        int maxIndex = -1;
+        for (File file : files) {
+            int index = partIndex(file.getName());
+            if (index >= 0 && file.isFile()) {
+                count++;
+                if (index > maxIndex) {
+                    maxIndex = index;
+                }
+            }
+        }
+        if (count == 0) {
+            return 0;
+        }
+        if (count == 1) {
+            return maxIndex == 0 ? 1 : 0;
+        }
+        int parts = maxIndex + 1;
+        if (parts <= 1 || parts > 16 || count != parts || totalBytes <= 0) {
+            return 0;
+        }
+        long partSize = totalBytes / parts;
+        if (partSize <= 0) {
+            return 0;
+        }
+        for (int i = 0; i < parts; i++) {
+            File part = new File(dir, "part_" + i);
+            if (!part.isFile()) {
+                return 0;
+            }
+            long expected = (i == parts - 1)
+                    ? totalBytes - partSize * i : partSize;
+            if (part.length() > expected) {
+                return 0;
+            }
+        }
+        return parts;
+    }
+
     private void pruneExtraParts(@NonNull File dir, int parts) {
         File[] files = dir.listFiles();
         if (files == null) {
@@ -1868,10 +2034,24 @@ public final class FastDownloadManager {
     // ------------------------------------------------------------------
 
     private void loadTasks() {
+        // Durable SQLite rows are the primary source. Add anything only present in the
+        // legacy SharedPreferences snapshot (upgrade from older builds) and then remove
+        // the old key so it can never resurrect a task deleted later.
+        synchronized (tasks) {
+            for (Task task : store.loadTasks()) {
+                if (tasks.size() >= MAX_TASKS) {
+                    break;
+                }
+                if (task.url != null && !task.url.isEmpty()) {
+                    tasks.put(task.id, task);
+                }
+            }
+        }
         String raw = prefs.getString(KEY_TASKS, null);
         if (raw == null || raw.isEmpty()) {
             return;
         }
+        List<Task> migrated = new ArrayList<>();
         try {
             JSONArray array = new JSONArray(raw);
             synchronized (tasks) {
@@ -1881,29 +2061,73 @@ public final class FastDownloadManager {
                         continue;
                     }
                     Task task = Task.fromJson(object);
-                    if (task.url != null && !task.url.isEmpty()) {
+                    if (task.url != null && !task.url.isEmpty() && !tasks.containsKey(task.id)) {
                         tasks.put(task.id, task);
+                        migrated.add(task);
                     }
                 }
             }
         } catch (Exception e) {
-            Log.w(TAG, "Could not restore download history", e);
+            Log.w(TAG, "Could not migrate download history", e);
+        }
+        for (Task task : migrated) {
+            saveTask(task);
+        }
+        prefs.edit().remove(KEY_TASKS).apply();
+    }
+
+    /**
+     * Writes a single task row durably. If the task has already been removed from
+     * memory (e.g. its worker is unwinding after Remove/Clear), the late write is
+     * dropped so it cannot resurrect a deleted row in the database.
+     */
+    private void saveTask(@NonNull Task task) {
+        synchronized (tasks) {
+            if (tasks.get(task.id) != task) {
+                return;
+            }
+            store.upsert(task);
         }
     }
 
-    private void persist() {
-        JSONArray array = new JSONArray();
-        synchronized (tasks) {
-            for (Task task : tasks.values()) {
-                array.put(task.toJson());
-            }
+    private void deleteTask(@Nullable String id) {
+        if (id == null || id.isEmpty()) {
+            return;
         }
-        final String raw = array.toString();
-        try {
-            // Serialized writes: an older snapshot can never overwrite a newer one.
-            persistPool.execute(() -> prefs.edit().putString(KEY_TASKS, raw).apply());
-        } catch (RejectedExecutionException ignored) {
-            prefs.edit().putString(KEY_TASKS, raw).apply();
+        store.delete(id);
+    }
+
+    /**
+     * Reconciles persisted task rows with the part files that actually survived the
+     * previous process. Part bytes on disk are the source of truth for progress;
+     * missing files reset the part layout so the worker downloads cleanly.
+     */
+    private void reconcileWorkState() {
+        for (Task task : getTasks()) {
+            long previousDownloaded = task.downloaded.get();
+            int previousParts = task.partsCount;
+            synchronized (task) {
+                task.workerRunning = false;
+                task.cancelRequested = false;
+                task.pauseRequested = false;
+                task.speedBps = 0;
+                if (task.status == STATUS_QUEUED || task.status == STATUS_PAUSED
+                        || task.status == STATUS_FAILED) {
+                    File dir = workDir(task);
+                    long onDisk = clampToTotal(task, partBytes(dir));
+                    task.downloaded.set(onDisk);
+                    if (onDisk <= 0 && task.partsCount > 0) {
+                        // The staged bytes vanished (e.g. user cleared app storage files)
+                        // so the old part layout is no longer resumable.
+                        task.partsCount = 0;
+                    }
+                }
+            }
+            if (task.downloaded.get() != previousDownloaded
+                    || task.partsCount != previousParts
+                    || task.status == STATUS_QUEUED) {
+                saveTask(task);
+            }
         }
     }
 
@@ -1919,7 +2143,10 @@ public final class FastDownloadManager {
         }
         Collections.sort(finished, (a, b) -> Long.compare(a.createdAt, b.createdAt));
         while (tasks.size() >= MAX_TASKS && !finished.isEmpty()) {
-            tasks.remove(finished.remove(0).id);
+            Task removed = finished.remove(0);
+            tasks.remove(removed.id);
+            store.delete(removed.id);
+            deleteWorkDir(removed);
         }
     }
 

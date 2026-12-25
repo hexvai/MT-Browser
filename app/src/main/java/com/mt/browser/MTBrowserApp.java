@@ -17,6 +17,9 @@ public final class MTBrowserApp extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        // Must run before any WebView/profile is created in this process: removes any
+        // private-profile leftovers from a previous process that was killed.
+        IncognitoProfile.cleanupStaleOnStartup();
         prewarmWebView();
     }
 

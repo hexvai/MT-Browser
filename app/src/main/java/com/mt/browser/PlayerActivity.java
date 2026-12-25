@@ -72,6 +72,12 @@ public class PlayerActivity extends AppCompatActivity {
     public static final String EXTRA_URL = "com.mt.browser.extra.MEDIA_URL";
     public static final String EXTRA_TITLE = "com.mt.browser.extra.MEDIA_TITLE";
     public static final String EXTRA_HEADERS = "com.mt.browser.extra.MEDIA_HEADERS";
+    /**
+     * False when playback originated in an isolated private tab. Profile 0 then uses
+     * only the captured Cookie header and never reads the default CookieManager.
+     */
+    public static final String EXTRA_ALLOW_GLOBAL_COOKIE =
+            "com.mt.browser.extra.ALLOW_GLOBAL_COOKIE";
     public static final String EXTRA_KIDS = "com.mt.browser.extra.MEDIA_KIDS";
     public static final String EXTRA_CLEARKEY = "com.mt.browser.extra.MEDIA_CLEARKEY";
     public static final String EXTRA_TYPE = "com.mt.browser.extra.MEDIA_TYPE";
@@ -172,6 +178,7 @@ public class PlayerActivity extends AppCompatActivity {
     private String currentTitle;
     private String currentType;
     private Map<String, String> capturedHeaders;
+    private boolean allowGlobalCookie = true;
 
     private final List<String> mimeCandidates = new ArrayList<>();
     private final List<Map<String, String>> headerProfiles = new ArrayList<>();
@@ -201,6 +208,7 @@ public class PlayerActivity extends AppCompatActivity {
         currentTitle = getIntent().getStringExtra(EXTRA_TITLE);
         currentType = getIntent().getStringExtra(EXTRA_TYPE);
         capturedHeaders = readHeaders();
+        allowGlobalCookie = getIntent().getBooleanExtra(EXTRA_ALLOW_GLOBAL_COOKIE, true);
 
         if (currentTitle != null && !currentTitle.isEmpty()) {
             setTitle(currentTitle);
@@ -410,7 +418,7 @@ public class PlayerActivity extends AppCompatActivity {
         if (!p0.containsKey("Referer") && origin != null) {
             p0.put("Referer", origin + "/");
         }
-        if (!p0.containsKey("Cookie")) {
+        if (!p0.containsKey("Cookie") && allowGlobalCookie) {
             String cookie = cookieFor(currentUrl);
             if (cookie != null && !cookie.isEmpty()) {
                 p0.put("Cookie", cookie);

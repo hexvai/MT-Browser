@@ -155,9 +155,19 @@ public final class MediaSniffer {
     // State
     // ---------------------------------------------------------------------------------
 
+    /** Supplies cookies for probe requests without touching the default profile. */
+    public interface CookieProvider {
+        @Nullable
+        String getCookie(@NonNull String url);
+    }
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean notifyPending = new AtomicBoolean(false);
+    @Nullable
     private final Listener listener;
+    /** Non-null for private tabs bound to an isolated WebKit profile. */
+    @Nullable
+    private final CookieProvider cookieProvider;
 
     /** canonical key -> item. Guarded by itself. */
     private final Map<String, MediaItem> items = new LinkedHashMap<>();
@@ -182,7 +192,13 @@ public final class MediaSniffer {
     private final ThreadPoolExecutor probeExecutor;
 
     public MediaSniffer(@Nullable Listener listener) {
+        this(listener, null);
+    }
+
+    public MediaSniffer(@Nullable Listener listener,
+                        @Nullable CookieProvider cookieProvider) {
         this.listener = listener;
+        this.cookieProvider = cookieProvider;
         probeExecutor = new ThreadPoolExecutor(1, 2, 10L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<Runnable>(64),
                 r -> {
@@ -735,7 +751,12 @@ public final class MediaSniffer {
             }
             if (getIgnoreCase(headers, "Cookie") == null) {
                 try {
-                    String cookie = CookieManager.getInstance().getCookie(url);
+                    // A private tab supplies its profile-scoped cookie provider. Even
+                    // when it returns null, never fall back to the default profile's
+                    // global CookieManager for those tabs.
+                    String cookie = cookieProvider != null
+                            ? cookieProvider.getCookie(url)
+                            : CookieManager.getInstance().getCookie(url);
                     if (cookie != null && !cookie.isEmpty()) {
                         c.setRequestProperty("Cookie", cookie);
                     }

@@ -81,6 +81,7 @@ import androidx.recyclerview.widget.RecyclerView;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
+import androidx.webkit.Profile;
 import androidx.webkit.ScriptHandler;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
@@ -192,6 +193,8 @@ public class MainActivity extends AppCompatActivity {
     private SharedPreferences browserPrefs;
     private AdBlocker adBlocker;
     private MediaSniffer mediaSniffer;
+    /** Cached private WebKit profile once the provider has created it in this process. */
+    private Profile incognitoProfile;
 
     private FrameLayout webContainer;
     private View browserTopBar;
@@ -279,6 +282,10 @@ public class MainActivity extends AppCompatActivity {
     private String pendingContentDisposition;
     private String pendingMimeType;
     private String pendingReferer;
+    /** Cookie captured from an isolated private tab before its storage permission flow. */
+    private String pendingDownloadCookie;
+    /** False for isolated private tabs: never look up default-profile cookies for them. */
+    private boolean pendingDownloadAllowGlobalCookie = true;
     // Media download waiting for the legacy storage permission (API <= 28).
     private MediaItem pendingMediaDownload;
     // Media cards currently visible in the detector dialog, keyed by original media URL.
@@ -465,20 +472,26 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @NonNull
-    private WebView createWebView() {
+    private WebView createWebView(boolean incognito) {
         WebView wv = new WebView(this);
+        if (incognito) {
+            // Must be the very first WebView call: before settings, clients, script
+            // interfaces or navigation (AndroidX WebKit's Profile contract).
+            Profile profile = IncognitoProfile.bind(wv);
+            if (profile != null) {
+                incognitoProfile = profile;
+            }
+        }
         wv.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setupWebViewSettings(wv);
-        setupWebViewClients(wv);
+        setupWebViewClients(wv, incognito);
         installMediaBridge(wv);
         return wv;
     }
 
-    private void setupWebViewClients(@NonNull final WebView wv) {
-        CookieManager cookieManager = CookieManager.getInstance();
-        cookieManager.setAcceptCookie(isAcceptCookies());
-        cookieManager.setAcceptThirdPartyCookies(wv, isThirdPartyCookies());
+    private void setupWebViewClients(@NonNull final WebView wv, boolean incognito) {
+        configureCookiesForNewWebView(wv, incognito);
 
         wv.setWebViewClient(new WebViewClient() {
             @Override
@@ -644,8 +657,11 @@ public class MainActivity extends AppCompatActivity {
 
                 // Create a new WebView for this tab and restore its full setup:
                 // sniffer/bridge binding, scriptlets, desktop UA, private-tab flags.
-                final WebView newWebView = createWebView();
+                // Private tabs must be recreated directly on the private profile.
+                final WebView newWebView = createWebView(tab.incognito);
                 tab.webView = newWebView;
+                tab.incognitoProfile = tab.incognito
+                        && IncognitoProfile.profileOf(newWebView) != null;
                 if (tab.sniffer != null) {
                     tab.sniffer.reset();
                     Object bridge = newWebView.getTag();
@@ -658,9 +674,6 @@ public class MainActivity extends AppCompatActivity {
                 installScriptlets(tab);
                 if (tab.desktopSite) {
                     setDesktopSite(tab, true);
-                }
-                if (tab.incognito) {
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(newWebView, false);
                 }
                 newWebView.setDownloadListener((dlUrl, ua, cd, mime, len) ->
                         enqueueDownload(dlUrl, ua, cd, mime, tab));
@@ -776,8 +789,11 @@ public class MainActivity extends AppCompatActivity {
                 // Ad popups fire without a user gesture: keep them in the background so they
                 // never steal focus from the page the user is reading.
                 Tab opener = findTab(view);
-                WebView popup = createWebView();
-                Tab tab = addTabWithWebView(popup, null, isUserGesture, false);
+                // Popups opened from a private tab inherit its isolated profile and
+                // stay out of history / saved tab state just like their opener.
+                boolean privatePopup = opener != null && opener.incognito;
+                WebView popup = createWebView(privatePopup);
+                Tab tab = addTabWithWebView(popup, null, isUserGesture, false, privatePopup);
                 if (tab == null) {
                     popup.destroy();
                     return false;
@@ -2640,6 +2656,8 @@ public class MainActivity extends AppCompatActivity {
                     });
                     clearCache();
                     WebStorage.getInstance().deleteAllData();
+                    // Isolated private profile gets the same clear-browsing-data wipe.
+                    clearIncognitoProfileData();
                     for (Tab tab : tabs) {
                         if (tab.webView != null) {
                             tab.webView.clearHistory();
@@ -2995,6 +3013,7 @@ public class MainActivity extends AppCompatActivity {
                 .setPositiveButton(R.string.clear, (dialog, which) ->
                         CookieManager.getInstance().removeAllCookies(value -> runOnUiThread(() -> {
                             CookieManager.getInstance().flush();
+                            clearIncognitoProfileData();
                             Toast.makeText(this, R.string.cookies_cleared,
                                     Toast.LENGTH_SHORT).show();
                         })))
@@ -3347,11 +3366,27 @@ public class MainActivity extends AppCompatActivity {
     /** Creates the per-tab sniffer and keeps the footer button in sync for the active tab. */
     @NonNull
     private MediaSniffer createSniffer(@NonNull final Tab tab) {
+        MediaSniffer.CookieProvider cookieProvider = null;
+        if (tab.incognito && tab.incognitoProfile) {
+            // Probe requests for a private tab must read the private profile's cookie
+            // jar only; even an empty result must never fall back to the default one.
+            final Profile profile = profileForTab(tab);
+            cookieProvider = url -> {
+                if (profile == null) {
+                    return null;
+                }
+                try {
+                    return profile.getCookieManager().getCookie(url);
+                } catch (Exception e) {
+                    return null;
+                }
+            };
+        }
         MediaSniffer sniffer = new MediaSniffer(count -> {
             if (tab == getActiveTab()) {
                 updateMediaButton(count);
             }
-        });
+        }, cookieProvider);
         Object bridge = tab.webView.getTag();
         if (bridge instanceof MediaBridge) {
             ((MediaBridge) bridge).setSniffer(sniffer);
@@ -3487,6 +3522,8 @@ public class MainActivity extends AppCompatActivity {
         boolean start;
         boolean desktopSite;
         boolean incognito;
+        /** True when this tab's WebView is bound to the isolated private Profile. */
+        boolean incognitoProfile;
         String mobileUserAgent;
         ScriptHandler scriptHandler;
         MediaSniffer sniffer;
@@ -3517,25 +3554,58 @@ public class MainActivity extends AppCompatActivity {
 
     @Nullable
     private Tab addTab(@NonNull String url, boolean foreground) {
-        return addTabWithWebView(createWebView(), url, foreground, true);
+        WebView wv = createWebView(false);
+        Tab tab = addTabWithWebView(wv, url, foreground, true, false);
+        if (tab == null) {
+            discardUnusedWebView(wv);
+        }
+        return tab;
     }
 
     @Nullable
     private Tab addStartTab(boolean foreground) {
-        return addTabWithWebView(createWebView(), null, foreground, false);
+        return addStartTab(foreground, false);
+    }
+
+    @Nullable
+    private Tab addStartTab(boolean foreground, boolean incognito) {
+        WebView wv = createWebView(incognito);
+        Tab tab = addTabWithWebView(wv, null, foreground, false, incognito);
+        if (tab == null) {
+            discardUnusedWebView(wv);
+        }
+        return tab;
+    }
+
+    /** Destroys a WebView that could not become a tab (e.g. tab limit reached). */
+    private void discardUnusedWebView(@Nullable WebView wv) {
+        if (wv == null) {
+            return;
+        }
+        try {
+            webContainer.removeView(wv);
+            wv.stopLoading();
+            wv.setWebChromeClient(null);
+            wv.setWebViewClient(null);
+            wv.removeJavascriptInterface(MediaBridge.NAME);
+            wv.destroy();
+        } catch (Throwable ignored) {
+        }
     }
 
     @Nullable
     private Tab addTabWithWebView(@NonNull WebView wv, @Nullable String url,
-                                  boolean foreground, boolean load) {
+                                  boolean foreground, boolean load, boolean incognito) {
         if (tabs.size() >= MAX_TABS) {
             return null;
         }
         Tab tab = new Tab(wv);
+        tab.incognito = incognito;
+        tab.incognitoProfile = incognito && IncognitoProfile.profileOf(wv) != null;
         tab.url = url == null ? "" : url;
         tab.pageHost = extractDomain(tab.url);
         tab.start = url == null || url.isEmpty();
-        tab.title = getString(R.string.new_tab);
+        tab.title = getString(incognito ? R.string.private_tab : R.string.new_tab);
         tab.sniffer = createSniffer(tab);
         tabs.add(tab);
         installScriptlets(tab);
@@ -3673,8 +3743,26 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         if (tab.incognito) {
-            clearSiteDataFor(tab.url);
-            wv.clearCache(true);
+            if (tab.incognitoProfile) {
+                // Isolated private profile: clear only this WebView's profile cache, and
+                // wipe all profile cookies/storage once the last private tab is gone.
+                // Normal browsing's default profile is never touched.
+                try {
+                    wv.clearCache(true);
+                } catch (Exception ignored) {
+                }
+                if (!hasOtherPrivateTab(tab)) {
+                    clearIncognitoProfileData();
+                }
+            } else {
+                // Legacy fallback (no MULTI_PROFILE): preserve the previous behaviour
+                // without wiping the process-wide cookie jar used by normal tabs.
+                clearSiteDataFor(tab.url);
+                try {
+                    wv.clearCache(true);
+                } catch (Exception ignored) {
+                }
+            }
         }
         webContainer.removeView(wv);
         wv.stopLoading();
@@ -3682,6 +3770,15 @@ public class MainActivity extends AppCompatActivity {
         wv.setWebViewClient(null);
         wv.removeJavascriptInterface(MediaBridge.NAME);
         wv.destroy();
+    }
+
+    private boolean hasOtherPrivateTab(@NonNull Tab closing) {
+        for (Tab other : tabs) {
+            if (other != closing && other.incognito && other.webView != null) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Grabs a small software-rendered screenshot of the tab's current viewport. */
@@ -3996,15 +4093,10 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
             return;
         }
-        Tab copy = addStartTab(false);
+        Tab copy = addStartTab(false, source.incognito);
         if (copy == null) {
             Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
             return;
-        }
-        copy.incognito = source.incognito;
-        if (copy.incognito) {
-            copy.webView.getSettings().setSaveFormData(false);
-            CookieManager.getInstance().setAcceptThirdPartyCookies(copy.webView, false);
         }
         if (source.desktopSite) {
             copy.desktopSite = true;
@@ -4675,7 +4767,7 @@ public class MainActivity extends AppCompatActivity {
             merged.put("User-Agent", webView.getSettings().getUserAgentString());
         }
         if (!merged.containsKey("Cookie") && item.url.startsWith("https://")) {
-            String cookie = CookieManager.getInstance().getCookie(item.url);
+            String cookie = resolveCookieForUrl(tab, item.url);
             if (cookie != null && !cookie.isEmpty()) {
                 merged.put("Cookie", cookie);
             }
@@ -4943,7 +5035,7 @@ public class MainActivity extends AppCompatActivity {
             merged.put("User-Agent", webView.getSettings().getUserAgentString());
         }
         if (!merged.containsKey("Cookie") && item.url.startsWith("https://")) {
-            String cookie = CookieManager.getInstance().getCookie(item.url);
+            String cookie = resolveCookieForUrl(tab, item.url);
             if (cookie != null && !cookie.isEmpty()) {
                 merged.put("Cookie", cookie);
             }
@@ -4959,6 +5051,10 @@ public class MainActivity extends AppCompatActivity {
         intent.putExtra(PlayerActivity.EXTRA_TITLE, item.title);
         intent.putExtra(PlayerActivity.EXTRA_HEADERS, headerBundle);
         intent.putExtra(PlayerActivity.EXTRA_TYPE, item.type);
+        // Isolated private tabs must never let the player read the default profile's
+        // CookieManager when the captured header bundle had no cookie.
+        intent.putExtra(PlayerActivity.EXTRA_ALLOW_GLOBAL_COOKIE,
+                !(tab != null && tab.incognito && tab.incognitoProfile));
 
         if (MediaItem.TYPE_DASH.equals(item.type)) {
             if (item.hasClearKey()) {
@@ -5604,6 +5700,13 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, R.string.download_link_unsupported, Toast.LENGTH_SHORT).show();
             return;
         }
+        // Resolve the cookie from the originating tab's profile now. Isolated private
+        // tabs never consult the default profile's CookieManager, including after a
+        // retry or process restart.
+        boolean isolatedPrivate = originTab != null && originTab.incognito
+                && originTab.incognitoProfile;
+        boolean allowGlobalCookie = !isolatedPrivate;
+        String cookie = url.startsWith("https://") ? resolveCookieForUrl(originTab, url) : null;
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P
                 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                 != PackageManager.PERMISSION_GRANTED) {
@@ -5612,23 +5715,30 @@ public class MainActivity extends AppCompatActivity {
             pendingContentDisposition = contentDisposition;
             pendingMimeType = mimeType;
             pendingReferer = originTab == null ? null : originTab.url;
+            pendingDownloadCookie = cookie;
+            pendingDownloadAllowGlobalCookie = allowGlobalCookie;
             requestPermissions(
                     new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
                     REQUEST_WRITE_STORAGE);
             return;
         }
         enqueueDownloadNow(url, userAgent, contentDisposition, mimeType,
-                originTab == null ? null : originTab.url);
+                originTab == null ? null : originTab.url, cookie, allowGlobalCookie);
     }
 
     private void enqueueDownloadNow(String url, String userAgent,
                                     String contentDisposition, String mimeType,
-                                    @Nullable String referer) {
+                                    @Nullable String referer, @Nullable String cookie,
+                                    boolean allowGlobalCookie) {
         requestNotificationPermission();
         FastDownloadManager.Task task = null;
         try {
-            task = FastDownloadManager.get(this)
-                    .startDownload(url, userAgent, contentDisposition, mimeType, referer);
+            // For isolated private tabs the already-resolved cookie is forced (even
+            // when null/empty) and global fallback stays disabled. Normal tabs keep
+            // the original allow-fallback behaviour so resume can restore the cookie.
+            task = FastDownloadManager.get(this).startDownload(
+                    url, userAgent, contentDisposition, mimeType, referer,
+                    null, null, allowGlobalCookie ? null : cookie, allowGlobalCookie);
         } catch (Exception e) {
             android.util.Log.e("MTBrowser", "Fast download failed to start", e);
         }
@@ -5637,12 +5747,14 @@ public class MainActivity extends AppCompatActivity {
                     Toast.LENGTH_SHORT).show();
             return;
         }
-        enqueueSystemDownload(url, userAgent, contentDisposition, mimeType);
+        enqueueSystemDownload(url, userAgent, contentDisposition, mimeType,
+                cookie, allowGlobalCookie);
     }
 
     /** Engine failures fall back to the platform downloader. */
     private void enqueueSystemDownload(String url, String userAgent,
-                                       String contentDisposition, String mimeType) {
+                                       String contentDisposition, String mimeType,
+                                       @Nullable String cookie, boolean allowGlobalCookie) {
         try {
             String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
             if (fileName == null || fileName.trim().isEmpty()) {
@@ -5666,9 +5778,15 @@ public class MainActivity extends AppCompatActivity {
                 request.addRequestHeader("User-Agent", userAgent);
             }
             if (url.startsWith("https://")) {
-                String cookie = CookieManager.getInstance().getCookie(url);
-                if (cookie != null) {
-                    request.addRequestHeader("Cookie", cookie);
+                String headerCookie = cookie;
+                if ((headerCookie == null || headerCookie.isEmpty()) && allowGlobalCookie) {
+                    try {
+                        headerCookie = CookieManager.getInstance().getCookie(url);
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (headerCookie != null && !headerCookie.isEmpty()) {
+                    request.addRequestHeader("Cookie", headerCookie);
                 }
             }
             if (isDnt()) {
@@ -5752,7 +5870,8 @@ public class MainActivity extends AppCompatActivity {
         if (pendingUrl != null) {
             if (storageGranted) {
                 enqueueDownloadNow(pendingUrl, pendingUserAgent,
-                        pendingContentDisposition, pendingMimeType, pendingReferer);
+                        pendingContentDisposition, pendingMimeType, pendingReferer,
+                        pendingDownloadCookie, pendingDownloadAllowGlobalCookie);
             } else {
                 Toast.makeText(this, R.string.download_storage_denied,
                         Toast.LENGTH_LONG).show();
@@ -5762,6 +5881,8 @@ public class MainActivity extends AppCompatActivity {
             pendingContentDisposition = null;
             pendingMimeType = null;
             pendingReferer = null;
+            pendingDownloadCookie = null;
+            pendingDownloadAllowGlobalCookie = true;
         }
         if (pendingMediaDownload != null) {
             MediaItem pending = pendingMediaDownload;
@@ -6033,14 +6154,111 @@ public class MainActivity extends AppCompatActivity {
         return browserPrefs == null || browserPrefs.getBoolean(KEY_FLOATING_MEDIA, true);
     }
 
+    /**
+     * Applies cookie settings for a freshly created WebView. Private WebViews that are
+     * bound to the isolated profile use that profile's own CookieManager; normal
+     * WebViews (and the legacy non-profile fallback) use the default manager.
+     */
+    private void configureCookiesForNewWebView(@NonNull WebView wv, boolean incognito) {
+        try {
+            CookieManager manager = CookieManager.getInstance();
+            if (incognito) {
+                Profile profile = IncognitoProfile.profileOf(wv);
+                if (profile != null) {
+                    incognitoProfile = profile;
+                    manager = profile.getCookieManager();
+                }
+            }
+            manager.setAcceptCookie(isAcceptCookies());
+            manager.setAcceptThirdPartyCookies(wv, !incognito && isThirdPartyCookies());
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Cookie lookup scoped to the tab's WebKit profile; default manager for normal tabs. */
+    @Nullable
+    private String resolveCookieForUrl(@Nullable Tab tab, @Nullable String url) {
+        if (url == null || url.isEmpty()) {
+            return null;
+        }
+        try {
+            if (tab != null && tab.incognito && tab.incognitoProfile) {
+                // Strictly profile-scoped: never fall back to the default CookieManager.
+                Profile profile = profileForTab(tab);
+                if (profile == null) {
+                    return null;
+                }
+                return profile.getCookieManager().getCookie(url);
+            }
+            return CookieManager.getInstance().getCookie(url);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Profile backing an isolated private tab, or null for normal/fallback tabs. */
+    @Nullable
+    private Profile profileForTab(@Nullable Tab tab) {
+        if (tab == null || !tab.incognito || !tab.incognitoProfile) {
+            return null;
+        }
+        if (tab.webView != null) {
+            Profile live = IncognitoProfile.profileOf(tab.webView);
+            if (live != null) {
+                incognitoProfile = live;
+                return live;
+            }
+        }
+        return activeIncognitoProfile();
+    }
+
+    /** Returns the private profile already resident in this process, if any. */
+    @Nullable
+    private Profile activeIncognitoProfile() {
+        if (incognitoProfile != null) {
+            return incognitoProfile;
+        }
+        incognitoProfile = IncognitoProfile.getLoadedProfile();
+        return incognitoProfile;
+    }
+
+    /** CookieManager scoped to the tab's profile (default manager for normal tabs). */
+    @NonNull
+    private CookieManager cookieManagerForTab(@Nullable Tab tab) {
+        Profile profile = profileForTab(tab);
+        if (profile != null) {
+            try {
+                return profile.getCookieManager();
+            } catch (Exception ignored) {
+                // Fall through to the default manager only if the provider failed.
+            }
+        }
+        return CookieManager.getInstance();
+    }
+
+    private void clearIncognitoProfileData() {
+        Profile profile = activeIncognitoProfile();
+        if (profile != null) {
+            IncognitoProfile.clearData(profile);
+        }
+    }
+
     private void applyCookieSettings() {
         if (browserPrefs == null) {
             return;
         }
         try {
-            CookieManager manager = CookieManager.getInstance();
-            manager.setAcceptCookie(isAcceptCookies());
+            boolean accept = isAcceptCookies();
+            CookieManager normal = CookieManager.getInstance();
+            normal.setAcceptCookie(accept);
             for (Tab tab : tabs) {
+                if (tab.webView == null) {
+                    continue;
+                }
+                CookieManager manager = cookieManagerForTab(tab);
+                if (manager != normal) {
+                    manager.setAcceptCookie(accept);
+                }
                 manager.setAcceptThirdPartyCookies(tab.webView,
                         !tab.incognito && isThirdPartyCookies());
             }
@@ -6061,19 +6279,20 @@ public class MainActivity extends AppCompatActivity {
         if (host.isEmpty()) {
             host = url;
         }
-        String cookie = CookieManager.getInstance().getCookie(url);
+        String cookie = cookieManagerForTab(getActiveTab()).getCookie(url);
         int count = cookie == null || cookie.trim().isEmpty()
                 ? 0 : cookie.split(";").length;
         summary.setText(getString(R.string.cookie_summary, count, host));
     }
 
     private void showSiteCookiesDialog() {
+        final Tab originTab = getActiveTab();
         String url = webView == null ? null : webView.getUrl();
         if (url == null || url.isEmpty()) {
             Toast.makeText(this, R.string.no_site_loaded, Toast.LENGTH_SHORT).show();
             return;
         }
-        String cookie = CookieManager.getInstance().getCookie(url);
+        String cookie = cookieManagerForTab(originTab).getCookie(url);
         if (cookie == null || cookie.trim().isEmpty()) {
             Toast.makeText(this, R.string.no_site_cookies, Toast.LENGTH_SHORT).show();
             return;
@@ -6086,7 +6305,7 @@ public class MainActivity extends AppCompatActivity {
                 .setTitle(getString(R.string.site_cookies_title, host))
                 .setMessage(maskCookies(cookie))
                 .setPositiveButton(R.string.clear, (dialog, which) -> {
-                    clearCookiesForUrl(url);
+                    clearCookiesForUrl(url, originTab);
                     Toast.makeText(this, R.string.site_cookies_cleared,
                             Toast.LENGTH_SHORT).show();
                 })
@@ -6107,12 +6326,12 @@ public class MainActivity extends AppCompatActivity {
         return out.toString();
     }
 
-    private void clearCookiesForUrl(@Nullable String url) {
+    private void clearCookiesForUrl(@Nullable String url, @Nullable Tab tab) {
         if (url == null || url.isEmpty()) {
             return;
         }
         try {
-            CookieManager manager = CookieManager.getInstance();
+            CookieManager manager = cookieManagerForTab(tab);
             String cookie = manager.getCookie(url);
             if (cookie != null) {
                 for (String part : cookie.split(";")) {
@@ -6168,14 +6387,12 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
             return;
         }
-        Tab tab = addStartTab(true);
+        // Creates the WebView directly on the isolated private profile (when supported)
+        // before any settings/client/setup calls.
+        Tab tab = addStartTab(true, true);
         if (tab == null) {
             return;
         }
-        tab.incognito = true;
-        tab.title = getString(R.string.private_tab);
-        tab.webView.getSettings().setSaveFormData(false);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(tab.webView, false);
         selectTab(tabs.indexOf(tab));
         updateIncognitoChip();
         Toast.makeText(this, R.string.private_tab_created, Toast.LENGTH_LONG).show();
@@ -6578,7 +6795,7 @@ public class MainActivity extends AppCompatActivity {
             boolean desktop = state.getBoolean("tabDesktop" + i, false);
             Bundle webState = state.getBundle("tabState" + i);
 
-            WebView wv = createWebView();
+            WebView wv = createWebView(false);
             Tab tab = new Tab(wv);
             tab.url = url == null ? "" : url;
             tab.pageHost = extractDomain(tab.url);
@@ -6619,6 +6836,21 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /** Flushes both the normal and (if loaded) isolated private cookie store. */
+    private void flushCookies() {
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {
+        }
+        Profile profile = activeIncognitoProfile();
+        if (profile != null) {
+            try {
+                profile.getCookieManager().flush();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     @Override
     protected void onPause() {
         for (Tab tab : tabs) {
@@ -6626,7 +6858,7 @@ public class MainActivity extends AppCompatActivity {
                 tab.webView.onPause();
             }
         }
-        CookieManager.getInstance().flush();
+        flushCookies();
         super.onPause();
     }
 
