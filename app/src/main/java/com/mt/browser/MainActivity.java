@@ -100,23 +100,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 public class MainActivity extends AppCompatActivity {
 
-    private static final String HOME_URL = "https://duckduckgo.com/";
-    private static final String SEARCH_URL = "https://duckduckgo.com/?q=";
-    // Engine indices: 0 = DuckDuckGo, 1 = Google, 2 = Bing. Default: Google.
-    private static final int DEFAULT_SEARCH_ENGINE = 1;
     private static final String DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    private static final String PREF_BROWSER_SETTINGS = "browser_settings";
-    private static final String KEY_SEARCH_ENGINE = "search_engine";
-    private static final String KEY_ACCEPT_COOKIES = "accept_cookies";
-    private static final String KEY_THIRD_PARTY_COOKIES = "third_party_cookies";
-    private static final String KEY_DNT = "dnt";
-    private static final String KEY_CLEAR_COOKIES_ON_EXIT = "clear_cookies_on_exit";
-    private static final String KEY_FLOATING_MEDIA = "floating_media_enabled";
-    private static final String KEY_THEME_MODE = "theme_mode";
-    private static final String KEY_FLOATING_MEDIA_X = "floating_media_x";
-    private static final String KEY_FLOATING_MEDIA_Y = "floating_media_y";
     private static final int MAX_TABS = 20;
 
     /** Built-in completions for address-bar typing (e.g. "goo" -> google.com). */
@@ -175,8 +161,8 @@ public class MainActivity extends AppCompatActivity {
     private boolean floatingMoved;
     private int floatingRestoreRetries;
     private int lastMediaBadgeCount;
-    SharedPreferences browserPrefs;
-    private AdBlocker adBlocker;
+    final BrowserSettings browserSettings = new BrowserSettings(this);
+    AdBlocker adBlocker;
     private MediaSniffer mediaSniffer;
     /** Cached private WebKit profile once the provider has created it in this process. */
     private Profile incognitoProfile;
@@ -194,7 +180,7 @@ public class MainActivity extends AppCompatActivity {
     private EditText startUrlBar;
     private BookmarkStore bookmarkStore;
     private FaviconLoader faviconLoader;
-    private HistoryStore historyStore;
+    HistoryStore historyStore;
     private BottomSheetDialog bookmarksSheet;
     private BottomSheetDialog historySheet;
 
@@ -252,7 +238,7 @@ public class MainActivity extends AppCompatActivity {
                     });
 
     // Read from the WebView network thread (findTab), so it must be thread-safe.
-    private final List<Tab> tabs = new CopyOnWriteArrayList<>();
+    final List<Tab> tabs = new CopyOnWriteArrayList<>();
     private int activeTabIndex = -1;
 
     private View browserRoot;
@@ -300,8 +286,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         permissionManager.attachFileChooserLauncher(fileChooserLauncher);
-        browserPrefs = getSharedPreferences(PREF_BROWSER_SETTINGS, MODE_PRIVATE);
-        applyThemeMode();
+        browserSettings.applyThemeMode();
         setContentView(R.layout.activity_main);
 
         updateSystemBarAppearance();
@@ -419,7 +404,7 @@ public class MainActivity extends AppCompatActivity {
                 .setTitle(R.string.exit_title)
                 .setMessage(R.string.exit_message)
                 .setPositiveButton(R.string.exit, (dialog, which) -> {
-                    if (isClearCookiesOnExit()) {
+                    if (browserSettings.isClearCookiesOnExit()) {
                         CookieManager.getInstance().removeAllCookies(cleared -> {
                             CookieManager.getInstance().flush();
                             finish();
@@ -1216,12 +1201,8 @@ public class MainActivity extends AppCompatActivity {
 
     private void addSearchSuggestion(@NonNull List<UrlSuggestion> items,
                                      @NonNull String query) {
-        int engine = getSharedPreferences(PREF_BROWSER_SETTINGS, MODE_PRIVATE)
-                .getInt(KEY_SEARCH_ENGINE, DEFAULT_SEARCH_ENGINE);
-        String engineName = engine == 1 ? "Google"
-                : engine == 2 ? "Bing" : "DuckDuckGo";
         items.add(new UrlSuggestion(query,
-                getString(R.string.url_suggestion_search, engineName),
+                getString(R.string.url_suggestion_search, browserSettings.searchEngineName()),
                 toUrl(query), R.drawable.ic_search));
     }
 
@@ -1620,7 +1601,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** Opens the system Downloads screen. */
-    private void openDownloads() {
+    void openDownloads() {
         try {
             Intent intent = new Intent(this, DownloadActivity.class);
             intent.putExtra(DownloadActivity.EXTRA_TAB_COUNT, tabs.size());
@@ -1635,158 +1616,7 @@ public class MainActivity extends AppCompatActivity {
         adBlocker.setListener(this::onAdblockChanged);
     }
 
-    /** Settings: ad blocking, blocked hosts, filter lists, and browsing data. */
-    private void showSettingsDialog() {
-        if (adBlocker == null) {
-            return;
-        }
-        View content = getLayoutInflater().inflate(R.layout.dialog_settings, null);
-        BottomSheetDialog dialog = new MTBottomSheetDialog(this);
-        dialog.setContentView(content);
 
-        // AdBlock switch
-        com.google.android.material.switchmaterial.SwitchMaterial toggle =
-                content.findViewById(R.id.settingsAdblock);
-        toggle.setChecked(adBlocker.isEnabled());
-        toggle.setOnCheckedChangeListener((button, checked) -> {
-            adBlocker.setEnabled(checked);
-        });
-
-        // Blocked-host input.
-        final com.google.android.material.textfield.TextInputLayout hostInputLayout =
-                content.findViewById(R.id.settingsHostInputLayout);
-        final com.google.android.material.textfield.TextInputEditText hostInput =
-                content.findViewById(R.id.settingsHostInput);
-        final LinearLayout hostContainer = content.findViewById(R.id.settingsHostContainer);
-        fillHostRows(hostContainer);
-
-        if (hostInputLayout != null) {
-            hostInputLayout.setEndIconOnClickListener(v -> {
-                String value = hostInput.getText() == null ? ""
-                        : hostInput.getText().toString().trim().toLowerCase(Locale.ROOT);
-                if (!isValidHost(value)) {
-                    Toast.makeText(this, R.string.invalid_host, Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                if (adBlocker.addCustomHost(value)) {
-                    hostInput.setText("");
-                    fillHostRows(hostContainer);
-                    Toast.makeText(this, R.string.host_added, Toast.LENGTH_SHORT).show();
-                } else {
-                    Toast.makeText(this, R.string.host_exists, Toast.LENGTH_SHORT).show();
-                }
-            });
-        }
-
-        // Filter list management entry.
-        TextView filterSummary = content.findViewById(R.id.settingsFilterSummary);
-        updateFilterSummary(filterSummary);
-        View manageFilters = content.findViewById(R.id.settingsFilterListsBtn);
-        if (manageFilters != null) {
-            manageFilters.setOnClickListener(v -> {
-                dialog.dismiss();
-                showFilterListsDialog();
-            });
-        }
-
-        // Blocking strength preset.
-        TextView presetSummary = content.findViewById(R.id.settingsFilterPresetSummary);
-        updateFilterPresetSummary(presetSummary);
-        View presetBtn = content.findViewById(R.id.settingsFilterPresetBtn);
-        if (presetBtn != null) {
-            presetBtn.setOnClickListener(v ->
-                    showFilterPresetDialog(presetSummary, filterSummary));
-        }
-
-        View downloadsBtn = content.findViewById(R.id.settingsDownloadsBtn);
-        if (downloadsBtn != null) {
-            downloadsBtn.setOnClickListener(v -> {
-                dialog.dismiss();
-                openDownloads();
-            });
-        }
-
-        // Cookies & site data.
-        com.google.android.material.switchmaterial.SwitchMaterial acceptCookies =
-                content.findViewById(R.id.settingsAcceptCookies);
-        com.google.android.material.switchmaterial.SwitchMaterial thirdParty =
-                content.findViewById(R.id.settingsThirdPartyCookies);
-        com.google.android.material.switchmaterial.SwitchMaterial dnt =
-                content.findViewById(R.id.settingsDnt);
-        com.google.android.material.switchmaterial.SwitchMaterial clearOnExit =
-                content.findViewById(R.id.settingsClearCookiesOnExit);
-        TextView cookieSummary = content.findViewById(R.id.settingsCookieSummary);
-
-        if (acceptCookies != null) {
-            acceptCookies.setChecked(isAcceptCookies());
-            acceptCookies.setOnCheckedChangeListener((button, checked) -> {
-                browserPrefs.edit().putBoolean(KEY_ACCEPT_COOKIES, checked).apply();
-                applyCookieSettings();
-                updateCookieSummary(cookieSummary);
-            });
-        }
-        if (thirdParty != null) {
-            thirdParty.setChecked(isThirdPartyCookies());
-            thirdParty.setOnCheckedChangeListener((button, checked) -> {
-                browserPrefs.edit().putBoolean(KEY_THIRD_PARTY_COOKIES, checked).apply();
-                applyCookieSettings();
-            });
-        }
-        if (dnt != null) {
-            dnt.setChecked(isDnt());
-            dnt.setOnCheckedChangeListener((button, checked) ->
-                    browserPrefs.edit().putBoolean(KEY_DNT, checked).apply());
-        }
-        if (clearOnExit != null) {
-            clearOnExit.setChecked(isClearCookiesOnExit());
-            clearOnExit.setOnCheckedChangeListener((button, checked) ->
-                    browserPrefs.edit().putBoolean(KEY_CLEAR_COOKIES_ON_EXIT, checked).apply());
-        }
-        updateCookieSummary(cookieSummary);
-        View siteCookiesBtn = content.findViewById(R.id.settingsSiteCookiesBtn);
-        if (siteCookiesBtn != null) {
-            siteCookiesBtn.setOnClickListener(v -> {
-                dialog.dismiss();
-                showSiteCookiesDialog();
-            });
-        }
-
-        // Floating media button.
-        com.google.android.material.switchmaterial.SwitchMaterial floating =
-                content.findViewById(R.id.settingsFloatingMedia);
-        if (floating != null) {
-            floating.setChecked(isFloatingMediaEnabled());
-            floating.setOnCheckedChangeListener((button, checked) -> {
-                browserPrefs.edit().putBoolean(KEY_FLOATING_MEDIA, checked).apply();
-                updateFloatingMediaVisibility();
-            });
-        }
-
-        // Download connections.
-        TextView connectionsSummary =
-                content.findViewById(R.id.settingsDownloadConnectionsSummary);
-        updateDownloadConnectionsSummary(connectionsSummary);
-        View connectionsBtn = content.findViewById(R.id.settingsDownloadConnectionsBtn);
-        if (connectionsBtn != null) {
-            connectionsBtn.setOnClickListener(v -> showDownloadConnectionsDialog(connectionsSummary));
-        }
-        View clearDownloadsBtn =
-                content.findViewById(R.id.settingsClearCompletedDownloadsBtn);
-        if (clearDownloadsBtn != null) {
-            clearDownloadsBtn.setOnClickListener(v -> {
-                FastDownloadManager.get(this).clearFinished();
-                Toast.makeText(this, R.string.clear_completed_downloads_done,
-                        Toast.LENGTH_SHORT).show();
-            });
-        }
-
-        View closeBtn = content.findViewById(R.id.settingsCloseBtn);
-        if (closeBtn != null) {
-            closeBtn.setOnClickListener(v -> dialog.dismiss());
-        }
-        setupSettingsButtons(content, dialog);
-        dialog.show();
-    }
 
     /** Premium dark glass menu: 4-column cards grouped into primary and utility sections. */
     private void showMainMenu() {
@@ -1795,7 +1625,7 @@ public class MainActivity extends AppCompatActivity {
         }
         Tab activeMenuTab = getActiveTab();
         boolean browsing = activeMenuTab != null && !activeMenuTab.start && webView != null;
-        boolean night = isNightModeActive();
+        boolean night = browserSettings.isNightModeActive();
         boolean snifferOn = activeMenuTab != null && activeMenuTab.sniffer != null
                 && activeMenuTab.sniffer.isEnabled();
 
@@ -1825,9 +1655,9 @@ public class MainActivity extends AppCompatActivity {
         java.util.List<MenuGlassSpec> primary = new java.util.ArrayList<>();
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_moon,
                 getString(R.string.night_mode), night, v -> {
-            browserPrefs.edit().putInt(KEY_THEME_MODE, night ? 1 : 2).apply();
+            browserSettings.setThemeMode(night ? 1 : 2);
             dialog.dismiss();
-            applyThemeMode();
+            browserSettings.applyThemeMode();
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_bookmark,
                 getString(R.string.bookmarks), false, v -> {
@@ -1904,35 +1734,35 @@ public class MainActivity extends AppCompatActivity {
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_list_filter,
                 getString(R.string.manage_filter_lists), false, v -> {
-            dialog.dismiss(); showFilterListsDialog();
+            dialog.dismiss(); browserSettings.showFilterListsDialog();
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_wrench,
                 getString(R.string.tools), false, v -> {
-            dialog.dismiss(); showSettingsDialog();
+            dialog.dismiss(); browserSettings.showSettingsDialog();
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_settings,
                 getString(R.string.settings_short), false, v -> {
-            dialog.dismiss(); showSettingsDialog();
+            dialog.dismiss(); browserSettings.showSettingsDialog();
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_search,
                 getString(R.string.search_engine), false, v -> {
-            dialog.dismiss(); showSearchEngineDialog();
+            dialog.dismiss(); browserSettings.showSearchEngineDialog();
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_palette,
                 getString(R.string.appearance), false, v -> {
-            dialog.dismiss(); showAppearanceDialog();
+            dialog.dismiss(); browserSettings.showAppearanceDialog();
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_cookie,
                 getString(R.string.clear_cookies), false, v -> {
-            dialog.dismiss(); confirmClearCookies();
+            dialog.dismiss(); browserSettings.confirmClearCookies();
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_trash,
                 getString(R.string.clear_browsing_data), false, v -> {
-            dialog.dismiss(); showClearBrowsingDataDialog();
+            dialog.dismiss(); browserSettings.showClearBrowsingDataDialog();
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_info,
                 getString(R.string.about_browser), false, v -> {
-            dialog.dismiss(); showAboutDialog();
+            dialog.dismiss(); browserSettings.showAboutDialog();
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_power,
                 getString(R.string.exit_browser), false, v -> {
@@ -2154,18 +1984,7 @@ public class MainActivity extends AppCompatActivity {
         cell.setOnClickListener(spec.click);
     }
 
-    private boolean isNightModeActive() {
-        int mode = browserPrefs == null ? 0 : browserPrefs.getInt(KEY_THEME_MODE, 0);
-        if (mode == 2) {
-            return true;
-        }
-        if (mode == 1) {
-            return false;
-        }
-        int ui = getResources().getConfiguration().uiMode
-                & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
-        return ui == android.content.res.Configuration.UI_MODE_NIGHT_YES;
-    }
+
 
     private void showMenuPage(LinearLayout[] pages, TextView[] dotViews, int index) {
         int active = resolveThemeColor(com.google.android.material.R.attr.colorOnSurface);
@@ -2582,82 +2401,15 @@ public class MainActivity extends AppCompatActivity {
                 Toast.LENGTH_SHORT).show();
     }
 
-    private void showSearchEngineDialog() {
-        String[] engines = {"DuckDuckGo", "Google", "Bing"};
-        int selected = getSharedPreferences(PREF_BROWSER_SETTINGS, MODE_PRIVATE)
-                .getInt(KEY_SEARCH_ENGINE, DEFAULT_SEARCH_ENGINE);
-        final int clamped = Math.max(0, Math.min(selected, engines.length - 1));
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.search_engine)
-                .setSingleChoiceItems(engines, clamped, (dialog, which) -> {
-                    getSharedPreferences(PREF_BROWSER_SETTINGS, MODE_PRIVATE).edit()
-                            .putInt(KEY_SEARCH_ENGINE, which).apply();
-                    dialog.dismiss();
-                })
-                .setNegativeButton(R.string.cancel, null)
-                .show();
-    }
 
-    private void applyThemeMode() {
-        int mode = browserPrefs == null ? 0 : browserPrefs.getInt(KEY_THEME_MODE, 0);
-        int nightMode = mode == 1 ? AppCompatDelegate.MODE_NIGHT_NO
-                : mode == 2 ? AppCompatDelegate.MODE_NIGHT_YES
-                : AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM;
-        AppCompatDelegate.setDefaultNightMode(nightMode);
-    }
 
-    private void showAppearanceDialog() {
-        String[] options = {getString(R.string.theme_system),
-                getString(R.string.theme_light), getString(R.string.theme_dark)};
-        int selected = browserPrefs.getInt(KEY_THEME_MODE, 0);
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.appearance)
-                .setSingleChoiceItems(options, selected, (dialog, which) -> {
-                    browserPrefs.edit().putInt(KEY_THEME_MODE, which).apply();
-                    dialog.dismiss();
-                    applyThemeMode();
-                })
-                .setNegativeButton(R.string.cancel, null)
-                .show();
-    }
 
-    private void showClearBrowsingDataDialog() {
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.clear_browsing_data)
-                .setMessage(R.string.clear_history_confirm)
-                .setPositiveButton(R.string.clear, (dialog, which) -> {
-                    historyStore.clearAll(success -> {
-                        if (!success) {
-                            android.util.Log.e("MTBrowser", "Clearing browsing history failed");
-                        }
-                    });
-                    clearCache();
-                    WebStorage.getInstance().deleteAllData();
-                    // Isolated private profile gets the same clear-browsing-data wipe.
-                    clearIncognitoProfileData();
-                    for (Tab tab : tabs) {
-                        if (tab.webView != null) {
-                            tab.webView.clearHistory();
-                            tab.webView.clearFormData();
-                        }
-                    }
-                    CookieManager.getInstance().removeAllCookies(cleared -> {
-                        CookieManager.getInstance().flush();
-                        runOnUiThread(() -> Toast.makeText(this,
-                                R.string.cookies_cleared, Toast.LENGTH_SHORT).show());
-                    });
-                })
-                .setNegativeButton(R.string.cancel, null)
-                .show();
-    }
 
-    private void showAboutDialog() {
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.about_browser)
-                .setMessage(getString(R.string.app_name) + " · " + BuildConfig.VERSION_NAME)
-                .setPositiveButton(R.string.close, null)
-                .show();
-    }
+
+
+
+
+
 
     private void wireMenuItem(LinearLayout container, int id, int iconRes, String label,
                               View.OnClickListener click, boolean hasToggle, boolean checked) {
@@ -2700,303 +2452,29 @@ public class MainActivity extends AppCompatActivity {
         container.addView(item);
     }
 
-    private void updateFilterSummary(@Nullable TextView summary) {
-        if (summary == null || adBlocker == null) {
-            return;
-        }
-        summary.setText(getString(R.string.filter_lists_summary,
-                adBlocker.getFilterSources().size(), formatBytes(adBlocker.getFilterCacheSize())));
-    }
 
-    private void updateFilterPresetSummary(@Nullable TextView summary) {
-        if (summary == null || adBlocker == null) {
-            return;
-        }
-        summary.setText(getString(R.string.filter_preset_summary,
-                filterPresetLabel(adBlocker.getFilterPreset())));
-    }
 
-    @NonNull
-    private String filterPresetLabel(@Nullable String preset) {
-        if (FilterListLoader.PRESET_LIGHT.equals(preset)) {
-            return getString(R.string.filter_preset_light);
-        }
-        if (FilterListLoader.PRESET_STRICT.equals(preset)) {
-            return getString(R.string.filter_preset_strict);
-        }
-        return getString(R.string.filter_preset_standard);
-    }
 
-    /** Chooses how many built-in filter lists are active. */
-    private void showFilterPresetDialog(@Nullable TextView presetSummary,
-                                        @Nullable TextView filterSummary) {
-        if (adBlocker == null) {
-            return;
-        }
-        final String[] values = {
-                FilterListLoader.PRESET_LIGHT,
-                FilterListLoader.PRESET_STANDARD,
-                FilterListLoader.PRESET_STRICT
-        };
-        final String[] labels = {
-                getString(R.string.filter_preset_light),
-                getString(R.string.filter_preset_standard),
-                getString(R.string.filter_preset_strict)
-        };
-        final String[] descriptions = {
-                getString(R.string.filter_preset_light_desc),
-                getString(R.string.filter_preset_standard_desc),
-                getString(R.string.filter_preset_strict_desc)
-        };
-        String[] options = new String[values.length];
-        int checked = 1;
-        String current = adBlocker.getFilterPreset();
-        for (int i = 0; i < values.length; i++) {
-            options[i] = getString(R.string.filter_preset_option, labels[i], descriptions[i]);
-            if (values[i].equals(current)) {
-                checked = i;
-            }
-        }
 
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.filter_strength)
-                .setSingleChoiceItems(options, checked, (dialog, which) -> {
-                    adBlocker.setFilterPreset(values[which]);
-                    updateFilterPresetSummary(presetSummary);
-                    updateFilterSummary(filterSummary);
-                    Toast.makeText(this,
-                            getString(R.string.filter_preset_changed, labels[which]),
-                            Toast.LENGTH_SHORT).show();
-                    dialog.dismiss();
-                })
-                .setNegativeButton(R.string.cancel, null)
-                .show();
-    }
 
-    @NonNull
-    private static String formatBytes(long bytes) {
-        if (bytes < 1024) {
-            return bytes + " B";
-        }
-        if (bytes < 1024 * 1024) {
-            return String.format(Locale.US, "%.0f KB", bytes / 1024.0);
-        }
-        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
-    }
 
-    /** Screen for adding, removing, and refreshing ad-block filter list URLs. */
-    private void showFilterListsDialog() {
-        if (adBlocker == null) {
-            return;
-        }
-        BottomSheetDialog dialog = new MTBottomSheetDialog(this);
-        View content = getLayoutInflater().inflate(R.layout.dialog_filter_lists, null);
-        dialog.setContentView(content);
 
-        LinearLayout list = content.findViewById(R.id.filterSourceList);
-        TextView summary = content.findViewById(R.id.filterSummary);
-        TextView count = content.findViewById(R.id.filterListCount);
-        TextView updateAll = content.findViewById(R.id.filterUpdateAll);
-        TextView restoreDefaults = content.findViewById(R.id.filterRestoreDefaults);
-        ProgressBar progress = content.findViewById(R.id.filterUpdateProgress);
-        TextInputLayout inputLayout = content.findViewById(R.id.filterSourceInputLayout);
-        TextInputEditText input = content.findViewById(R.id.filterSourceInput);
 
-        renderFilterSources(dialog, list, summary, count);
 
-        View closeBtn = content.findViewById(R.id.filterCloseBtn);
-        if (closeBtn != null) {
-            closeBtn.setOnClickListener(v -> dialog.dismiss());
-        }
 
-        inputLayout.setEndIconOnClickListener(v -> {
-            String value = input.getText() == null ? "" : input.getText().toString().trim();
-            String lower = value.toLowerCase(Locale.ROOT);
-            Uri parsed = Uri.parse(value);
-            if (!lower.startsWith("https://") || parsed.getHost() == null
-                    || parsed.getUserInfo() != null) {
-                Toast.makeText(this, R.string.invalid_host, Toast.LENGTH_SHORT).show();
-                return;
-            }
-            if (adBlocker.addFilterSource(value)) {
-                input.setText("");
-                renderFilterSources(dialog, list, summary, count);
-                Toast.makeText(this, R.string.source_added, Toast.LENGTH_SHORT).show();
-            } else {
-                Toast.makeText(this, R.string.source_exists, Toast.LENGTH_SHORT).show();
-            }
-        });
 
-        updateAll.setOnClickListener(v -> {
-            progress.setVisibility(View.VISIBLE);
-            updateAll.setEnabled(false);
-            restoreDefaults.setEnabled(false);
-            adBlocker.refreshAllFilters((updated, failed) -> runOnUiThread(() -> {
-                if (!dialog.isShowing()) {
-                    return;
-                }
-                progress.setVisibility(View.GONE);
-                updateAll.setEnabled(true);
-                restoreDefaults.setEnabled(true);
-                renderFilterSources(dialog, list, summary, count);
-                Toast.makeText(this, failed > 0
-                                ? getString(R.string.filter_update_partial, updated, failed)
-                                : getString(R.string.filter_updated_count, updated),
-                        Toast.LENGTH_SHORT).show();
-            }));
-        });
 
-        restoreDefaults.setOnClickListener(v -> {
-            adBlocker.restoreDefaultSources();
-            renderFilterSources(dialog, list, summary, count);
-            Toast.makeText(this, R.string.defaults_restored, Toast.LENGTH_SHORT).show();
-        });
 
-        dialog.show();
-    }
 
-    private void renderFilterSources(@NonNull BottomSheetDialog dialog,
-                                     @NonNull LinearLayout container,
-                                     @NonNull TextView summary,
-                                     @NonNull TextView count) {
-        container.removeAllViews();
-        List<String> sources = adBlocker.getFilterSources();
-        String summaryText = getString(R.string.filter_lists_summary,
-                sources.size(), formatBytes(adBlocker.getFilterCacheSize()));
-        summary.setText(summaryText);
-        count.setText(summaryText);
 
-        if (sources.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText(R.string.filter_empty);
-            empty.setTextColor(getColor(R.color.mt_on_surface_variant));
-            empty.setTextSize(13f);
-            empty.setPadding(dp(12), dp(16), dp(12), dp(16));
-            container.addView(empty);
-            return;
-        }
 
-        for (final String source : sources) {
-            View row = getLayoutInflater().inflate(R.layout.item_filter_source, container, false);
-            TextView urlView = row.findViewById(R.id.filterSourceUrl);
-            TextView statusView = row.findViewById(R.id.filterSourceStatus);
-            ImageButton update = row.findViewById(R.id.filterSourceUpdate);
-            ImageButton remove = row.findViewById(R.id.filterSourceRemove);
 
-            urlView.setText(source);
-            statusView.setText(describeFilterSource(source));
 
-            update.setOnClickListener(v -> {
-                statusView.setText(R.string.filter_updating);
-                update.setEnabled(false);
-                adBlocker.refreshFilterSource(source, (updated, failed) -> runOnUiThread(() -> {
-                    if (!dialog.isShowing()) {
-                        return;
-                    }
-                    renderFilterSources(dialog, container, summary, count);
-                    Toast.makeText(this, failed > 0
-                                    ? getString(R.string.filter_update_partial, updated, failed)
-                                    : getString(R.string.filter_updated_count, updated),
-                            Toast.LENGTH_SHORT).show();
-                }));
-            });
 
-            remove.setOnClickListener(v -> {
-                adBlocker.removeFilterSource(source);
-                renderFilterSources(dialog, container, summary, count);
-                Toast.makeText(this, R.string.filter_source_removed, Toast.LENGTH_SHORT).show();
-            });
 
-            container.addView(row);
-        }
-    }
 
-    @NonNull
-    private String describeFilterSource(@NonNull String source) {
-        StringBuilder status = new StringBuilder();
-        if (adBlocker.isDefaultSource(source)) {
-            status.append(getString(R.string.filter_builtin)).append(" \u2022 ");
-        }
-        long updated = adBlocker.getSourceLastUpdated(source);
-        if (adBlocker.isSourceCached(source) && updated > 0) {
-            status.append(getString(R.string.filter_status_updated, relativeTime(updated)));
-        } else {
-            status.append(getString(R.string.filter_status_not_cached));
-        }
-        return status.toString();
-    }
 
-    @NonNull
-    private String relativeTime(long timestamp) {
-        long diff = Math.max(0, System.currentTimeMillis() - timestamp);
-        if (diff < 60_000L) {
-            return getString(R.string.time_just_now);
-        }
-        if (diff < 3_600_000L) {
-            return getString(R.string.time_minutes_ago, diff / 60_000L);
-        }
-        if (diff < 86_400_000L) {
-            return getString(R.string.time_hours_ago, diff / 3_600_000L);
-        }
-        return getString(R.string.time_days_ago, diff / 86_400_000L);
-    }
 
-    /** Wires the history and browsing-data actions inside the settings sheet. */
-    private void setupSettingsButtons(@NonNull View content, @NonNull BottomSheetDialog dialog) {
-        View historyBtn = content.findViewById(R.id.settingsHistoryBtn);
-        if (historyBtn != null) {
-            historyBtn.setOnClickListener(v -> {
-                dialog.dismiss();
-                showHistoryDialog();
-            });
-        }
-
-        View clearHistoryBtn = content.findViewById(R.id.settingsClearHistoryBtn);
-        if (clearHistoryBtn != null) {
-            clearHistoryBtn.setOnClickListener(v -> {
-                dialog.dismiss();
-                showClearHistoryRangeDialog(null);
-            });
-        }
-
-        View clearCacheBtn = content.findViewById(R.id.settingsClearCacheBtn);
-        if (clearCacheBtn != null) {
-            clearCacheBtn.setOnClickListener(v -> clearCache());
-        }
-
-        View clearCookiesBtn = content.findViewById(R.id.settingsClearCookiesBtn);
-        if (clearCookiesBtn != null) {
-            clearCookiesBtn.setOnClickListener(v -> confirmClearCookies());
-        }
-    }
-
-    private void clearCache() {
-        boolean any = false;
-        for (Tab tab : tabs) {
-            if (tab.webView != null) {
-                tab.webView.clearCache(true);
-                any = true;
-            }
-        }
-        if (any) {
-            Toast.makeText(this, R.string.cache_cleared, Toast.LENGTH_SHORT).show();
-        }
-    }
-
-    private void confirmClearCookies() {
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.clear_cookies)
-                .setMessage(R.string.clear_cookies_confirm)
-                .setPositiveButton(R.string.clear, (dialog, which) ->
-                        CookieManager.getInstance().removeAllCookies(value -> runOnUiThread(() -> {
-                            CookieManager.getInstance().flush();
-                            clearIncognitoProfileData();
-                            Toast.makeText(this, R.string.cookies_cleared,
-                                    Toast.LENGTH_SHORT).show();
-                        })))
-                .setNegativeButton(R.string.cancel, null)
-                .show();
-    }
 
     /** Mutable paging state for one history sheet. */
     private static final class HistoryPageState {
@@ -3008,7 +2486,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** Shows history bottom sheet. */
-    private void showHistoryDialog() {
+    void showHistoryDialog() {
         BottomSheetDialog dialog = new MTBottomSheetDialog(this);
         historySheet = dialog;
         View content = getLayoutInflater().inflate(R.layout.dialog_history, null);
@@ -3241,7 +2719,7 @@ public class MainActivity extends AppCompatActivity {
         historyList.addView(itemView);
     }
 
-    private void showClearHistoryRangeDialog(@Nullable BottomSheetDialog parentDialog) {
+    void showClearHistoryRangeDialog(@Nullable BottomSheetDialog parentDialog) {
         // Keep the history sheet open underneath so Cancel returns to it.
 
         String[] options = {getString(R.string.clear_last_hour), getString(R.string.clear_today), getString(R.string.clear_all_time)};
@@ -3290,55 +2768,13 @@ public class MainActivity extends AppCompatActivity {
         return sdf.format(new java.util.Date(timestamp));
     }
 
-    private static boolean isValidHost(@NonNull String value) {
-        if (value.isEmpty() || value.length() > 253 || value.contains(" ")
-                || value.contains("/") || value.contains(":") || value.startsWith("*")
-                || value.startsWith(".") || value.endsWith(".")) {
-            return false;
-        }
-        return value.matches("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+");
-    }
 
-    private void fillHostRows(@NonNull LinearLayout container) {
-        container.removeAllViews();
-        List<String> hosts = adBlocker.getCustomHosts();
-        if (hosts.isEmpty()) {
-            container.addView(emptySettingRow(R.string.no_custom_hosts));
-            return;
-        }
-        for (final String host : hosts) {
-            container.addView(settingRow(host, v -> {
-                adBlocker.removeCustomHost(host);
-                fillHostRows(container);
-            }));
-        }
-    }
 
-    @NonNull
-    private TextView emptySettingRow(int textRes) {
-        TextView view = new TextView(this);
-        view.setText(textRes);
-        view.setTextSize(13f);
-        view.setTextColor(getColor(R.color.mt_on_surface_variant));
-        view.setPadding(dp(4), dp(8), dp(4), dp(8));
-        return view;
-    }
 
-    @NonNull
-    private View settingRow(@NonNull String text, @Nullable View.OnClickListener onRemove) {
-        View row = getLayoutInflater().inflate(R.layout.item_source, null);
-        TextView label = row.findViewById(R.id.sourceText);
-        label.setText(text);
-        View remove = row.findViewById(R.id.btnRemoveSource);
-        if (onRemove == null) {
-            // Built-in entries stay fixed: show a lock-ish hint instead of a delete button.
-            remove.setVisibility(View.GONE);
-        } else {
-            remove.setVisibility(View.VISIBLE);
-            remove.setOnClickListener(onRemove);
-        }
-        return row;
-    }
+
+
+
+
 
     /** Creates the per-tab sniffer and keeps the footer button in sync for the active tab. */
     @NonNull
@@ -4874,7 +4310,7 @@ public class MainActivity extends AppCompatActivity {
             for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
                 request.addRequestHeader(entry.getKey(), entry.getValue());
             }
-            if (isDnt()) {
+            if (browserSettings.isDnt()) {
                 request.addRequestHeader("DNT", "1");
             }
             DownloadManager manager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
@@ -5417,7 +4853,7 @@ public class MainActivity extends AppCompatActivity {
         startUrlBar.clearFocus();
         applyStartScreen(tab);
         tab.webView.onResume();
-        if (isDnt()) {
+        if (browserSettings.isDnt()) {
             Map<String, String> headers = new HashMap<>();
             headers.put("DNT", "1");
             tab.webView.loadUrl(url, headers);
@@ -5524,20 +4960,11 @@ public class MainActivity extends AppCompatActivity {
             if (local) {
                 return "http://" + value;
             }
-            if (hostOnly.contains(".") && isValidHost(hostOnly.toLowerCase(Locale.ROOT))) {
+            if (hostOnly.contains(".") && BrowserSettings.isValidHost(hostOnly.toLowerCase(Locale.ROOT))) {
                 return "https://" + value;
             }
         }
-        int engine = getSharedPreferences(PREF_BROWSER_SETTINGS, MODE_PRIVATE)
-                .getInt(KEY_SEARCH_ENGINE, DEFAULT_SEARCH_ENGINE);
-        String searchUrl = engine == 1
-                ? "https://www.google.com/search?q="
-                : engine == 2 ? "https://www.bing.com/search?q=" : SEARCH_URL;
-        try {
-            return searchUrl + URLEncoder.encode(value, "UTF-8");
-        } catch (Exception e) {
-            return searchUrl + value;
-        }
+        return browserSettings.searchUrlFor(value);
     }
 
     /**
@@ -5726,7 +5153,7 @@ public class MainActivity extends AppCompatActivity {
                     request.addRequestHeader("Cookie", headerCookie);
                 }
             }
-            if (isDnt()) {
+            if (browserSettings.isDnt()) {
                 request.addRequestHeader("DNT", "1");
             }
 
@@ -5917,25 +5344,10 @@ public class MainActivity extends AppCompatActivity {
     // Cookies, private tabs, and floating media button
     // ------------------------------------------------------------------
 
-    private boolean isAcceptCookies() {
-        return browserPrefs == null || browserPrefs.getBoolean(KEY_ACCEPT_COOKIES, true);
-    }
 
-    private boolean isThirdPartyCookies() {
-        return browserPrefs == null || browserPrefs.getBoolean(KEY_THIRD_PARTY_COOKIES, true);
-    }
 
-    private boolean isDnt() {
-        return browserPrefs != null && browserPrefs.getBoolean(KEY_DNT, false);
-    }
 
-    private boolean isClearCookiesOnExit() {
-        return browserPrefs != null && browserPrefs.getBoolean(KEY_CLEAR_COOKIES_ON_EXIT, false);
-    }
 
-    private boolean isFloatingMediaEnabled() {
-        return browserPrefs == null || browserPrefs.getBoolean(KEY_FLOATING_MEDIA, true);
-    }
 
     /**
      * Applies cookie settings for a freshly created WebView. Private WebViews that are
@@ -5952,8 +5364,8 @@ public class MainActivity extends AppCompatActivity {
                     manager = profile.getCookieManager();
                 }
             }
-            manager.setAcceptCookie(isAcceptCookies());
-            manager.setAcceptThirdPartyCookies(wv, !incognito && isThirdPartyCookies());
+            manager.setAcceptCookie(browserSettings.isAcceptCookies());
+            manager.setAcceptThirdPartyCookies(wv, !incognito && browserSettings.isThirdPartyCookies());
         } catch (Exception ignored) {
         }
     }
@@ -6019,19 +5431,16 @@ public class MainActivity extends AppCompatActivity {
         return CookieManager.getInstance();
     }
 
-    private void clearIncognitoProfileData() {
+    void clearIncognitoProfileData() {
         Profile profile = activeIncognitoProfile();
         if (profile != null) {
             IncognitoProfile.clearData(profile);
         }
     }
 
-    private void applyCookieSettings() {
-        if (browserPrefs == null) {
-            return;
-        }
+    void applyCookieSettings() {
         try {
-            boolean accept = isAcceptCookies();
+            boolean accept = browserSettings.isAcceptCookies();
             CookieManager normal = CookieManager.getInstance();
             normal.setAcceptCookie(accept);
             for (Tab tab : tabs) {
@@ -6043,13 +5452,13 @@ public class MainActivity extends AppCompatActivity {
                     manager.setAcceptCookie(accept);
                 }
                 manager.setAcceptThirdPartyCookies(tab.webView,
-                        !tab.incognito && isThirdPartyCookies());
+                        !tab.incognito && browserSettings.isThirdPartyCookies());
             }
         } catch (Exception ignored) {
         }
     }
 
-    private void updateCookieSummary(@Nullable TextView summary) {
+    void updateCookieSummary(@Nullable TextView summary) {
         if (summary == null) {
             return;
         }
@@ -6068,7 +5477,7 @@ public class MainActivity extends AppCompatActivity {
         summary.setText(getString(R.string.cookie_summary, count, host));
     }
 
-    private void showSiteCookiesDialog() {
+    void showSiteCookiesDialog() {
         final Tab originTab = getActiveTab();
         String url = webView == null ? null : webView.getUrl();
         if (url == null || url.isEmpty()) {
@@ -6239,12 +5648,12 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
-    private void updateFloatingMediaVisibility() {
+    void updateFloatingMediaVisibility() {
         if (floatingMedia == null) {
             return;
         }
         Tab tab = getActiveTab();
-        boolean show = isFloatingMediaEnabled() && tab != null && !tab.start;
+        boolean show = browserSettings.isFloatingMediaEnabled() && tab != null && !tab.start;
         floatingMedia.setVisibility(show ? View.VISIBLE : View.GONE);
         if (show) {
             floatingMedia.bringToFront();
@@ -6314,9 +5723,10 @@ public class MainActivity extends AppCompatActivity {
         floatingRestoreRetries = 0;
         float x;
         float y;
-        if (browserPrefs != null && browserPrefs.contains(KEY_FLOATING_MEDIA_X)) {
-            x = browserPrefs.getFloat(KEY_FLOATING_MEDIA_X, 0.85f) * parent.getWidth();
-            y = browserPrefs.getFloat(KEY_FLOATING_MEDIA_Y, 0.80f) * parent.getHeight();
+        SharedPreferences prefs = browserSettings.prefs();
+        if (prefs != null && prefs.contains("floating_media_x")) {
+            x = prefs.getFloat("floating_media_x", 0.85f) * parent.getWidth();
+            y = prefs.getFloat("floating_media_y", 0.80f) * parent.getHeight();
         } else {
             x = parent.getWidth() - floatingMedia.getWidth() - dp(16);
             y = parent.getHeight() - floatingMedia.getHeight() - dp(88);
@@ -6328,7 +5738,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void saveFloatingPosition() {
-        if (floatingMedia == null || browserPrefs == null
+        if (floatingMedia == null || browserSettings.prefs() == null
                 || !(floatingMedia.getParent() instanceof View)) {
             return;
         }
@@ -6336,57 +5746,25 @@ public class MainActivity extends AppCompatActivity {
         if (parent.getWidth() == 0 || parent.getHeight() == 0) {
             return;
         }
-        browserPrefs.edit()
-                .putFloat(KEY_FLOATING_MEDIA_X, floatingMedia.getX() / parent.getWidth())
-                .putFloat(KEY_FLOATING_MEDIA_Y, floatingMedia.getY() / parent.getHeight())
+        browserSettings.prefs().edit()
+                .putFloat("floating_media_x", floatingMedia.getX() / parent.getWidth())
+                .putFloat("floating_media_y", floatingMedia.getY() / parent.getHeight())
                 .apply();
     }
 
     private void resetFloatingPosition() {
-        if (browserPrefs != null) {
-            browserPrefs.edit()
-                    .remove(KEY_FLOATING_MEDIA_X)
-                    .remove(KEY_FLOATING_MEDIA_Y)
+        if (browserSettings.prefs() != null) {
+            browserSettings.prefs().edit()
+                    .remove("floating_media_x")
+                    .remove("floating_media_y")
                     .apply();
         }
         restoreFloatingPosition();
     }
 
-    private void updateDownloadConnectionsSummary(@Nullable TextView summary) {
-        if (summary == null) {
-            return;
-        }
-        summary.setText(getString(R.string.download_connections_summary,
-                FastDownloadManager.get(this).getConnections()));
-    }
 
-    private void showDownloadConnectionsDialog(@Nullable TextView summary) {
-        final int[] values = {4, 8, 12, 16};
-        String[] labels = new String[values.length];
-        for (int i = 0; i < values.length; i++) {
-            labels[i] = getString(R.string.connections_option, values[i]);
-        }
-        int current = FastDownloadManager.get(this).getConnections();
-        int selected = 1;
-        for (int i = 0; i < values.length; i++) {
-            if (values[i] == current) {
-                selected = i;
-                break;
-            }
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.download_connections)
-                .setSingleChoiceItems(labels, selected, (dialog, which) -> {
-                    FastDownloadManager.get(this).setConnections(values[which]);
-                    updateDownloadConnectionsSummary(summary);
-                    dialog.dismiss();
-                    Toast.makeText(this,
-                            getString(R.string.connections_updated, values[which]),
-                            Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton(R.string.cancel, null)
-                .show();
-    }
+
+
 
     private boolean handleLongPress(@NonNull WebView view) {
         WebView.HitTestResult result = view.getHitTestResult();
@@ -6736,7 +6114,7 @@ public class MainActivity extends AppCompatActivity {
             tabSwitcherDialog.dismiss();
             tabSwitcherDialog = null;
         }
-        if (isClearCookiesOnExit() && isFinishing()) {
+        if (browserSettings.isClearCookiesOnExit() && isFinishing()) {
             CookieManager.getInstance().removeAllCookies(null);
             CookieManager.getInstance().flush();
         }
