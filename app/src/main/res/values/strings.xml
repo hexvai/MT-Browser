@@ -4,7 +4,7 @@
     <string name="url_suggestion_search">Search with %1$s</string>
     <string name="url_suggestion_open">Open link</string>
     <string name="url_suggestion_website">Website</string>
-    <string name="bookmark_added">Added to bookmarks</string>
+    <string name="bookmark_added_message">Added to bookmarks</string>
     <string name="bookmarked">Bookmarked</string>
     <string name="go">Go</string>
     <string name="start_tagline">Fast \u2022 Secure \u2022 Powerful</string>

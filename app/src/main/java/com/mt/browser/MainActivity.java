@@ -1387,7 +1387,7 @@ public class MainActivity extends AppCompatActivity {
             bookmarkStore.add(title, url);
             renderBookmarks();
             updateBookmarkButton();
-            Toast.makeText(this, R.string.bookmark_added, Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, R.string.bookmark_added_message, Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             android.util.Log.e("MTBrowser", "Saving bookmark failed", e);
             Toast.makeText(this, R.string.bookmark_save_failed,
