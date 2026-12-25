@@ -144,6 +144,19 @@ public class DownloadActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onPauseResume(DownloadRow item) {
+                if (!item.fast) {
+                    return;
+                }
+                if (item.status == DownloadManager.STATUS_PAUSED) {
+                    fastDownloads.resume(item.fastId);
+                } else {
+                    fastDownloads.pause(item.fastId);
+                }
+                refreshList();
+            }
+
+            @Override
             public void onOpen(DownloadRow item) {
                 if (item.fast) {
                     openFastDownload(item);
@@ -804,6 +817,8 @@ public class DownloadActivity extends AppCompatActivity {
 
             void onRetry(DownloadRow item);
 
+            void onPauseResume(DownloadRow item);
+
             void onOpen(DownloadRow item);
 
             void onShare(DownloadRow item);
@@ -894,7 +909,7 @@ public class DownloadActivity extends AppCompatActivity {
         }
 
         class ViewHolder extends RecyclerView.ViewHolder {
-            final TextView title, size, speed, mime, status, action;
+            final TextView title, size, speed, mime, status, action, secondaryAction;
             final View speedSep;
             final ImageView icon;
             final ImageView shareBtn;
@@ -910,6 +925,7 @@ public class DownloadActivity extends AppCompatActivity {
                 status = v.findViewById(R.id.downloadStatus);
                 icon = v.findViewById(R.id.downloadIcon);
                 action = v.findViewById(R.id.downloadAction);
+                secondaryAction = v.findViewById(R.id.downloadSecondaryAction);
                 shareBtn = v.findViewById(R.id.downloadShare);
                 progressBar = v.findViewById(R.id.downloadProgress);
             }
@@ -954,7 +970,9 @@ public class DownloadActivity extends AppCompatActivity {
                         break;
 
                     case DownloadManager.STATUS_PAUSED:
-                        status.setText(pausedReason(item.reason));
+                        status.setText(item.fast
+                                ? ctx.getString(R.string.download_paused)
+                                : pausedReason(item.reason));
                         status.setTextColor(ContextCompat.getColor(ctx, R.color.mt_secondary));
                         action.setText(R.string.download_cancel);
                         action.setOnClickListener(v -> listener.onCancel(item));
@@ -990,6 +1008,22 @@ public class DownloadActivity extends AppCompatActivity {
                         action.setText(R.string.download_cancel);
                         action.setOnClickListener(v -> listener.onCancel(item));
                         break;
+                }
+
+                // Fast downloads can be paused/resumed without losing saved bytes.
+                boolean fastActive = item.fast
+                        && (item.status == DownloadManager.STATUS_RUNNING
+                        || item.status == DownloadManager.STATUS_PENDING);
+                boolean fastPaused = item.fast
+                        && item.status == DownloadManager.STATUS_PAUSED;
+                if (fastActive || fastPaused) {
+                    secondaryAction.setVisibility(View.VISIBLE);
+                    secondaryAction.setText(fastPaused
+                            ? R.string.download_resume : R.string.download_pause);
+                    secondaryAction.setOnClickListener(v -> listener.onPauseResume(item));
+                } else {
+                    secondaryAction.setVisibility(View.GONE);
+                    secondaryAction.setOnClickListener(null);
                 }
 
                 boolean canShare = item.status == DownloadManager.STATUS_SUCCESSFUL

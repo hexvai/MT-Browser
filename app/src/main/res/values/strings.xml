@@ -307,6 +307,10 @@
     <string name="download_completed">Completed</string>
     <string name="download_failed_short">Failed</string>
     <string name="download_retry">Retry</string>
+    <string name="download_pause">Pause</string>
+    <string name="download_resume">Resume</string>
+    <string name="download_paused">Paused</string>
+    <string name="download_paused_progress">Paused · %1$d%% · tap to resume</string>
     <string name="download_cancel">Cancel</string>
     <string name="download_open">Open</string>
     <string name="download_speed_connections">%1$s \u00b7 %2$d connections</string>

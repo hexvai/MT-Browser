@@ -26,6 +26,7 @@ import org.json.JSONObject;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -84,6 +85,7 @@ public final class FastDownloadManager {
     private static final String KEY_CONNECTIONS = "connections";
     private static final String BROWSER_PREFS = "browser_settings";
     private static final String KEY_DNT = "dnt";
+    private static final String WORK_ROOT = "fastdl_work";
 
     public static final int STATUS_QUEUED = 0;
     public static final int STATUS_RUNNING = 1;
@@ -130,12 +132,23 @@ public final class FastDownloadManager {
         public volatile int status = STATUS_QUEUED;
         public volatile int connections = 8;
         public volatile boolean cancelRequested;
+        public volatile boolean pauseRequested;
         /** Final URL after probe redirects; parts are fetched from here. */
         public volatile String finalUrl;
         public volatile String etag;
         public volatile String lastModified;
+        /**
+         * Number of part files currently owned by this task (1 = single stream,
+         * 2..16 = parallel ranges). Persisted so a process restart resumes the same
+         * fixed part boundaries instead of rewriting the stored partial bytes.
+         */
+        public volatile int partsCount;
         /** Caller supplied a display name with its own extension; keep it if possible. */
         volatile boolean keepFileName;
+        /** Bumped on pause/cancel/resume/retry so stale worker threads can't touch state. */
+        volatile int runToken;
+        /** True while a worker owns the on-disk files. Guarded by synchronized(task). */
+        boolean workerRunning;
 
         /** Extra request headers (Origin, Authorization, ...); memory-only, never persisted. */
         final Map<String, String> extraHeaders = new LinkedHashMap<>();
@@ -172,6 +185,16 @@ public final class FastDownloadManager {
             return status == STATUS_QUEUED || status == STATUS_RUNNING || status == STATUS_PAUSED;
         }
 
+        /** True when the task is waiting for / using the network right now. */
+        public boolean isRunningOrQueued() {
+            int s = status;
+            return s == STATUS_QUEUED || s == STATUS_RUNNING;
+        }
+
+        public boolean isPaused() {
+            return status == STATUS_PAUSED;
+        }
+
         /** Adds (or subtracts) counted bytes without ever going below zero. */
         void adjustDownloaded(long delta) {
             while (true) {
@@ -191,8 +214,12 @@ public final class FastDownloadManager {
                 o.put("fileName", fileName);
                 o.put("mimeType", mimeType == null ? "" : mimeType);
                 o.put("userAgent", userAgent == null ? "" : userAgent);
-                // Cookie stays in memory only; it is re-fetched on retry after restart.
+                // Cookie and extraHeaders stay in memory only (never persisted); they
+                // are re-fetched on resume/retry after a process restart.
                 o.put("referer", referer == null ? "" : referer);
+                o.put("finalUrl", finalUrl == null ? "" : finalUrl);
+                o.put("etag", etag == null ? "" : etag);
+                o.put("lastModified", lastModified == null ? "" : lastModified);
                 o.put("fileUri", fileUri == null ? "" : fileUri);
                 o.put("error", error == null ? "" : error);
                 o.put("totalBytes", totalBytes);
@@ -201,6 +228,8 @@ public final class FastDownloadManager {
                 o.put("finishedAt", finishedAt);
                 o.put("status", status);
                 o.put("connections", connections);
+                o.put("partsCount", partsCount);
+                o.put("keepFileName", keepFileName);
             } catch (Exception ignored) {
             }
             return o;
@@ -216,19 +245,31 @@ public final class FastDownloadManager {
                     null, // never restore a persisted cookie (older versions stored one)
                     emptyToNull(o.optString("referer", "")),
                     o.optInt("connections", 8));
+            String restoredFinal = emptyToNull(o.optString("finalUrl", ""));
+            t.finalUrl = restoredFinal != null && isHttpUrl(restoredFinal)
+                    ? restoredFinal : null;
+            t.etag = emptyToNull(o.optString("etag", ""));
+            t.lastModified = emptyToNull(o.optString("lastModified", ""));
+            t.keepFileName = o.optBoolean("keepFileName", false);
+            t.partsCount = Math.max(0, Math.min(16, o.optInt("partsCount", 0)));
             t.fileUri = emptyToNull(o.optString("fileUri", ""));
             t.error = emptyToNull(o.optString("error", ""));
             t.totalBytes = o.optLong("totalBytes", -1);
             t.downloaded.set(o.optLong("downloaded", 0));
             t.createdAt = o.optLong("createdAt", System.currentTimeMillis());
             t.finishedAt = o.optLong("finishedAt", 0);
-            t.status = o.optInt("status", STATUS_FAILED);
-            // A task that was running when the process died can't be resumed.
-            if (t.status == STATUS_QUEUED || t.status == STATUS_RUNNING
-                    || t.status == STATUS_PAUSED) {
-                t.status = STATUS_FAILED;
-                t.error = ERROR_INTERRUPTED;
+            int restoredStatus = o.optInt("status", STATUS_FAILED);
+            // Unfinished work survives a process restart: partial part files stay
+            // on disk, so running/queued tasks are auto-resumed and paused tasks
+            // stay paused for the user to resume. A finished/canceled status is kept.
+            if (restoredStatus == STATUS_QUEUED || restoredStatus == STATUS_RUNNING) {
+                t.status = STATUS_QUEUED;
                 t.speedBps = 0;
+            } else if (restoredStatus == STATUS_PAUSED) {
+                t.status = STATUS_PAUSED;
+                t.speedBps = 0;
+            } else {
+                t.status = restoredStatus;
             }
             return t;
         }
@@ -288,6 +329,10 @@ public final class FastDownloadManager {
         appContext = context.getApplicationContext();
         prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         loadTasks();
+        cleanupStaleWorkDirs();
+        // Publish the singleton first, then re-schedule queued/running tasks that
+        // survived a process restart (paused tasks stay paused).
+        mainHandler.post(this::resumeRecoveredTasks);
     }
 
     @NonNull
@@ -345,10 +390,11 @@ public final class FastDownloadManager {
         }
     }
 
+    /** Number of downloads that need the foreground service right now (queued/running). */
     public int getActiveCount() {
         int count = 0;
         for (Task task : getTasks()) {
-            if (task.isActive()) {
+            if (task.isRunningOrQueued()) {
                 count++;
             }
         }
@@ -374,7 +420,8 @@ public final class FastDownloadManager {
      * so callers can fall back to the system download manager.
      *
      * <p>If the same URL is already active, that task is returned instead of starting a
-     * duplicate (a common double-tap / double onDownloadStart case).
+     * duplicate (a common double-tap / double onDownloadStart case). A paused task for
+     * that URL is resumed.
      */
     @Nullable
     public Task startDownload(@NonNull String url, @Nullable String userAgent,
@@ -435,24 +482,76 @@ public final class FastDownloadManager {
         task.keepFileName = forcedName != null && !forcedName.trim().isEmpty();
         task.extraHeaders.putAll(sanitizeExtraHeaders(extraHeaders));
 
+        Task duplicate = null;
         synchronized (tasks) {
             for (Task active : tasks.values()) {
                 if (active.isActive() && url.equals(active.url)) {
-                    return active;
+                    duplicate = active;
+                    break;
                 }
             }
-            pruneLocked();
-            tasks.put(task.id, task);
+            if (duplicate == null) {
+                pruneLocked();
+                tasks.put(task.id, task);
+            }
+        }
+        if (duplicate != null) {
+            if (duplicate.status == STATUS_PAUSED) {
+                // Re-requesting a paused URL (e.g. tapping the media download button
+                // again) resumes the saved partial download.
+                resume(duplicate.id);
+            }
+            return duplicate;
         }
         persist();
-        notifyChanged();
-        ensureService();
-        try {
-            controlPool.execute(() -> runTask(task));
-        } catch (RejectedExecutionException e) {
-            fail(task, "Too many downloads");
-        }
+        enqueueRun(task);
         return task;
+    }
+
+    /**
+     * Pauses a queued/running download. Active network calls are cancelled and the
+     * partial part files remain on disk, so {@link #resume(String)} continues from
+     * the exact byte already stored.
+     *
+     * @return true when the task was queued/running and is now paused
+     */
+    public boolean pause(@Nullable String id) {
+        Task task = getTask(id);
+        if (task == null) {
+            return false;
+        }
+        List<Call> calls;
+        synchronized (task) {
+            if (task.status != STATUS_QUEUED && task.status != STATUS_RUNNING) {
+                return false;
+            }
+            task.runToken++;
+            task.pauseRequested = true;
+            task.cancelRequested = false;
+            task.status = STATUS_PAUSED;
+            task.error = null;
+            task.speedBps = 0;
+            calls = new ArrayList<>(task.calls);
+        }
+        cancelCalls(calls);
+        persist();
+        notifyChanged();
+        return true;
+    }
+
+    /** Resumes a paused download from the partial data kept on disk. */
+    public boolean resume(@Nullable String id) {
+        Task task = getTask(id);
+        if (task == null) {
+            return false;
+        }
+        synchronized (task) {
+            if (task.status != STATUS_PAUSED) {
+                return false;
+            }
+        }
+        enqueueRun(task);
+        return true;
     }
 
     public void cancel(@Nullable String id) {
@@ -460,21 +559,24 @@ public final class FastDownloadManager {
         if (task == null) {
             return;
         }
+        List<Call> calls;
         synchronized (task) {
             if (task.status == STATUS_COMPLETED) {
                 return;
             }
+            task.runToken++;
             task.cancelRequested = true;
+            task.pauseRequested = false;
             task.status = STATUS_CANCELED;
             task.error = ERROR_CANCELED;
             task.speedBps = 0;
+            task.partsCount = 0;
+            calls = new ArrayList<>(task.calls);
         }
-        for (Call call : task.calls) {
-            try {
-                call.cancel();
-            } catch (Exception ignored) {
-            }
-        }
+        cancelCalls(calls);
+        // Safe even while a worker is unwinding: the worker sees the bumped token,
+        // stops touching state, and its finally block cleans the directory again.
+        deleteWorkDir(task);
         persist();
         notifyChanged();
     }
@@ -482,24 +584,25 @@ public final class FastDownloadManager {
     /** Cancels every active task with a single persist/notify (service action). */
     public void cancelAll() {
         List<Task> active = new ArrayList<>();
+        List<Call> calls = new ArrayList<>();
         for (Task task : getTasks()) {
             synchronized (task) {
                 if (task.isActive()) {
+                    task.runToken++;
                     task.cancelRequested = true;
+                    task.pauseRequested = false;
                     task.status = STATUS_CANCELED;
                     task.error = ERROR_CANCELED;
                     task.speedBps = 0;
+                    task.partsCount = 0;
                     active.add(task);
+                    calls.addAll(task.calls);
                 }
             }
         }
+        cancelCalls(calls);
         for (Task task : active) {
-            for (Call call : task.calls) {
-                try {
-                    call.cancel();
-                } catch (Exception ignored) {
-                }
-            }
+            deleteWorkDir(task);
         }
         if (!active.isEmpty()) {
             persist();
@@ -524,43 +627,48 @@ public final class FastDownloadManager {
         synchronized (tasks) {
             tasks.remove(id);
         }
+        deleteWorkDir(task);
         persist();
         notifyChanged();
     }
 
+    /**
+     * Retries a failed or canceled task. It keeps the same task id and reuses any
+     * partial part files left on disk, so the retry continues where it stopped
+     * (including after an app process restart).
+     */
     @Nullable
     public Task retry(@Nullable String id) {
-        Task old = getTask(id);
-        if (old == null) {
+        Task task = getTask(id);
+        if (task == null || !isHttpUrl(task.url)) {
             return null;
         }
-        Task fresh = startTask(old.url, old.userAgent, null, old.mimeType, old.referer,
-                old.fileName, old.cookie, old.extraHeaders);
-        if (fresh == null) {
-            return null;
-        }
-        if (fresh != old) {
-            synchronized (tasks) {
-                tasks.remove(old.id);
+        synchronized (task) {
+            if (task.status == STATUS_COMPLETED || task.isActive()) {
+                return task;
             }
-            persist();
-            notifyChanged();
         }
-        return fresh;
+        enqueueRun(task);
+        return task;
     }
 
     public void clearFinished() {
+        List<Task> removed = new ArrayList<>();
         synchronized (tasks) {
-            List<String> remove = new ArrayList<>();
+            List<Task> remove = new ArrayList<>();
             for (Task task : tasks.values()) {
                 if (task.status == STATUS_COMPLETED || task.status == STATUS_FAILED
                         || task.status == STATUS_CANCELED) {
-                    remove.add(task.id);
+                    remove.add(task);
                 }
             }
-            for (String id : remove) {
-                tasks.remove(id);
+            for (Task task : remove) {
+                tasks.remove(task.id);
+                removed.add(task);
             }
+        }
+        for (Task task : removed) {
+            deleteWorkDir(task);
         }
         persist();
         notifyChanged();
@@ -582,27 +690,74 @@ public final class FastDownloadManager {
     // Download execution
     // ------------------------------------------------------------------
 
-    private void runTask(@NonNull Task task) {
+    /**
+     * Marks {@code task} queued, bumps its run token (invalidating any old worker)
+     * and schedules a worker. The worker waits for a still-unwinding previous run
+     * of the same task before touching the part files.
+     */
+    private void enqueueRun(@NonNull Task task) {
+        final int token;
         synchronized (task) {
-            if (task.cancelRequested) {
-                task.status = STATUS_CANCELED;
-                notifyChanged();
+            task.cancelRequested = false;
+            task.pauseRequested = false;
+            task.status = STATUS_QUEUED;
+            task.error = null;
+            task.speedBps = 0;
+            task.finishedAt = 0;
+            token = ++task.runToken;
+        }
+        ensureService();
+        notifyChanged();
+        try {
+            controlPool.execute(() -> awaitWorkerAndRun(task, token));
+        } catch (RejectedExecutionException e) {
+            fail(task, "Too many downloads");
+        }
+    }
+
+    /** Serializes a new run behind a still-unwinding paused/canceled worker. */
+    private void awaitWorkerAndRun(@NonNull Task task, int token) {
+        synchronized (task) {
+            while (task.workerRunning) {
+                if (task.runToken != token) {
+                    return;
+                }
+                try {
+                    task.wait(50);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            if (task.runToken != token || task.status != STATUS_QUEUED
+                    || task.cancelRequested) {
+                return;
+            }
+        }
+        runTask(task, token);
+    }
+
+    /** True when this worker was paused, canceled or superseded by a newer run. */
+    private static boolean isStale(@NonNull Task task, int token) {
+        return task.runToken != token || task.cancelRequested || task.pauseRequested;
+    }
+
+    private void runTask(@NonNull Task task, int token) {
+        synchronized (task) {
+            if (task.runToken != token || task.status != STATUS_QUEUED
+                    || task.cancelRequested) {
                 return;
             }
             task.status = STATUS_RUNNING;
             task.speedBps = 0;
+            task.error = null;
+            task.workerRunning = true;
         }
         ensureService();
         notifyChanged();
 
-        File tempDir = new File(appContext.getCacheDir(), "fastdl/" + task.id);
-        deleteRecursive(tempDir);
-        if (!tempDir.mkdirs() && !tempDir.isDirectory()) {
-            fail(task, "Cannot create temporary folder");
-            return;
-        }
-
-        long[] last = {SystemClock.elapsedRealtime(), 0};
+        File tempDir = workDir(task);
+        long[] last = {SystemClock.elapsedRealtime(), task.downloaded.get()};
         ScheduledFuture<?> monitor = monitorPool.scheduleAtFixedRate(() -> {
             long now = SystemClock.elapsedRealtime();
             long downloaded = task.downloaded.get();
@@ -616,7 +771,39 @@ public final class FastDownloadManager {
         }, 0, 500, TimeUnit.MILLISECONDS);
 
         try {
-            Probe probe = probe(task);
+            if (task.cookie == null || task.cookie.isEmpty()) {
+                // Cookies are never persisted; recover the session cookie for retries
+                // and for downloads restored after process death.
+                try {
+                    String restored = CookieManager.getInstance().getCookie(task.url);
+                    if (restored != null && !restored.isEmpty()) {
+                        task.cookie = restored;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            if (!tempDir.mkdirs() && !tempDir.isDirectory()) {
+                throw new IOException("Cannot create temporary folder");
+            }
+
+            Probe probe = probe(task, token);
+            boolean hadPartial = task.partsCount > 0 && partBytes(tempDir) > 0;
+            boolean remoteChanged = false;
+            if (hadPartial) {
+                if (probe.totalBytes <= 0
+                        || (task.totalBytes > 0 && probe.totalBytes != task.totalBytes)) {
+                    remoteChanged = true;
+                }
+                if (validatorChanged(task.etag, probe.etag)
+                        || validatorChanged(task.lastModified, probe.lastModified)) {
+                    remoteChanged = true;
+                }
+            }
+            if (remoteChanged) {
+                // The file on the server was replaced; old partial bytes are unusable.
+                resetWorkDir(tempDir, task);
+            }
+
             task.totalBytes = probe.totalBytes;
             task.finalUrl = probe.finalUrl;
             task.etag = probe.etag;
@@ -637,55 +824,98 @@ public final class FastDownloadManager {
                 task.mimeType = probeMime;
             }
             if (!hasEnoughSpace(task.totalBytes)) {
-                fail(task, ERROR_STORAGE);
-                return;
+                throw new IOException(ERROR_STORAGE);
             }
 
-            boolean useRanges = probe.rangeSupported
-                    && probe.totalBytes >= MIN_MULTI_BYTES;
-            int connections = 1;
-            if (useRanges) {
-                connections = (int) Math.min(task.connections,
-                        Math.max(1, probe.totalBytes / MIN_PART_BYTES));
-                connections = Math.max(1, Math.min(connections, 16));
-            }
-            task.connections = connections;
-
-            if (connections > 1) {
-                try {
-                    downloadMulti(task, tempDir, probe.totalBytes, connections);
-                } catch (RangeUnsupportedException e) {
-                    // The server advertised Range support but ignored it. Restart as one
-                    // stream instead of failing (and never merge a 200 body into a part).
-                    task.downloaded.set(0);
-                    deleteRecursive(tempDir);
-                    if (!tempDir.mkdirs() && !tempDir.isDirectory()) {
-                        throw new IOException("Cannot create temporary folder");
-                    }
-                    connections = 1;
-                    task.connections = 1;
-                    downloadSingle(task, tempDir);
+            hadPartial = task.partsCount > 0 && partBytes(tempDir) > 0;
+            int parts;
+            if (hadPartial) {
+                parts = task.partsCount;
+                if (parts > 1 && !probe.rangeSupported) {
+                    // Range support vanished while paused: restart as a single stream.
+                    resetWorkDir(tempDir, task);
+                    parts = 1;
                 }
             } else {
-                downloadSingle(task, tempDir);
+                resetWorkDir(tempDir, task);
+                parts = 1;
+                if (probe.rangeSupported && probe.totalBytes >= MIN_MULTI_BYTES) {
+                    parts = (int) Math.min(task.connections,
+                            Math.max(1, probe.totalBytes / MIN_PART_BYTES));
+                    parts = Math.max(1, Math.min(parts, 16));
+                }
             }
-            if (task.cancelRequested) {
+            task.partsCount = parts;
+            task.connections = parts;
+            pruneExtraParts(tempDir, parts);
+
+            File stagedMerged = new File(tempDir, "merged");
+            if (stagedMerged.exists() && (parts == 1
+                    || task.totalBytes <= 0 || stagedMerged.length() != task.totalBytes)) {
+                deleteQuietly(stagedMerged);
+            }
+            boolean mergedReady = parts > 1 && stagedMerged.isFile()
+                    && task.totalBytes > 0 && stagedMerged.length() == task.totalBytes;
+            persist();
+
+            if (mergedReady) {
+                // Interrupted while copying to Downloads: the merged payload is
+                // already complete, so resume goes straight to saving it again.
+                task.downloaded.set(task.totalBytes);
+            } else {
+                // Account for the bytes already on disk before continuing.
+                task.downloaded.set(clampToTotal(task, partBytes(tempDir)));
+                if (parts > 1) {
+                    try {
+                        downloadMulti(task, token, tempDir, task.totalBytes, parts);
+                    } catch (RangeUnsupportedException e) {
+                        if (isStale(task, token)) {
+                            throw new IOException(ERROR_CANCELED);
+                        }
+                        // Server ignored Range or the remote file changed. Restart as
+                        // one stream instead of merging a full 200 body into a part.
+                        resetWorkDir(tempDir, task);
+                        task.partsCount = 1;
+                        task.connections = 1;
+                        task.totalBytes = -1; // single fetch adopts the response length
+                        downloadSingle(task, token, tempDir);
+                    }
+                    if (isStale(task, token)) {
+                        throw new IOException(ERROR_CANCELED);
+                    }
+                } else {
+                    downloadSingle(task, token, tempDir);
+                    if (isStale(task, token)) {
+                        throw new IOException(ERROR_CANCELED);
+                    }
+                }
+            }
+            if (task.cancelRequested || isStale(task, token)) {
                 throw new IOException(ERROR_CANCELED);
             }
 
-            File merged = new File(tempDir, "merged");
-            mergeParts(task, tempDir, merged, Math.max(1, connections));
+            File merged;
+            if (task.partsCount > 1) {
+                merged = stagedMerged;
+                if (!mergedReady) {
+                    deleteQuietly(merged);
+                    mergeParts(task, token, tempDir, merged, task.partsCount);
+                }
+            } else {
+                // Single stream: part_0 already is the merged payload (no extra copy).
+                merged = new File(tempDir, "part_0");
+            }
             if (task.totalBytes > 0 && merged.length() != task.totalBytes) {
                 throw new IOException(ERROR_INCOMPLETE);
             }
-            if (task.cancelRequested) {
+            if (isStale(task, token) || task.cancelRequested) {
                 throw new IOException(ERROR_CANCELED);
             }
-            Uri saved = saveToDownloads(task, merged);
-            boolean cancelWon;
+            Uri saved = saveToDownloads(task, token, merged);
+            boolean abandoned;
             synchronized (task) {
-                cancelWon = task.cancelRequested;
-                if (!cancelWon) {
+                abandoned = task.runToken != token || task.cancelRequested;
+                if (!abandoned) {
                     task.fileUri = saved.toString();
                     task.status = STATUS_COMPLETED;
                     task.finishedAt = System.currentTimeMillis();
@@ -695,32 +925,46 @@ public final class FastDownloadManager {
                     }
                 }
             }
-            if (cancelWon) {
+            if (abandoned) {
+                // Paused/canceled while the final copy was being written: drop the
+                // partial target so resume can save cleanly from the staged payload.
                 deleteSaved(saved);
                 throw new IOException(ERROR_CANCELED);
             }
             notifyChanged();
         } catch (Exception e) {
             synchronized (task) {
-                if (task.status != STATUS_COMPLETED) {
+                if (task.runToken == token && task.status != STATUS_COMPLETED) {
                     if (task.cancelRequested) {
                         task.status = STATUS_CANCELED;
                         task.error = ERROR_CANCELED;
+                        task.partsCount = 0;
                     } else {
                         task.status = STATUS_FAILED;
                         task.error = describe(e);
                     }
+                    task.speedBps = 0;
                 }
-                task.speedBps = 0;
             }
-            if (!task.cancelRequested) {
+            if (task.runToken == token && !task.cancelRequested) {
                 Log.w(TAG, "Download failed host=" + hostOf(task.url));
             }
             notifyChanged();
         } finally {
             monitor.cancel(false);
-            task.speedBps = 0;
-            deleteRecursive(tempDir);
+            synchronized (task) {
+                task.workerRunning = false;
+                if (task.status == STATUS_PAUSED || task.status == STATUS_FAILED) {
+                    // Account only for bytes that actually reached the part files.
+                    // Failed tasks keep them too so Retry resumes from the saved bytes.
+                    task.downloaded.set(clampToTotal(task, partBytes(workDir(task))));
+                    task.speedBps = 0;
+                } else if (task.status == STATUS_COMPLETED
+                        || task.status == STATUS_CANCELED) {
+                    deleteRecursive(workDir(task));
+                }
+                task.notifyAll();
+            }
             persist();
             notifyChanged();
         }
@@ -752,125 +996,214 @@ public final class FastDownloadManager {
     }
 
     @NonNull
-    private Probe probe(@NonNull Task task) throws IOException {
+    @NonNull
+    private Probe probe(@NonNull Task task, int token) throws IOException {
         Request request = baseRequest(task)
                 .header("Range", "bytes=0-0")
                 .build();
         Call call = http.newCall(request);
         task.calls.add(call);
-        try (Response response = call.execute()) {
-            if (!response.isSuccessful() && response.code() != 416) {
-                throw new IOException("HTTP " + response.code());
+        try {
+            if (isStale(task, token)) {
+                call.cancel();
+                throw new IOException(ERROR_CANCELED);
             }
-            long total = -1;
-            String contentRange = response.header("Content-Range");
-            if (contentRange != null) {
-                int slash = contentRange.lastIndexOf('/');
-                if (slash >= 0) {
-                    String value = contentRange.substring(slash + 1).trim();
-                    if (!"*".equals(value)) {
-                        try {
-                            total = Long.parseLong(value);
-                        } catch (NumberFormatException ignored) {
-                        }
+            try (Response response = call.execute()) {
+                if (isStale(task, token)) {
+                    throw new IOException(ERROR_CANCELED);
+                }
+                if (!response.isSuccessful() && response.code() != 416) {
+                    throw new IOException("HTTP " + response.code());
+                }
+                String contentRange = response.header("Content-Range");
+                long total = parseRangeTotal(contentRange);
+                if (total <= 0 && response.code() == 200) {
+                    ResponseBody body = response.body();
+                    if (body != null) {
+                        total = body.contentLength();
                     }
                 }
+                String acceptRanges = response.header("Accept-Ranges");
+                boolean ranges = response.code() == 206
+                        || "bytes".equalsIgnoreCase(acceptRanges);
+                String finalUrl = response.request().url().toString();
+                return new Probe(total, ranges,
+                        isHttpUrl(finalUrl) ? finalUrl : null,
+                        response.header("ETag"),
+                        response.header("Last-Modified"),
+                        response.header("Content-Disposition"),
+                        response.header("Content-Type"));
             }
-            if (total <= 0 && response.code() == 200) {
-                ResponseBody body = response.body();
-                if (body != null) {
-                    total = body.contentLength();
-                }
-            }
-            String acceptRanges = response.header("Accept-Ranges");
-            boolean ranges = response.code() == 206
-                    || "bytes".equalsIgnoreCase(acceptRanges);
-            String finalUrl = response.request().url().toString();
-            return new Probe(total, ranges,
-                    isHttpUrl(finalUrl) ? finalUrl : null,
-                    response.header("ETag"),
-                    response.header("Last-Modified"),
-                    response.header("Content-Disposition"),
-                    response.header("Content-Type"));
         } finally {
             task.calls.remove(call);
         }
     }
 
-    private void downloadSingle(@NonNull Task task, @NonNull File dir) throws IOException {
+    private void downloadSingle(@NonNull Task task, int token, @NonNull File dir)
+            throws IOException {
         File part = new File(dir, "part_0");
         IOException last = null;
         for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-            if (task.cancelRequested) {
+            if (isStale(task, token)) {
                 throw new IOException(ERROR_CANCELED);
             }
-            //noinspection ResultOfMethodCallIgnored
-            part.delete();
-            AtomicLong attemptWritten = new AtomicLong(0);
+            long existing = part.isFile() ? part.length() : 0;
+            if (task.totalBytes <= 0 && existing > 0) {
+                // No known length to validate a resume offset against: start clean.
+                deleteQuietly(part);
+                existing = 0;
+            } else if (task.totalBytes > 0 && existing > task.totalBytes) {
+                deleteQuietly(part);
+                existing = 0;
+            }
+            task.downloaded.set(existing);
+            if (task.totalBytes > 0 && existing == task.totalBytes) {
+                return;
+            }
             try {
-                long written = fetchSingle(task, part, attemptWritten);
-                if (task.totalBytes > 0 && written != task.totalBytes) {
+                long size = fetchSingle(task, token, part, existing);
+                if (task.totalBytes > 0 && size != task.totalBytes) {
                     throw new IOException(ERROR_INCOMPLETE);
                 }
+                if (task.totalBytes <= 0) {
+                    task.totalBytes = size;
+                }
+                task.downloaded.set(size);
                 return;
             } catch (IOException e) {
-                if (task.cancelRequested) {
+                if (isStale(task, token)) {
                     throw e;
                 }
                 last = e;
-                task.adjustDownloaded(-attemptWritten.get());
                 sleepBackoff(attempt);
             }
         }
         throw last != null ? last : new IOException("Download failed");
     }
 
-    private long fetchSingle(@NonNull Task task, @NonNull File part,
-                             @NonNull AtomicLong attemptWritten) throws IOException {
-        Request request = baseRequest(task).build();
-        Call call = http.newCall(request);
+    /**
+     * Fetches/appends the single-stream payload. When {@code existing > 0} a Range
+     * request resumes from that byte offset; a 200 response (server ignored Range or
+     * the file changed) safely restarts the part from byte zero.
+     */
+    private long fetchSingle(@NonNull Task task, int token, @NonNull File part,
+                             long existing) throws IOException {
+        long offset = existing;
+        Request.Builder builder = baseRequest(task);
+        String validator = firstValidator(task);
+        if (offset > 0) {
+            builder.header("Range", "bytes=" + offset + "-");
+            if (validator != null) {
+                builder.header("If-Range", cleanHeader(validator));
+            }
+        }
+        Call call = http.newCall(builder.build());
         task.calls.add(call);
-        try (Response response = call.execute()) {
-            if (!response.isSuccessful()) {
-                throw new IOException("HTTP " + response.code());
+        try {
+            if (isStale(task, token)) {
+                call.cancel();
+                throw new IOException(ERROR_CANCELED);
             }
-            ResponseBody body = response.body();
-            if (body == null) {
-                throw new IOException("Empty response");
-            }
-            long length = body.contentLength();
-            if (task.totalBytes <= 0 && length > 0) {
-                task.totalBytes = length;
-            } else if (task.totalBytes > 0 && length >= 0 && length != task.totalBytes) {
-                throw new IOException(ERROR_INCOMPLETE);
-            }
-            try (InputStream in = new BufferedInputStream(body.byteStream());
-                 OutputStream out = new BufferedOutputStream(
-                         new FileOutputStream(part), BUFFER_SIZE)) {
-                return copyStream(task, in, out, task.totalBytes, attemptWritten);
+            try (Response response = call.execute()) {
+                if (isStale(task, token)) {
+                    throw new IOException(ERROR_CANCELED);
+                }
+                int code = response.code();
+                boolean append = offset > 0 && code == 206;
+                if (code == 200) {
+                    // Server ignored Range or If-Range matched a changed file: replace
+                    // the partial file with the full response body from byte zero.
+                    deleteQuietly(part);
+                    task.downloaded.set(0);
+                    offset = 0;
+                    String newEtag = response.header("ETag");
+                    String newModified = response.header("Last-Modified");
+                    if (newEtag != null && !newEtag.isEmpty()) {
+                        task.etag = newEtag;
+                    }
+                    if (newModified != null && !newModified.isEmpty()) {
+                        task.lastModified = newModified;
+                    }
+                } else if (code == 206) {
+                    String contentRange = response.header("Content-Range");
+                    long rangeStart = parseRangeStart(contentRange);
+                    if (rangeStart >= 0 && rangeStart != offset) {
+                        throw new IOException("Unexpected range");
+                    }
+                    long rangeTotal = parseRangeTotal(contentRange);
+                    if (rangeTotal > 0 && task.totalBytes > 0
+                            && rangeTotal != task.totalBytes) {
+                        // Remote size changed under a resumed request: restart next attempt.
+                        deleteQuietly(part);
+                        task.downloaded.set(0);
+                        task.totalBytes = rangeTotal;
+                        throw new IOException(ERROR_INCOMPLETE);
+                    }
+                    if (rangeTotal > 0 && task.totalBytes <= 0) {
+                        task.totalBytes = rangeTotal;
+                    }
+                } else if (code == 416) {
+                    long size = part.isFile() ? part.length() : 0;
+                    if (task.totalBytes > 0 && size >= task.totalBytes) {
+                        return size;
+                    }
+                    // The partial file no longer matches the remote (e.g. it shrank).
+                    // Restart from byte zero on the next attempt with a fresh length.
+                    deleteQuietly(part);
+                    task.downloaded.set(0);
+                    task.totalBytes = -1;
+                    throw new IOException(ERROR_INCOMPLETE);
+                } else if (!response.isSuccessful()) {
+                    throw new IOException("HTTP " + code);
+                }
+                ResponseBody body = response.body();
+                if (body == null) {
+                    throw new IOException("Empty response");
+                }
+                long length = body.contentLength();
+                if (code == 200) {
+                    if (length > 0) {
+                        task.totalBytes = length;
+                    }
+                } else {
+                    long expectedRemaining = task.totalBytes > 0
+                            ? task.totalBytes - offset : -1;
+                    if (length >= 0 && expectedRemaining > 0
+                            && length != expectedRemaining) {
+                        throw new IOException(ERROR_INCOMPLETE);
+                    }
+                }
+                long limit = task.totalBytes > 0 ? task.totalBytes - offset : -1;
+                try (InputStream in = new BufferedInputStream(body.byteStream());
+                     OutputStream out = new BufferedOutputStream(
+                             new FileOutputStream(part, append), BUFFER_SIZE)) {
+                    copyStream(task, token, in, out, limit);
+                }
+                return part.length();
             }
         } finally {
             task.calls.remove(call);
         }
     }
 
-    private void downloadMulti(@NonNull Task task, @NonNull File dir,
+    private void downloadMulti(@NonNull Task task, int token, @NonNull File dir,
                                long total, int connections) throws Exception {
         long partSize = total / connections;
         List<Future<?>> futures = new ArrayList<>();
         AtomicBoolean abort = new AtomicBoolean(false);
         for (int i = 0; i < connections; i++) {
             final int index = i;
-            final long start = i * partSize;
-            final long end = (i == connections - 1) ? total - 1 : (start + partSize - 1);
+            final long start = index * partSize;
+            final long end = (index == connections - 1) ? total - 1 : (start + partSize - 1);
             final File part = new File(dir, "part_" + index);
             try {
                 futures.add(ioPool.submit(() -> {
-                    downloadRange(task, start, end, part, abort);
+                    downloadRange(task, token, start, end, part, abort);
                     return null;
                 }));
             } catch (RejectedExecutionException e) {
                 abort.set(true);
+                cancelCalls(task);
                 awaitParts(futures);
                 throw new IOException("Too many downloads");
             }
@@ -881,31 +1214,21 @@ public final class FastDownloadManager {
             }
         } catch (ExecutionException e) {
             abort.set(true);
-            for (Call call : task.calls) {
-                try {
-                    call.cancel();
-                } catch (Exception ignored) {
-                }
-            }
+            cancelCalls(task);
             for (Future<?> future : futures) {
                 future.cancel(true);
             }
             // Every part must be dead before a single-stream fallback reuses the
             // temp dir / progress counter.
             awaitParts(futures);
-            Throwable cause = e.getCause();
+            Throwable cause = pickPartFailure(futures, e.getCause());
             if (cause instanceof IOException) {
                 throw (IOException) cause;
             }
             throw new IOException(cause == null ? "Part download failed" : cause.getMessage());
         } catch (InterruptedException e) {
             abort.set(true);
-            for (Call call : task.calls) {
-                try {
-                    call.cancel();
-                } catch (Exception ignored) {
-                }
-            }
+            cancelCalls(task);
             for (Future<?> future : futures) {
                 future.cancel(true);
             }
@@ -925,30 +1248,63 @@ public final class FastDownloadManager {
         }
     }
 
-    private void downloadRange(@NonNull Task task, long start, long end,
+    /** Picks the real failure among part futures (siblings only report "Canceled"). */
+    @Nullable
+    private static Throwable pickPartFailure(@NonNull List<Future<?>> futures,
+                                             @Nullable Throwable fallback) {
+        Throwable chosen = fallback;
+        boolean chosenCanceled = chosen != null && ERROR_CANCELED.equals(chosen.getMessage());
+        for (Future<?> future : futures) {
+            try {
+                future.get();
+            } catch (ExecutionException ex) {
+                Throwable cause = ex.getCause();
+                if (cause == null) {
+                    continue;
+                }
+                if (cause instanceof RangeUnsupportedException) {
+                    return cause;
+                }
+                boolean canceled = ERROR_CANCELED.equals(cause.getMessage());
+                if (chosen == null || (chosenCanceled && !canceled)) {
+                    chosen = cause;
+                    chosenCanceled = canceled;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return chosen;
+    }
+
+    private void downloadRange(@NonNull Task task, int token, long start, long end,
                                @NonNull File part, @NonNull AtomicBoolean abort)
             throws IOException {
         long expected = end - start + 1;
         IOException last = null;
         for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-            if (task.cancelRequested || abort.get()) {
+            if (isStale(task, token) || abort.get()) {
                 throw new IOException(ERROR_CANCELED);
             }
-            //noinspection ResultOfMethodCallIgnored
-            part.delete();
-            AtomicLong attemptWritten = new AtomicLong(0);
+            long existing = part.isFile() ? part.length() : 0;
+            if (existing > expected) {
+                // A longer-than-range file is corrupt; discard it and start over.
+                task.downloaded.addAndGet(-existing);
+                deleteQuietly(part);
+                existing = 0;
+            }
+            if (existing == expected) {
+                return; // already fully fetched (resumed after pause/process death)
+            }
             try {
-                long written = fetchRange(task, start, end, part, attemptWritten);
-                if (written != expected) {
+                fetchRange(task, token, start, end, existing, part);
+                if (part.length() != expected) {
                     throw new IOException(ERROR_INCOMPLETE);
                 }
                 return;
             } catch (RangeUnsupportedException e) {
-                task.adjustDownloaded(-attemptWritten.get());
                 throw e;
             } catch (IOException e) {
-                task.adjustDownloaded(-attemptWritten.get());
-                if (task.cancelRequested || abort.get()) {
+                if (isStale(task, token) || abort.get()) {
                     throw e;
                 }
                 last = e;
@@ -958,72 +1314,91 @@ public final class FastDownloadManager {
         throw last != null ? last : new IOException("Part download failed");
     }
 
-    private long fetchRange(@NonNull Task task, long start, long end,
-                            @NonNull File part, @NonNull AtomicLong attemptWritten)
-            throws IOException {
+    /**
+     * Fetches/appends one fixed byte range. {@code existing} bytes at the start of
+     * {@code part} are reused, so interruption at any point resumes from the next
+     * byte instead of re-downloading the whole range.
+     */
+    private long fetchRange(@NonNull Task task, int token, long start, long end,
+                            long existing, @NonNull File part) throws IOException {
+        long rangeStart = start + existing;
         Request.Builder requestBuilder = baseRequest(task)
-                .header("Range", "bytes=" + start + "-" + end);
-        String validator = task.etag != null && !task.etag.isEmpty()
-                ? task.etag : task.lastModified;
-        if (validator != null && !validator.isEmpty()) {
+                .header("Range", "bytes=" + rangeStart + "-" + end);
+        String validator = firstValidator(task);
+        if (validator != null) {
             requestBuilder.header("If-Range", cleanHeader(validator));
         }
-        Request request = requestBuilder.build();
-        Call call = http.newCall(request);
+        Call call = http.newCall(requestBuilder.build());
         task.calls.add(call);
-        try (Response response = call.execute()) {
-            // A 200 here means the server ignored the Range header; writing the full body
-            // into one part would silently corrupt the merged file.
-            if (response.code() != 206) {
+        try {
+            if (isStale(task, token)) {
+                call.cancel();
+                throw new IOException(ERROR_CANCELED);
+            }
+            try (Response response = call.execute()) {
+                if (isStale(task, token)) {
+                    throw new IOException(ERROR_CANCELED);
+                }
+                // A 200 here means the server ignored the Range header (or If-Range
+                // detected a changed file); writing the full body into one part would
+                // silently corrupt the merged file.
                 if (response.code() == 200) {
                     throw new RangeUnsupportedException("Range not supported");
                 }
-                throw new IOException("HTTP " + response.code());
-            }
-            String contentRange = response.header("Content-Range");
-            long rangeStart = parseRangeStart(contentRange);
-            if (rangeStart >= 0 && rangeStart != start) {
-                throw new IOException("Unexpected range");
-            }
-            ResponseBody body = response.body();
-            if (body == null) {
-                throw new IOException("Empty response");
-            }
-            long expected = end - start + 1;
-            long length = body.contentLength();
-            if (length >= 0 && length != expected) {
-                throw new IOException(ERROR_INCOMPLETE);
-            }
-            try (InputStream in = new BufferedInputStream(body.byteStream());
-                 OutputStream out = new BufferedOutputStream(
-                         new FileOutputStream(part), BUFFER_SIZE)) {
-                return copyStream(task, in, out, expected, attemptWritten);
+                if (response.code() == 416) {
+                    throw new RangeUnsupportedException("Range not satisfiable");
+                }
+                if (response.code() != 206) {
+                    throw new IOException("HTTP " + response.code());
+                }
+                String contentRange = response.header("Content-Range");
+                long respStart = parseRangeStart(contentRange);
+                if (respStart >= 0 && respStart != rangeStart) {
+                    throw new IOException("Unexpected range");
+                }
+                long respTotal = parseRangeTotal(contentRange);
+                if (respTotal > 0 && task.totalBytes > 0 && respTotal != task.totalBytes) {
+                    throw new RangeUnsupportedException("Remote size changed");
+                }
+                ResponseBody body = response.body();
+                if (body == null) {
+                    throw new IOException("Empty response");
+                }
+                long expectedRemaining = end - rangeStart + 1;
+                long length = body.contentLength();
+                if (length >= 0 && length != expectedRemaining) {
+                    throw new IOException(ERROR_INCOMPLETE);
+                }
+                try (InputStream in = new BufferedInputStream(body.byteStream());
+                     OutputStream out = new BufferedOutputStream(
+                             new FileOutputStream(part, existing > 0), BUFFER_SIZE)) {
+                    copyStream(task, token, in, out, expectedRemaining);
+                }
+                return part.length();
             }
         } finally {
             task.calls.remove(call);
         }
     }
 
-    private long copyStream(@NonNull Task task, @NonNull InputStream in,
-                            @NonNull OutputStream out, long expectedBytes,
-                            @NonNull AtomicLong attemptWritten) throws IOException {
+    private long copyStream(@NonNull Task task, int token, @NonNull InputStream in,
+                            @NonNull OutputStream out, long limit) throws IOException {
         byte[] buffer = new byte[BUFFER_SIZE];
-        long written = 0;
+        long copied = 0;
         int read;
         while ((read = in.read(buffer)) != -1) {
-            if (task.cancelRequested) {
+            if (isStale(task, token)) {
                 throw new IOException(ERROR_CANCELED);
             }
-            if (expectedBytes > 0 && written + read > expectedBytes) {
+            if (limit >= 0 && copied + read > limit) {
                 throw new IOException(ERROR_INCOMPLETE);
             }
             out.write(buffer, 0, read);
-            written += read;
-            attemptWritten.addAndGet(read);
+            copied += read;
             task.downloaded.addAndGet(read);
         }
         out.flush();
-        return written;
+        return copied;
     }
 
     private static void sleepBackoff(int attempt) {
@@ -1034,35 +1409,37 @@ public final class FastDownloadManager {
         }
     }
 
-    private void mergeParts(@NonNull Task task, @NonNull File dir, @NonNull File merged,
-                            int expectedParts) throws IOException {
+    private void mergeParts(@NonNull Task task, int token, @NonNull File dir,
+                            @NonNull File merged, int expectedParts) throws IOException {
         try (OutputStream out = new BufferedOutputStream(
                 new FileOutputStream(merged), BUFFER_SIZE)) {
             for (int i = 0; i < expectedParts; i++) {
+                if (isStale(task, token)) {
+                    throw new IOException(ERROR_CANCELED);
+                }
                 File part = new File(dir, "part_" + i);
                 if (!part.isFile()) {
                     throw new IOException("Missing part " + i);
                 }
                 try (InputStream in = new BufferedInputStream(
-                        new java.io.FileInputStream(part), BUFFER_SIZE)) {
+                        new FileInputStream(part), BUFFER_SIZE)) {
                     byte[] buffer = new byte[BUFFER_SIZE];
                     int read;
                     while ((read = in.read(buffer)) != -1) {
-                        if (task.cancelRequested) {
+                        if (isStale(task, token)) {
                             throw new IOException(ERROR_CANCELED);
                         }
                         out.write(buffer, 0, read);
                     }
                 }
-                // Delete each part as soon as it has been merged.
-                //noinspection ResultOfMethodCallIgnored
-                part.delete();
             }
+            out.flush();
         }
     }
 
     @NonNull
-    private Uri saveToDownloads(@NonNull Task task, @NonNull File source) throws IOException {
+    private Uri saveToDownloads(@NonNull Task task, int token, @NonNull File source)
+            throws IOException {
         String name = sanitizeFileName(task.fileName);
         task.fileName = name;
         String mime = cleanMime(task.mimeType);
@@ -1093,11 +1470,11 @@ public final class FastDownloadManager {
                     if (out == null) {
                         throw new IOException("Cannot open Downloads output");
                     }
-                    if (copyFile(task, source, out) != source.length()) {
+                    if (copyFile(task, token, source, out) != source.length()) {
                         throw new IOException(ERROR_INCOMPLETE);
                     }
                 }
-                if (task.cancelRequested) {
+                if (isStale(task, token)) {
                     throw new IOException(ERROR_CANCELED);
                 }
                 ContentValues done = new ContentValues();
@@ -1135,7 +1512,7 @@ public final class FastDownloadManager {
         File out = uniqueFile(dir, name);
         try (OutputStream stream = new BufferedOutputStream(
                 new FileOutputStream(out), BUFFER_SIZE)) {
-            if (copyFile(task, source, stream) != source.length()) {
+            if (copyFile(task, token, source, stream) != source.length()) {
                 throw new IOException(ERROR_INCOMPLETE);
             }
         } catch (IOException e) {
@@ -1143,7 +1520,7 @@ public final class FastDownloadManager {
             out.delete();
             throw e;
         }
-        if (task.cancelRequested) {
+        if (isStale(task, token)) {
             //noinspection ResultOfMethodCallIgnored
             out.delete();
             throw new IOException(ERROR_CANCELED);
@@ -1156,15 +1533,15 @@ public final class FastDownloadManager {
         }
     }
 
-    private static long copyFile(@NonNull Task task, @NonNull File source,
+    private static long copyFile(@NonNull Task task, int token, @NonNull File source,
                                  @NonNull OutputStream out) throws IOException {
         long copied = 0;
         try (InputStream in = new BufferedInputStream(
-                new java.io.FileInputStream(source), BUFFER_SIZE)) {
+                new FileInputStream(source), BUFFER_SIZE)) {
             byte[] buffer = new byte[BUFFER_SIZE];
             int read;
             while ((read = in.read(buffer)) != -1) {
-                if (task.cancelRequested) {
+                if (isStale(task, token)) {
                     throw new IOException(ERROR_CANCELED);
                 }
                 out.write(buffer, 0, read);
@@ -1175,13 +1552,193 @@ public final class FastDownloadManager {
         return copied;
     }
 
+
+    // ------------------------------------------------------------------
+    // Persistent work files (resume across pause / process death)
+    // ------------------------------------------------------------------
+
+    @NonNull
+    private File workRoot() {
+        return new File(appContext.getFilesDir(), WORK_ROOT);
+    }
+
+    @NonNull
+    private File workDir(@NonNull Task task) {
+        return new File(workRoot(), task.id);
+    }
+
+    private void deleteWorkDir(@NonNull Task task) {
+        deleteRecursive(workDir(task));
+    }
+
+    /** Deletes staged bytes for {@code task} (parts + merged copy) but keeps the folder. */
+    private void resetWorkDir(@NonNull File dir, @NonNull Task task) {
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File file : files) {
+                String name = file.getName();
+                if ("merged".equals(name) || name.startsWith("part_")) {
+                    deleteRecursive(file);
+                }
+            }
+        }
+        synchronized (task) {
+            task.partsCount = 0;
+            task.downloaded.set(0);
+        }
+    }
+
+    /** Total bytes currently stored in part_N files (bounded to the task total). */
+    private static long partBytes(@Nullable File dir) {
+        if (dir == null) {
+            return 0;
+        }
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return 0;
+        }
+        long total = 0;
+        for (File file : files) {
+            if (file.isFile() && partIndex(file.getName()) >= 0) {
+                total += file.length();
+            }
+        }
+        return total;
+    }
+
+    /** part_0 -> 0, part_15 -> 15, anything else -> -1. */
+    private static int partIndex(@Nullable String name) {
+        if (name == null || !name.startsWith("part_")) {
+            return -1;
+        }
+        try {
+            int index = Integer.parseInt(name.substring(5));
+            return index >= 0 && index < 16 ? index : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private void pruneExtraParts(@NonNull File dir, int parts) {
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File file : files) {
+            int index = partIndex(file.getName());
+            if (index >= parts) {
+                deleteRecursive(file);
+            }
+        }
+    }
+
+    private static long clampToTotal(@NonNull Task task, long bytes) {
+        long total = task.totalBytes;
+        if (total > 0 && bytes > total) {
+            return total;
+        }
+        return Math.max(0, bytes);
+    }
+
+    /** Removes work folders that no longer belong to any resumable task. */
+    private void cleanupStaleWorkDirs() {
+        File root = workRoot();
+        File[] dirs = root.listFiles();
+        if (dirs == null) {
+            return;
+        }
+        for (File dir : dirs) {
+            if (!dir.isDirectory()) {
+                continue;
+            }
+            Task owner = getTask(dir.getName());
+            if (owner == null || owner.status == STATUS_COMPLETED
+                    || owner.status == STATUS_CANCELED) {
+                deleteRecursive(dir);
+            }
+        }
+    }
+
+    /**
+     * Re-schedules downloads that were queued/running when the process died. Paused
+     * tasks stay paused (with their partial bytes) until the user taps Resume.
+     */
+    private void resumeRecoveredTasks() {
+        List<Task> recovered = new ArrayList<>();
+        for (Task task : getTasks()) {
+            if (task.status == STATUS_QUEUED) {
+                recovered.add(task);
+            }
+        }
+        for (Task task : recovered) {
+            enqueueRun(task);
+        }
+    }
+
+    @NonNull
+    private static String normalizeValidator(@NonNull String value) {
+        String v = value.trim();
+        if (v.startsWith("W/") || v.startsWith("w/")) {
+            v = v.substring(2).trim();
+        }
+        return v;
+    }
+
+    /** True when both the saved and the freshly probed validator are known and differ. */
+    private static boolean validatorChanged(@Nullable String saved, @Nullable String current) {
+        if (saved == null || saved.isEmpty() || current == null || current.isEmpty()) {
+            return false; // unknown validators can never prove the file changed
+        }
+        return !normalizeValidator(saved).equals(normalizeValidator(current));
+    }
+
+    @Nullable
+    private static String firstValidator(@NonNull Task task) {
+        if (task.etag != null && !task.etag.isEmpty()) {
+            return task.etag;
+        }
+        if (task.lastModified != null && !task.lastModified.isEmpty()) {
+            return task.lastModified;
+        }
+        return null;
+    }
+
+    /** "-1" or "/TOTAL" tail of a Content-Range header, or -1 when unknown. */
+    private static long parseRangeTotal(@Nullable String contentRange) {
+        if (contentRange == null) {
+            return -1;
+        }
+        int slash = contentRange.indexOf('/');
+        if (slash < 0 || slash + 1 >= contentRange.length()) {
+            return -1;
+        }
+        String tail = contentRange.substring(slash + 1).trim();
+        if (tail.isEmpty() || "*".equals(tail)) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(tail);
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private static void cancelCalls(@NonNull List<Call> calls) {
+        for (Call call : calls) {
+            try {
+                call.cancel();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     /** Checks the cache volume (parts + merged copy) and the Downloads volume (final copy). */
     private boolean hasEnoughSpace(long totalBytes) {
         long payload = totalBytes > 0 ? totalBytes : 64L * 1024L * 1024L;
         long cacheNeeded = payload * 2 + STORAGE_HEADROOM;
         long targetNeeded = payload + STORAGE_HEADROOM;
         try {
-            StatFs cache = new StatFs(appContext.getCacheDir().getAbsolutePath());
+            StatFs cache = new StatFs(appContext.getFilesDir().getAbsolutePath());
             if (cache.getAvailableBytes() < cacheNeeded) {
                 return false;
             }
@@ -1639,6 +2196,21 @@ public final class FastDownloadManager {
             return "text/plain";
         }
         return "application/octet-stream";
+    }
+
+    private static void deleteQuietly(@Nullable File file) {
+        if (file == null) {
+            return;
+        }
+        try {
+            if (file.isDirectory()) {
+                deleteRecursive(file);
+            } else {
+                //noinspection ResultOfMethodCallIgnored
+                file.delete();
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private static void deleteRecursive(@Nullable File file) {

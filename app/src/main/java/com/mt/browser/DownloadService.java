@@ -72,7 +72,9 @@ public final class DownloadService extends Service {
         // stops the service again if the last task already finished.
         startForegroundCompat(buildNotification());
         updateNotification();
-        return START_NOT_STICKY;
+        // Restarted by the system if the process is killed while downloads run;
+        // FastDownloadManager.get() in onCreate() resumes the saved partial work.
+        return START_STICKY;
     }
 
     private void cancelAll() {
@@ -97,11 +99,12 @@ public final class DownloadService extends Service {
         }
         int active = 0;
         for (FastDownloadManager.Task task : current.getTasks()) {
-            if (task.isActive()) {
+            if (task.isRunningOrQueued()) {
                 active++;
             }
         }
         notifyTerminal(current);
+        // Paused-only downloads do not need the foreground service; resuming starts it again.
         if (active == 0) {
             stopForegroundCompat();
             stopSelf();
@@ -173,7 +176,7 @@ public final class DownloadService extends Service {
         if (current != null) {
             FastDownloadManager.Task primary = null;
             for (FastDownloadManager.Task task : current.getTasks()) {
-                if (!task.isActive()) {
+                if (!task.isRunningOrQueued()) {
                     continue;
                 }
                 active++;

@@ -4405,7 +4405,18 @@ public class MainActivity extends AppCompatActivity {
 
     private void applyMediaTaskState(@NonNull MediaDownloadRow row,
                                      @NonNull FastDownloadManager.Task task) {
-        if (task.isActive()) {
+        if (task.status == FastDownloadManager.STATUS_PAUSED) {
+            // Paused downloads can be resumed by tapping the same button again.
+            row.terminalShown = false;
+            row.button.setEnabled(true);
+            row.button.setAlpha(1f);
+            int percent = task.getProgressPercent();
+            row.urlView.setText(percent >= 0
+                    ? getString(R.string.download_paused_progress, percent)
+                    : getString(R.string.download_paused));
+            return;
+        }
+        if (task.isRunningOrQueued()) {
             row.terminalShown = false;
             row.button.setEnabled(false);
             row.button.setAlpha(0.45f);
