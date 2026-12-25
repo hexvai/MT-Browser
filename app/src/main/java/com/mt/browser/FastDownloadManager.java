@@ -996,7 +996,6 @@ public final class FastDownloadManager {
     }
 
     @NonNull
-    @NonNull
     private Probe probe(@NonNull Task task, int token) throws IOException {
         Request request = baseRequest(task)
                 .header("Range", "bytes=0-0")
@@ -1730,6 +1729,10 @@ public final class FastDownloadManager {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    private static void cancelCalls(@NonNull Task task) {
+        cancelCalls(new ArrayList<>(task.calls));
     }
 
     /** Checks the cache volume (parts + merged copy) and the Downloads volume (final copy). */
