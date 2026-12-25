@@ -327,9 +327,18 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
                 Tab activeTab = getActiveTab();
-                // Already on the home (start) screen: this is the only place that asks to exit.
-                if (activeTab == null || activeTab.start) {
+                if (activeTab == null) {
                     confirmExit();
+                    return;
+                }
+                // A popup tab (window.open / target=_blank popunder) returns to the
+                // tab that opened it instead of dropping the user on a home screen.
+                if (activeTab.start) {
+                    if (canReturnToOpener(activeTab)) {
+                        closePopupToOpener(activeTab);
+                    } else {
+                        confirmExit();
+                    }
                     return;
                 }
                 // On a website: go to the previous page first.
@@ -337,7 +346,11 @@ public class MainActivity extends AppCompatActivity {
                     webView.goBack();
                     return;
                 }
-                // No previous page left: go to the home screen instead of exiting.
+                // No previous page left: popup tabs close back to their opener;
+                // normal tabs fall back to the home screen.
+                if (canReturnToOpener(activeTab) && closePopupToOpener(activeTab)) {
+                    return;
+                }
                 showStartForActiveTab();
                 return;
             }
@@ -715,12 +728,17 @@ public class MainActivity extends AppCompatActivity {
                 }
                 // Ad popups fire without a user gesture: keep them in the background so they
                 // never steal focus from the page the user is reading.
+                Tab opener = findTab(view);
                 WebView popup = createWebView();
                 Tab tab = addTabWithWebView(popup, null, isUserGesture, false);
                 if (tab == null) {
                     popup.destroy();
                     return false;
                 }
+                // Remember which tab opened this popup so Back/window.close can return
+                // there instead of showing the popup's start screen.
+                tab.isPopup = true;
+                tab.opener = opener;
                 // The popup's URL arrives through the WebView transport, so never park it
                 // on the start screen.
                 tab.start = false;
@@ -738,11 +756,16 @@ public class MainActivity extends AppCompatActivity {
             public void onCloseWindow(WebView window) {
                 window.post(() -> {
                     Tab tab = findTab(window);
-                    if (tab != null) {
-                        int index = tabs.indexOf(tab);
-                        if (index >= 0) {
-                            closeTab(index);
-                        }
+                    if (tab == null) {
+                        return;
+                    }
+                    // A popup closing itself returns to the tab that opened it.
+                    if (canReturnToOpener(tab) && closePopupToOpener(tab)) {
+                        return;
+                    }
+                    int index = tabs.indexOf(tab);
+                    if (index >= 0) {
+                        closeTab(index);
                     }
                 });
             }
@@ -895,6 +918,12 @@ public class MainActivity extends AppCompatActivity {
             btnBack.setOnClickListener(v -> {
                 if (webView != null && webView.canGoBack()) {
                     webView.goBack();
+                    return;
+                }
+                // On the first page of a popup tab, Back returns to its opener.
+                Tab active = getActiveTab();
+                if (canReturnToOpener(active)) {
+                    closePopupToOpener(active);
                 }
             });
         }
@@ -920,9 +949,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void updateNavButtons() {
+        boolean canGoBack = webView != null && webView.canGoBack();
+        boolean canPopupBack = !canGoBack && canReturnToOpener(getActiveTab());
         if (btnBack != null) {
-            boolean can = webView != null && webView.canGoBack();
-            btnBack.setAlpha(can ? 1f : 0.35f);
+            btnBack.setAlpha((canGoBack || canPopupBack) ? 1f : 0.35f);
         }
         if (btnForward != null) {
             boolean can = webView != null && webView.canGoForward();
@@ -2989,6 +3019,10 @@ public class MainActivity extends AppCompatActivity {
         String pendingUrl; // lazy-restore: loaded on first select
         Bitmap preview; // cached screenshot for the tab overview
         boolean previewUnavailable;
+        /** Tab whose page opened this popup (window.open / target=_blank), if any. */
+        Tab opener;
+        /** True when this tab was created as a popup/window by another page. */
+        boolean isPopup;
 
         Tab(@NonNull WebView webView) {
             this.webView = webView;
@@ -3092,8 +3126,64 @@ public class MainActivity extends AppCompatActivity {
         applyStartScreen(tab);
     }
 
+    /** True when {@code tab} is a popup whose opener tab is still open. */
+    private boolean canReturnToOpener(@Nullable Tab tab) {
+        if (tab == null || !tab.isPopup) {
+            return false;
+        }
+        Tab opener = tab.opener;
+        return opener != null && opener != tab && tabs.contains(opener);
+    }
+
+    /**
+     * Closes a popup tab and returns to the tab that opened it, instead of leaving
+     * the user on the popup's start screen. Works for both Back on an active popup
+     * and a background popup closing itself through {@code window.close()}.
+     */
+    private boolean closePopupToOpener(@NonNull Tab popup) {
+        Tab opener = popup.opener;
+        if (!popup.isPopup || opener == null || opener == popup
+                || !tabs.contains(opener)) {
+            return false;
+        }
+        int popupIndex = tabs.indexOf(popup);
+        if (popupIndex < 0) {
+            return false;
+        }
+        boolean wasActive = popupIndex == activeTabIndex;
+        popup.opener = null;
+        popup.isPopup = false;
+        tabs.remove(popupIndex);
+        releaseTab(popup);
+        if (wasActive) {
+            activeTabIndex = -1;
+            rebuildTabStrip();
+            int openerIndex = tabs.indexOf(opener);
+            if (openerIndex >= 0) {
+                selectTab(openerIndex);
+            } else if (tabs.isEmpty()) {
+                addStartTab(true);
+            } else {
+                selectTab(Math.min(popupIndex, tabs.size() - 1));
+            }
+        } else {
+            if (popupIndex < activeTabIndex) {
+                activeTabIndex--;
+            }
+            rebuildTabStrip();
+        }
+        notifyTabOverviewRemoved(popupIndex);
+        return true;
+    }
+
     /** Releases every resource owned by a permanently closed tab. */
     private void releaseTab(@NonNull Tab tab) {
+        // Popups still open lose their opener instead of holding a dead tab reference.
+        for (Tab other : tabs) {
+            if (other != tab && other.opener == tab) {
+                other.opener = null;
+            }
+        }
         removeScriptlets(tab);
         if (tab.sniffer != null) {
             tab.sniffer.release();
