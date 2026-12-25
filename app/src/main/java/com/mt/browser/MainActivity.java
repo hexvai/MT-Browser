@@ -117,10 +117,6 @@ public class MainActivity extends AppCompatActivity {
     private static final String KEY_THEME_MODE = "theme_mode";
     private static final String KEY_FLOATING_MEDIA_X = "floating_media_x";
     private static final String KEY_FLOATING_MEDIA_Y = "floating_media_y";
-    private static final int REQUEST_WRITE_STORAGE = 42;
-    private static final int REQUEST_WEB_PERMISSION = 43;
-    private static final int REQUEST_WEB_GEO = 44;
-    private static final int REQUEST_NOTIFICATIONS = 45;
     private static final int MAX_TABS = 20;
 
     /** Built-in completions for address-bar typing (e.g. "goo" -> google.com). */
@@ -156,22 +152,11 @@ public class MainActivity extends AppCompatActivity {
 
     private WebView webView; // Currently active tab's WebView.
 
-    // Real-browser features: file upload chooser and site permission prompts.
-    private ValueCallback<Uri[]> fileChooserCallback;
+    // Runtime permission prompts, file upload chooser and notification permission.
+    private final PermissionManager permissionManager = new PermissionManager(this);
     private final ActivityResultLauncher<Intent> fileChooserLauncher = registerForActivityResult(
-            new ActivityResultContracts.StartActivityForResult(), result -> {
-                if (fileChooserCallback == null) {
-                    return;
-                }
-                Uri[] uris = WebChromeClient.FileChooserParams.parseResult(
-                        result.getResultCode(), result.getData());
-                fileChooserCallback.onReceiveValue(uris);
-                fileChooserCallback = null;
-            });
-    private PermissionRequest pendingWebPermission;
-    private String[] pendingWebResources;
-    private GeolocationPermissions.Callback pendingGeoCallback;
-    private String pendingGeoOrigin;
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> permissionManager.onFileChooserResult(result));
 
     private EditText urlBar;
     private ProgressBar progressBar;
@@ -190,7 +175,7 @@ public class MainActivity extends AppCompatActivity {
     private boolean floatingMoved;
     private int floatingRestoreRetries;
     private int lastMediaBadgeCount;
-    private SharedPreferences browserPrefs;
+    SharedPreferences browserPrefs;
     private AdBlocker adBlocker;
     private MediaSniffer mediaSniffer;
     /** Cached private WebKit profile once the provider has created it in this process. */
@@ -314,6 +299,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        permissionManager.attachFileChooserLauncher(fileChooserLauncher);
         browserPrefs = getSharedPreferences(PREF_BROWSER_SETTINGS, MODE_PRIVATE);
         applyThemeMode();
         setContentView(R.layout.activity_main);
@@ -836,16 +822,7 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
                                              FileChooserParams params) {
-                if (fileChooserCallback != null) {
-                    fileChooserCallback.onReceiveValue(null);
-                }
-                fileChooserCallback = callback;
-                try {
-                    fileChooserLauncher.launch(params.createIntent());
-                } catch (Exception e) {
-                    fileChooserCallback = null;
-                    callback.onReceiveValue(null);
-                }
+                permissionManager.openFileChooser(callback, params);
                 return true;
             }
 
@@ -904,13 +881,13 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
-                runOnUiThread(() -> handleWebPermission(request));
+                runOnUiThread(() -> permissionManager.handleWebPermission(request));
             }
 
             @Override
             public void onGeolocationPermissionsShowPrompt(String origin,
                                                            GeolocationPermissions.Callback callback) {
-                runOnUiThread(() -> handleGeolocationPrompt(origin, callback));
+                runOnUiThread(() -> permissionManager.handleGeolocationPrompt(origin, callback));
             }
 
             @Override
@@ -3513,34 +3490,6 @@ public class MainActivity extends AppCompatActivity {
     // Tabs
     // ------------------------------------------------------------------------------------
 
-    private static final class Tab {
-        WebView webView;
-        String title;
-        String url;
-        /** Host of {@link #url}, cached for the ad-block fast path. Written on the UI thread. */
-        volatile String pageHost = "";
-        boolean start;
-        boolean desktopSite;
-        boolean incognito;
-        /** True when this tab's WebView is bound to the isolated private Profile. */
-        boolean incognitoProfile;
-        String mobileUserAgent;
-        ScriptHandler scriptHandler;
-        MediaSniffer sniffer;
-        boolean clearHistoryPending;
-        boolean cosmeticInjected;
-        String pendingUrl; // lazy-restore: loaded on first select
-        Bitmap preview; // cached screenshot for the tab overview
-        boolean previewUnavailable;
-        /** Tab whose page opened this popup (window.open / target=_blank), if any. */
-        Tab opener;
-        /** True when this tab was created as a popup/window by another page. */
-        boolean isPopup;
-
-        Tab(@NonNull WebView webView) {
-            this.webView = webView;
-        }
-    }
 
     @Nullable
     private Tab findTab(@NonNull WebView wv) {
@@ -4499,7 +4448,7 @@ public class MainActivity extends AppCompatActivity {
 
     /** Extracts domain from URL for display. */
     @NonNull
-    private String extractDomain(@Nullable String url) {
+    String extractDomain(@Nullable String url) {
         if (url == null || url.isEmpty()) return "";
         try {
             Uri uri = Uri.parse(url);
@@ -4676,11 +4625,9 @@ public class MainActivity extends AppCompatActivity {
                         media.url, downloadBtn, mediaUrl, mediaUrl.getText().toString());
                 downloadBtn.setOnClickListener(v -> {
                     mediaDownloadRows.put(media.url, downloadRow);
-                    if (needsLegacyStoragePermission()) {
+                    if (permissionManager.needsLegacyStoragePermission()) {
                         pendingMediaDownload = media;
-                        requestPermissions(
-                                new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
-                                REQUEST_WRITE_STORAGE);
+                        permissionManager.requestLegacyStoragePermission();
                         return;
                     }
                     startMediaDownload(media, downloadRow);
@@ -4729,12 +4676,6 @@ public class MainActivity extends AppCompatActivity {
     // ------------------------------------------------------------------------------------
     // Media downloads
     // ------------------------------------------------------------------------------------
-
-    private boolean needsLegacyStoragePermission() {
-        return Build.VERSION.SDK_INT <= Build.VERSION_CODES.P
-                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED;
-    }
 
     @Nullable
     private FastDownloadManager.Task findActiveMediaTask(@NonNull String url) {
@@ -4874,7 +4815,7 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, R.string.download_link_unsupported, Toast.LENGTH_SHORT).show();
             return;
         }
-        requestNotificationPermission();
+        permissionManager.requestNotificationPermission();
         Map<String, String> headers = buildMediaHeaders(item);
         String userAgent = takeHeaderIgnoreCase(headers, "User-Agent");
         String referer = takeHeaderIgnoreCase(headers, "Referer");
@@ -5551,7 +5492,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Nullable
-    private Tab getActiveTab() {
+    Tab getActiveTab() {
         if (activeTabIndex < 0 || activeTabIndex >= tabs.size()) {
             return null;
         }
@@ -5707,9 +5648,7 @@ public class MainActivity extends AppCompatActivity {
                 && originTab.incognitoProfile;
         boolean allowGlobalCookie = !isolatedPrivate;
         String cookie = url.startsWith("https://") ? resolveCookieForUrl(originTab, url) : null;
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P
-                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED) {
+        if (permissionManager.needsLegacyStoragePermission()) {
             pendingUrl = url;
             pendingUserAgent = userAgent;
             pendingContentDisposition = contentDisposition;
@@ -5717,9 +5656,7 @@ public class MainActivity extends AppCompatActivity {
             pendingReferer = originTab == null ? null : originTab.url;
             pendingDownloadCookie = cookie;
             pendingDownloadAllowGlobalCookie = allowGlobalCookie;
-            requestPermissions(
-                    new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
-                    REQUEST_WRITE_STORAGE);
+            permissionManager.requestLegacyStoragePermission();
             return;
         }
         enqueueDownloadNow(url, userAgent, contentDisposition, mimeType,
@@ -5730,7 +5667,7 @@ public class MainActivity extends AppCompatActivity {
                                     String contentDisposition, String mimeType,
                                     @Nullable String referer, @Nullable String cookie,
                                     boolean allowGlobalCookie) {
-        requestNotificationPermission();
+        permissionManager.requestNotificationPermission();
         FastDownloadManager.Task task = null;
         try {
             // For isolated private tabs the already-resolved cookie is forced (even
@@ -5805,66 +5742,16 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** Android 13+ hides the progress notification without this runtime permission. */
-    private void requestNotificationPermission() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            return;
-        }
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                == PackageManager.PERMISSION_GRANTED) {
-            return;
-        }
-        if (browserPrefs != null
-                && browserPrefs.getBoolean("notif_perm_asked", false)
-                && !shouldShowRequestPermissionRationale(
-                        Manifest.permission.POST_NOTIFICATIONS)) {
-            return; // permanently denied: do not nag on every download
-        }
-        if (browserPrefs != null) {
-            browserPrefs.edit().putBoolean("notif_perm_asked", true).apply();
-        }
-        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                REQUEST_NOTIFICATIONS);
-    }
-
     @Override
     public void onRequestPermissionsResult(int requestCode,
                                            @NonNull String[] permissions,
                                            @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQUEST_WEB_PERMISSION) {
-            if (pendingWebPermission != null) {
-                boolean ok = grantResults.length > 0;
-                for (int r : grantResults) {
-                    ok &= r == PackageManager.PERMISSION_GRANTED;
-                }
-                if (ok) {
-                    pendingWebPermission.grant(pendingWebResources);
-                } else {
-                    pendingWebPermission.deny();
-                }
-            }
-            pendingWebPermission = null;
-            pendingWebResources = null;
-            return;
-        }
-        if (requestCode == REQUEST_WEB_GEO) {
-            if (pendingGeoCallback != null) {
-                boolean ok = grantResults.length > 0
-                        && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-                pendingGeoCallback.invoke(pendingGeoOrigin, ok, false);
-            }
-            pendingGeoCallback = null;
-            pendingGeoOrigin = null;
-            return;
-        }
-        if (requestCode == REQUEST_NOTIFICATIONS) {
-            // Only affects the progress notification; downloads continue either way.
-            return;
-        }
-        if (requestCode != REQUEST_WRITE_STORAGE) {
-            return;
-        }
+        permissionManager.onRequestPermissionsResult(requestCode, grantResults);
+    }
+
+    /** Continues downloads/media requests after the legacy storage permission prompt. */
+    void onStoragePermissionResult(@NonNull int[] grantResults) {
         boolean storageGranted = grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (pendingUrl != null) {
@@ -5898,7 +5785,7 @@ public class MainActivity extends AppCompatActivity {
 
     /** Short, readable site name for dialog titles. */
     @NonNull
-    private String hostLabel(@Nullable String url) {
+    String hostLabel(@Nullable String url) {
         try {
             String host = Uri.parse(url).getHost();
             if (host != null && !host.isEmpty()) {
@@ -5908,110 +5795,6 @@ public class MainActivity extends AppCompatActivity {
             // Fall through.
         }
         return getString(R.string.app_name);
-    }
-
-    /** Camera / microphone / DRM requests from a web page, like Chrome's site permission prompt. */
-    private void handleWebPermission(@NonNull final PermissionRequest request) {
-        Tab active = getActiveTab();
-        String originHost = request.getOrigin() == null ? ""
-                : extractDomain(request.getOrigin().toString());
-        if (active == null || active.start || !originHost.equals(extractDomain(active.url))) {
-            request.deny();
-            return;
-        }
-        if (pendingWebPermission != null) {
-            pendingWebPermission.deny();
-            pendingWebPermission = null;
-            pendingWebResources = null;
-        }
-        List<String> silent = new ArrayList<>();
-        final List<String> ask = new ArrayList<>();
-        StringBuilder what = new StringBuilder();
-        for (String r : request.getResources()) {
-            if (PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID.equals(r)) {
-                silent.add(r);
-            } else if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) {
-                ask.add(r);
-                what.append(what.length() > 0 ? " & " : "").append("camera");
-            } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) {
-                ask.add(r);
-                what.append(what.length() > 0 ? " & " : "").append("microphone");
-            }
-        }
-        if (ask.isEmpty()) {
-            if (silent.isEmpty()) {
-                request.deny();
-            } else {
-                request.grant(silent.toArray(new String[0]));
-            }
-            return;
-        }
-        if (isFinishing()) {
-            request.deny();
-            return;
-        }
-        final List<String> allowed = new ArrayList<>(silent);
-        new AlertDialog.Builder(this)
-                .setTitle(hostLabel(request.getOrigin().toString()))
-                .setMessage(getString(R.string.site_permission_message, what.toString()))
-                .setPositiveButton(R.string.allow, (d, w) -> {
-                    allowed.addAll(ask);
-                    List<String> needed = new ArrayList<>();
-                    for (String r : ask) {
-                        String perm = PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)
-                                ? Manifest.permission.CAMERA : Manifest.permission.RECORD_AUDIO;
-                        if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
-                            needed.add(perm);
-                        }
-                    }
-                    if (needed.isEmpty()) {
-                        request.grant(allowed.toArray(new String[0]));
-                    } else {
-                        pendingWebPermission = request;
-                        pendingWebResources = allowed.toArray(new String[0]);
-                        requestPermissions(needed.toArray(new String[0]), REQUEST_WEB_PERMISSION);
-                    }
-                })
-                .setNegativeButton(R.string.block, (d, w) -> request.deny())
-                .setOnCancelListener(d -> request.deny())
-                .show();
-    }
-
-    /** Location request from a web page. */
-    private void handleGeolocationPrompt(@NonNull final String origin,
-                                         @NonNull final GeolocationPermissions.Callback callback) {
-        Tab active = getActiveTab();
-        if (active == null || active.start
-                || !extractDomain(origin).equals(extractDomain(active.url))) {
-            callback.invoke(origin, false, false);
-            return;
-        }
-        if (pendingGeoCallback != null) {
-            pendingGeoCallback.invoke(pendingGeoOrigin, false, false);
-            pendingGeoCallback = null;
-            pendingGeoOrigin = null;
-        }
-        if (isFinishing()) {
-            callback.invoke(origin, false, false);
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(hostLabel(origin))
-                .setMessage(R.string.site_location_message)
-                .setPositiveButton(R.string.allow, (d, w) -> {
-                    if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                            == PackageManager.PERMISSION_GRANTED) {
-                        callback.invoke(origin, true, false);
-                    } else {
-                        pendingGeoCallback = callback;
-                        pendingGeoOrigin = origin;
-                        requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION},
-                                REQUEST_WEB_GEO);
-                    }
-                })
-                .setNegativeButton(R.string.block, (d, w) -> callback.invoke(origin, false, false))
-                .setOnCancelListener(d -> callback.invoke(origin, false, false))
-                .show();
     }
 
     private void showProgress() {
@@ -6944,20 +6727,7 @@ public class MainActivity extends AppCompatActivity {
         if (fullscreenView != null) {
             exitFullscreen();
         }
-        if (pendingWebPermission != null) {
-            pendingWebPermission.deny();
-            pendingWebPermission = null;
-            pendingWebResources = null;
-        }
-        if (pendingGeoCallback != null) {
-            pendingGeoCallback.invoke(pendingGeoOrigin, false, false);
-            pendingGeoCallback = null;
-            pendingGeoOrigin = null;
-        }
-        if (fileChooserCallback != null) {
-            fileChooserCallback.onReceiveValue(null);
-            fileChooserCallback = null;
-        }
+        permissionManager.onDestroy();
         if (tabActionSheet != null) {
             tabActionSheet.dismiss();
             tabActionSheet = null;

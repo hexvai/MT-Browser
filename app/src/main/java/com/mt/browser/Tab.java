@@ -1,0 +1,37 @@
+package com.mt.browser;
+
+import android.graphics.Bitmap;
+import android.webkit.WebView;
+
+import androidx.annotation.NonNull;
+import androidx.webkit.ScriptHandler;
+
+/** One open browser tab and all per-tab runtime state. */
+final class Tab {
+    WebView webView;
+    String title;
+    String url;
+    /** Host of {@link #url}, cached for the ad-block fast path. Written on the UI thread. */
+    volatile String pageHost = "";
+    boolean start;
+    boolean desktopSite;
+    boolean incognito;
+    /** True when this tab's WebView is bound to the isolated private Profile. */
+    boolean incognitoProfile;
+    String mobileUserAgent;
+    ScriptHandler scriptHandler;
+    MediaSniffer sniffer;
+    boolean clearHistoryPending;
+    boolean cosmeticInjected;
+    String pendingUrl; // lazy-restore: loaded on first select
+    Bitmap preview; // cached screenshot for the tab overview
+    boolean previewUnavailable;
+    /** Tab whose page opened this popup (window.open / target=_blank), if any. */
+    Tab opener;
+    /** True when this tab was created as a popup/window by another page. */
+    boolean isPopup;
+
+    Tab(@NonNull WebView webView) {
+        this.webView = webView;
+    }
+}
