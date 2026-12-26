@@ -28,6 +28,7 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
+import com.google.android.material.bottomsheet.BottomSheetDialog;
 
 import java.net.URLEncoder;
 import java.util.ArrayList;
@@ -431,8 +432,8 @@ final class BrowserController {
         String title = tab.title != null ? tab.title.trim() : "";
         if (title.isEmpty() || title.startsWith("http://")
                 || title.startsWith("https://")) {
-            String host = host.extractDomain(url);
-            title = host.isEmpty() ? url : host;
+            String domain = host.extractDomain(url);
+            title = domain.isEmpty() ? url : domain;
         }
         try {
             host.bookmarkStore.add(title, url);
@@ -616,8 +617,8 @@ final class BrowserController {
         }
         String title = tab != null && tab.title != null ? tab.title.trim() : "";
         if (title.isEmpty() || title.startsWith("http://") || title.startsWith("https://")) {
-            String host = tab != null ? host.extractDomain(tab.url) : "";
-            title = host.isEmpty() ? host.getString(R.string.app_name) : host;
+            String domain = tab != null ? host.extractDomain(tab.url) : "";
+            title = domain.isEmpty() ? host.getString(R.string.app_name) : domain;
         }
         host.pageTitle.setText(title);
     }
