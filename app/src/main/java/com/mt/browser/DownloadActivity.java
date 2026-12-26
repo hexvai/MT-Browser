@@ -18,10 +18,15 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.URLUtil;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -69,13 +74,34 @@ public class DownloadActivity extends AppCompatActivity {
     private static final DecimalFormat SPEED_FORMAT = new DecimalFormat("0.0", SYMBOLS);
     private static final DecimalFormat SIZE_FORMAT = new DecimalFormat("0.##", SYMBOLS);
 
+    private static final String UI_PREFS = "download_ui_prefs";
+    private static final String KEY_SORT_MODE = "sort_mode";
+    private static final int[] SORT_LABELS = {
+            R.string.download_sort_newest, R.string.download_sort_oldest,
+            R.string.download_sort_name, R.string.download_sort_size_largest,
+            R.string.download_sort_size_smallest, R.string.download_sort_status};
+    private static final int[] SORT_SHORT_LABELS = {
+            R.string.download_sort_newest_short, R.string.download_sort_oldest_short,
+            R.string.download_sort_name_short, R.string.download_sort_size_largest_short,
+            R.string.download_sort_size_smallest_short, R.string.download_sort_status_short};
+
     private RecyclerView downloadList;
-    private View downloadEmpty;
+    private TextView downloadEmpty;
     private SwipeRefreshLayout swipeRefresh;
     private MaterialToolbar toolbar;
     private TextView downloadSummary;
     private TextView downloadConnectionsBtn;
     private TextView downloadClearDone;
+    private EditText downloadSearchInput;
+    private View downloadSearchClear;
+    private TextView downloadPauseAll;
+    private TextView downloadResumeAll;
+    private TextView downloadSortBtn;
+    private TextView downloadWifiOnlyBtn;
+    private int sortMode = DownloadSort.MODE_NEWEST;
+    private String searchQuery = "";
+    /** Last unfiltered rows; search/sort re-render from these without re-querying. */
+    private List<DownloadRow> allRows = new ArrayList<>();
     private DownloadAdapter adapter;
     private DownloadManager downloadManager;
     private FastDownloadManager fastDownloads;
@@ -112,6 +138,16 @@ public class DownloadActivity extends AppCompatActivity {
         downloadSummary = findViewById(R.id.downloadSummary);
         downloadConnectionsBtn = findViewById(R.id.downloadConnectionsBtn);
         downloadClearDone = findViewById(R.id.downloadClearDone);
+        downloadSearchInput = findViewById(R.id.downloadSearchInput);
+        downloadSearchClear = findViewById(R.id.downloadSearchClear);
+        downloadPauseAll = findViewById(R.id.downloadPauseAll);
+        downloadResumeAll = findViewById(R.id.downloadResumeAll);
+        downloadSortBtn = findViewById(R.id.downloadSortBtn);
+        downloadWifiOnlyBtn = findViewById(R.id.downloadWifiOnlyBtn);
+        sortMode = DownloadSort.normalizeMode(
+                getSharedPreferences(UI_PREFS, MODE_PRIVATE)
+                        .getInt(KEY_SORT_MODE, DownloadSort.MODE_NEWEST));
+        setupSearchAndControls();
         swipeRefresh = findViewById(R.id.swipeRefresh);
         swipeRefresh.setColorSchemeColors(ContextCompat.getColor(this, R.color.mt_primary));
         swipeRefresh.setOnRefreshListener(this::refreshList);
@@ -137,6 +173,11 @@ public class DownloadActivity extends AppCompatActivity {
             public void onRetry(DownloadRow item) {
                 if (item.fast) {
                     fastDownloads.retry(item.fastId);
+                    if (fastDownloads.isWaitingForWifi(item.fastId)) {
+                        Toast.makeText(DownloadActivity.this,
+                                R.string.download_resume_waiting_wifi,
+                                Toast.LENGTH_SHORT).show();
+                    }
                     refreshList();
                 } else {
                     retrySystemDownload(item);
@@ -149,7 +190,12 @@ public class DownloadActivity extends AppCompatActivity {
                     return;
                 }
                 if (item.status == DownloadManager.STATUS_PAUSED) {
-                    fastDownloads.resume(item.fastId);
+                    if (!fastDownloads.resume(item.fastId)
+                            && fastDownloads.isWaitingForWifi(item.fastId)) {
+                        Toast.makeText(DownloadActivity.this,
+                                R.string.download_resume_waiting_wifi,
+                                Toast.LENGTH_SHORT).show();
+                    }
                 } else {
                     fastDownloads.pause(item.fastId);
                 }
@@ -182,7 +228,6 @@ public class DownloadActivity extends AppCompatActivity {
         downloadList.setAdapter(adapter);
 
         downloadConnectionsBtn.setOnClickListener(v -> showConnectionsDialog());
-        downloadClearDone.setText(R.string.clear_completed_downloads);
         downloadClearDone.setOnClickListener(v -> {
             fastDownloads.clearFinished();
             clearFailedSystemDownloads();
@@ -198,6 +243,105 @@ public class DownloadActivity extends AppCompatActivity {
                 downloadReceiver,
                 new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
                 ContextCompat.RECEIVER_NOT_EXPORTED);
+    }
+
+
+    private void setupSearchAndControls() {
+        downloadSearchInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence text, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence text, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable text) {
+                searchQuery = text == null ? "" : text.toString();
+                downloadSearchClear.setVisibility(
+                        searchQuery.isEmpty() ? View.GONE : View.VISIBLE);
+                renderRows();
+            }
+        });
+        downloadSearchInput.setOnEditorActionListener((view, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                InputMethodManager imm = (InputMethodManager)
+                        getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+                }
+                view.clearFocus();
+                return true;
+            }
+            return false;
+        });
+        downloadSearchClear.setOnClickListener(v -> downloadSearchInput.setText(""));
+
+        downloadPauseAll.setOnClickListener(v -> {
+            int paused = fastDownloads.pauseAll();
+            if (paused > 0) {
+                Toast.makeText(this, getResources().getQuantityString(
+                        R.plurals.downloads_paused_count, paused, paused),
+                        Toast.LENGTH_SHORT).show();
+            }
+            refreshList();
+        });
+        downloadResumeAll.setOnClickListener(v -> {
+            int resumed = fastDownloads.resumeAll();
+            if (resumed > 0) {
+                Toast.makeText(this, getResources().getQuantityString(
+                        R.plurals.downloads_resumed_count, resumed, resumed),
+                        Toast.LENGTH_SHORT).show();
+            } else if (fastDownloads.shouldWaitForWifi()) {
+                Toast.makeText(this, R.string.download_resume_waiting_wifi,
+                        Toast.LENGTH_SHORT).show();
+            }
+            refreshList();
+        });
+        downloadSortBtn.setOnClickListener(v -> showSortDialog());
+        downloadWifiOnlyBtn.setOnClickListener(v -> {
+            boolean enabled = !fastDownloads.isWifiOnly();
+            fastDownloads.setWifiOnly(enabled);
+            Toast.makeText(this, enabled
+                            ? (fastDownloads.shouldWaitForWifi()
+                            ? R.string.wifi_only_turned_on_waiting
+                            : R.string.wifi_only_turned_on)
+                            : R.string.wifi_only_turned_off,
+                    Toast.LENGTH_SHORT).show();
+            refreshList();
+        });
+        updateControlChips();
+    }
+
+    private void showSortDialog() {
+        String[] labels = new String[SORT_LABELS.length];
+        for (int i = 0; i < labels.length; i++) {
+            labels[i] = getString(SORT_LABELS[i]);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.download_sort)
+                .setSingleChoiceItems(labels, sortMode, (dialog, which) -> {
+                    sortMode = DownloadSort.normalizeMode(which);
+                    getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+                            .putInt(KEY_SORT_MODE, sortMode).apply();
+                    dialog.dismiss();
+                    updateControlChips();
+                    renderRows();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    /** Sort / Wi-Fi chip labels; pause-all and resume-all visibility is in updateHeader. */
+    private void updateControlChips() {
+        downloadSortBtn.setText(getString(R.string.download_sort_chip,
+                getString(SORT_SHORT_LABELS[sortMode])));
+        boolean wifiOnly = fastDownloads.isWifiOnly();
+        downloadWifiOnlyBtn.setText(wifiOnly
+                ? R.string.wifi_only_on_chip : R.string.wifi_only_off_chip);
+        downloadWifiOnlyBtn.setTextColor(ContextCompat.getColor(this, wifiOnly
+                ? R.color.mt_primary : R.color.mt_on_surface_variant));
     }
 
     private void setupBottomNavigation() {
@@ -300,17 +444,13 @@ public class DownloadActivity extends AppCompatActivity {
         lastRefreshAt = SystemClock.elapsedRealtime();
 
         List<DownloadRow> rows = new ArrayList<>();
-        List<FastDownloadManager.Task> fast = fastDownloads.getTasks();
-        Collections.sort(fast, (a, b) -> Long.compare(b.createdAt, a.createdAt));
-        for (FastDownloadManager.Task task : fast) {
+        for (FastDownloadManager.Task task : fastDownloads.getTasks()) {
             rows.add(fromFastTask(task));
         }
         rows.addAll(querySystemDownloads());
-
-        adapter.setRows(rows);
-        downloadEmpty.setVisibility(rows.isEmpty() ? View.VISIBLE : View.GONE);
+        allRows = rows;
         swipeRefresh.setRefreshing(false);
-        updateHeader(rows);
+        renderRows();
 
         // Fast downloads push change notifications, so polling is only needed for rows
         // owned by the platform DownloadManager.
@@ -319,24 +459,71 @@ public class DownloadActivity extends AppCompatActivity {
         }
     }
 
+    /**
+     * Applies the current search filter and sort to {@link #allRows}. Filtering
+     * at render time means polling/progress refreshes keep the query, the sort
+     * and every row action intact while the user is searching.
+     */
+    private void renderRows() {
+        List<DownloadRow> visible = new ArrayList<>();
+        for (DownloadRow row : allRows) {
+            if (DownloadSort.matches(searchQuery, row.fileName, row.url)) {
+                visible.add(row);
+            }
+        }
+        Collections.sort(visible, (a, b) -> DownloadSort.compare(sortMode,
+                a.fileName, a.effectiveSize(), a.date, a.statusRank(),
+                b.fileName, b.effectiveSize(), b.date, b.statusRank()));
+        adapter.setRows(visible);
+        boolean searching = !searchQuery.trim().isEmpty();
+        downloadEmpty.setText(searching && !allRows.isEmpty()
+                ? R.string.no_matching_downloads : R.string.no_downloads);
+        downloadEmpty.setVisibility(visible.isEmpty() ? View.VISIBLE : View.GONE);
+        updateHeader(allRows);
+    }
+
     private void updateHeader(@NonNull List<DownloadRow> rows) {
         int active = 0;
+        int waitingForWifi = 0;
         long speed = 0;
+        boolean anyFastRunningOrQueued = false;
+        boolean anyFastPaused = false;
         for (DownloadRow row : rows) {
             if (row.status == DownloadManager.STATUS_RUNNING
-                    || row.status == DownloadManager.STATUS_PENDING
-                    || row.status == DownloadManager.STATUS_PAUSED) {
+                    || row.status == DownloadManager.STATUS_PENDING) {
                 active++;
                 speed += Math.max(0, row.speedBps);
             }
+            if (row.waitingForWifi) {
+                waitingForWifi++;
+            }
+            if (row.fast && (row.status == DownloadManager.STATUS_RUNNING
+                    || row.status == DownloadManager.STATUS_PENDING)) {
+                anyFastRunningOrQueued = true;
+            }
+            if (row.fast && row.status == DownloadManager.STATUS_PAUSED) {
+                anyFastPaused = true;
+            }
         }
-        String summary = active > 0
-                ? getString(R.string.download_active_summary, active, formatSpeed(speed))
-                : getString(R.string.download_summary_idle);
+        // One summary line, only while something is active or held for Wi-Fi.
+        String summary = "";
+        if (active > 0) {
+            summary = getString(R.string.download_active_summary, active, formatSpeed(speed));
+        }
+        if (waitingForWifi > 0) {
+            String waiting = getString(
+                    R.string.download_waiting_for_wifi_count, waitingForWifi);
+            summary = summary.isEmpty() ? waiting : summary + " \u00b7 " + waiting;
+        }
         downloadSummary.setText(summary);
-        toolbar.setSubtitle(summary);
+        downloadSummary.setVisibility(summary.isEmpty() ? View.GONE : View.VISIBLE);
+        // Pause all / resume all act on MT fast downloads only; the system
+        // DownloadManager has no public pause API.
+        downloadPauseAll.setVisibility(anyFastRunningOrQueued ? View.VISIBLE : View.GONE);
+        downloadResumeAll.setVisibility(anyFastPaused ? View.VISIBLE : View.GONE);
         downloadConnectionsBtn.setText(getString(R.string.connections_option,
                 fastDownloads.getConnections()));
+        updateControlChips();
     }
 
     @NonNull
@@ -354,6 +541,8 @@ public class DownloadActivity extends AppCompatActivity {
         row.speedBps = task.speedBps;
         row.connections = task.connections;
         row.error = task.error;
+        row.date = task.createdAt;
+        row.waitingForWifi = task.isWaitingForWifi();
         switch (task.status) {
             case FastDownloadManager.STATUS_RUNNING:
                 row.status = DownloadManager.STATUS_RUNNING;
@@ -414,6 +603,7 @@ public class DownloadActivity extends AppCompatActivity {
                     item.status = cursor.getInt(cStatus);
                     item.reason = cursor.getInt(cReason);
                     item.lastModified = cModified >= 0 ? cursor.getLong(cModified) : 0;
+                    item.date = item.lastModified;
                     items.add(item);
                 }
             }
@@ -421,9 +611,12 @@ public class DownloadActivity extends AppCompatActivity {
         } finally {
             if (cursor != null) cursor.close();
         }
-        Collections.sort(items, (a, b) -> Long.compare(b.lastModified, a.lastModified));
-        return items.size() > 100
-                ? new ArrayList<>(items.subList(0, 100)) : items;
+        if (items.size() > 100) {
+            // Cap to the newest 100 before the combined sort in renderRows().
+            Collections.sort(items, (a, b) -> Long.compare(b.lastModified, a.lastModified));
+            return new ArrayList<>(items.subList(0, 100));
+        }
+        return items;
     }
 
     /**
@@ -549,10 +742,18 @@ public class DownloadActivity extends AppCompatActivity {
             req.setTitle(name);
             String mime = cleanMime(item.mimeType);
             if (mime != null) req.setMimeType(mime);
+            if (fastDownloads.isWifiOnly()) {
+                // System downloads honour Wi-Fi-only through the platform queue.
+                req.setAllowedNetworkTypes(Request.NETWORK_WIFI);
+            }
             req.setNotificationVisibility(Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
             req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
             downloadManager.enqueue(req);
             downloadManager.remove(item.systemId);
+            if (fastDownloads.shouldWaitForWifi()) {
+                Toast.makeText(this, R.string.download_resume_waiting_wifi,
+                        Toast.LENGTH_SHORT).show();
+            }
         } catch (Exception e) {
             Toast.makeText(this, R.string.download_failed, Toast.LENGTH_SHORT).show();
         }
@@ -751,16 +952,16 @@ public class DownloadActivity extends AppCompatActivity {
         return SPEED_FORMAT.format(kb) + " KB/s";
     }
 
-    private static String pausedReason(int reason) {
+    private static String pausedReason(Context ctx, int reason) {
         switch (reason) {
             case DownloadManager.PAUSED_WAITING_FOR_NETWORK:
-                return "Waiting for network";
+                return ctx.getString(R.string.download_waiting_for_network);
             case DownloadManager.PAUSED_QUEUED_FOR_WIFI:
-                return "Waiting for Wi-Fi";
+                return ctx.getString(R.string.download_waiting_for_wifi);
             case DownloadManager.PAUSED_WAITING_TO_RETRY:
-                return "Waiting to retry";
+                return ctx.getString(R.string.download_waiting_to_retry);
             default:
-                return "Paused";
+                return ctx.getString(R.string.download_paused);
         }
     }
 
@@ -784,8 +985,36 @@ public class DownloadActivity extends AppCompatActivity {
         int reason;
         int connections;
         long lastModified;
+        /** Fast: createdAt. System: last-modified. Used by date sorts. */
+        long date;
+        boolean waitingForWifi;
         boolean canceled;
         String error;
+
+        /** Size for sorting: total when known, else bytes so far, else unknown. */
+        long effectiveSize() {
+            if (totalBytes > 0) {
+                return totalBytes;
+            }
+            return downloadedBytes > 0 ? downloadedBytes : DownloadSort.SIZE_UNKNOWN;
+        }
+
+        int statusRank() {
+            switch (status) {
+                case DownloadManager.STATUS_RUNNING:
+                    return DownloadSort.RANK_RUNNING;
+                case DownloadManager.STATUS_PENDING:
+                    return DownloadSort.RANK_QUEUED;
+                case DownloadManager.STATUS_PAUSED:
+                    return waitingForWifi
+                            ? DownloadSort.RANK_WAITING_FOR_WIFI
+                            : DownloadSort.RANK_PAUSED;
+                case DownloadManager.STATUS_SUCCESSFUL:
+                    return DownloadSort.RANK_COMPLETED;
+                default:
+                    return DownloadSort.RANK_FAILED;
+            }
+        }
 
         boolean sameContentAs(DownloadRow o) {
             return status == o.status
@@ -794,6 +1023,7 @@ public class DownloadActivity extends AppCompatActivity {
                     && downloadedBytes == o.downloadedBytes
                     && speedBps == o.speedBps
                     && connections == o.connections
+                    && waitingForWifi == o.waitingForWifi
                     && canceled == o.canceled
                     && eq(fileName, o.fileName)
                     && eq(mimeType, o.mimeType)
@@ -909,8 +1139,7 @@ public class DownloadActivity extends AppCompatActivity {
         }
 
         class ViewHolder extends RecyclerView.ViewHolder {
-            final TextView title, size, speed, mime, status, action, secondaryAction;
-            final View speedSep;
+            final TextView title, meta, action, secondaryAction;
             final ImageView icon;
             final ImageView shareBtn;
             final ProgressBar progressBar;
@@ -918,11 +1147,7 @@ public class DownloadActivity extends AppCompatActivity {
             ViewHolder(View v) {
                 super(v);
                 title = v.findViewById(R.id.downloadTitle);
-                size = v.findViewById(R.id.downloadSize);
-                speed = v.findViewById(R.id.downloadSpeed);
-                speedSep = v.findViewById(R.id.downloadSpeedSep);
-                mime = v.findViewById(R.id.downloadMime);
-                status = v.findViewById(R.id.downloadStatus);
+                meta = v.findViewById(R.id.downloadMeta);
                 icon = v.findViewById(R.id.downloadIcon);
                 action = v.findViewById(R.id.downloadAction);
                 secondaryAction = v.findViewById(R.id.downloadSecondaryAction);
@@ -932,79 +1157,20 @@ public class DownloadActivity extends AppCompatActivity {
 
             void bind(final DownloadRow item) {
                 Context ctx = itemView.getContext();
-
                 title.setText(item.fileName != null && !item.fileName.isEmpty()
-                        ? item.fileName : "Download");
-                mime.setText(item.mimeType != null ? item.mimeType : "application/octet-stream");
-
-                if (item.totalBytes > 0) {
-                    size.setText(formatSize(item.downloadedBytes) + " / "
-                            + formatSize(item.totalBytes));
-                } else {
-                    size.setText(formatSize(item.downloadedBytes));
-                }
-
-                boolean running = item.status == DownloadManager.STATUS_RUNNING;
-                speed.setVisibility(running ? View.VISIBLE : View.GONE);
-                speedSep.setVisibility(running ? View.VISIBLE : View.GONE);
-                if (running) speed.setText(formatSpeed(item.speedBps));
-
-                // boolean showConnections = item.fast && running && item.connections > 1;
-                // connections.setVisibility(showConnections ? View.VISIBLE : View.GONE);
-                // if (showConnections) {
-                //     connections.setText(item.connections + "×");
-                // }
+                        ? item.fileName : ctx.getString(R.string.download));
+                bindMeta(ctx, item);
 
                 switch (item.status) {
-                    case DownloadManager.STATUS_RUNNING:
-                        int percent = item.totalBytes > 0
-                                ? (int) Math.min(100,
-                                item.downloadedBytes * 100 / item.totalBytes)
-                                : -1;
-                        status.setText(percent >= 0
-                                ? ctx.getString(R.string.download_progress, percent)
-                                : ctx.getString(R.string.download_running));
-                        status.setTextColor(ContextCompat.getColor(ctx, R.color.mt_primary));
-                        action.setText(R.string.download_cancel);
-                        action.setOnClickListener(v -> listener.onCancel(item));
-                        break;
-
-                    case DownloadManager.STATUS_PAUSED:
-                        status.setText(item.fast
-                                ? ctx.getString(R.string.download_paused)
-                                : pausedReason(item.reason));
-                        status.setTextColor(ContextCompat.getColor(ctx, R.color.mt_secondary));
-                        action.setText(R.string.download_cancel);
-                        action.setOnClickListener(v -> listener.onCancel(item));
-                        break;
-
                     case DownloadManager.STATUS_SUCCESSFUL:
-                        status.setText(R.string.download_completed);
-                        status.setTextColor(ContextCompat.getColor(ctx, R.color.mt_success));
                         action.setText(R.string.download_open);
                         action.setOnClickListener(v -> listener.onOpen(item));
                         break;
-
                     case DownloadManager.STATUS_FAILED:
-                        status.setText(item.canceled
-                                ? R.string.download_canceled
-                                : R.string.download_failed_short);
-                        if (item.error != null && !item.error.isEmpty()
-                                && !FastDownloadManager.ERROR_CANCELED.equals(item.error)) {
-                            String detail = FastDownloadManager.ERROR_INTERRUPTED
-                                    .equals(item.error)
-                                    ? ctx.getString(R.string.download_interrupted)
-                                    : item.error;
-                            status.setText(status.getText() + " · " + detail);
-                        }
-                        status.setTextColor(ContextCompat.getColor(ctx, R.color.mt_error));
                         action.setText(R.string.download_retry);
                         action.setOnClickListener(v -> listener.onRetry(item));
                         break;
-
                     default:
-                        status.setText(R.string.download_pending);
-                        status.setTextColor(ContextCompat.getColor(ctx, R.color.mt_secondary));
                         action.setText(R.string.download_cancel);
                         action.setOnClickListener(v -> listener.onCancel(item));
                         break;
@@ -1027,7 +1193,7 @@ public class DownloadActivity extends AppCompatActivity {
                 }
 
                 boolean canShare = item.status == DownloadManager.STATUS_SUCCESSFUL
-                        && (item.fast ? item.fileUri != null : true);
+                        && (!item.fast || item.fileUri != null);
                 shareBtn.setVisibility(canShare ? View.VISIBLE : View.GONE);
                 if (canShare) {
                     shareBtn.setOnClickListener(v -> listener.onShare(item));
@@ -1044,17 +1210,90 @@ public class DownloadActivity extends AppCompatActivity {
                     return true;
                 });
 
-                bindProgress(item, running);
+                bindProgress(item);
             }
 
-            private void bindProgress(DownloadRow item, boolean running) {
+            /** One meta line: size, then status/progress, then speed while running. */
+            private void bindMeta(Context ctx, DownloadRow item) {
+                StringBuilder text = new StringBuilder();
+                if (item.totalBytes > 0) {
+                    if (item.status == DownloadManager.STATUS_SUCCESSFUL) {
+                        text.append(formatSize(item.totalBytes));
+                    } else {
+                        text.append(formatSize(item.downloadedBytes))
+                                .append(" / ").append(formatSize(item.totalBytes));
+                    }
+                } else if (item.downloadedBytes > 0) {
+                    text.append(formatSize(item.downloadedBytes));
+                }
+
+                String status;
+                int color = R.color.mt_on_surface_variant;
+                switch (item.status) {
+                    case DownloadManager.STATUS_RUNNING:
+                        int percent = item.totalBytes > 0
+                                ? (int) Math.min(100,
+                                item.downloadedBytes * 100 / item.totalBytes)
+                                : -1;
+                        status = percent >= 0
+                                ? ctx.getString(R.string.download_progress, percent)
+                                : ctx.getString(R.string.download_running);
+                        if (item.speedBps > 0) {
+                            status += " \u00b7 " + formatSpeed(item.speedBps);
+                        }
+                        break;
+                    case DownloadManager.STATUS_PAUSED:
+                        status = item.waitingForWifi
+                                ? ctx.getString(R.string.download_waiting_for_wifi)
+                                : item.fast
+                                ? ctx.getString(R.string.download_paused)
+                                : pausedReason(ctx, item.reason);
+                        color = R.color.mt_secondary;
+                        break;
+                    case DownloadManager.STATUS_SUCCESSFUL:
+                        status = ctx.getString(R.string.download_completed);
+                        break;
+                    case DownloadManager.STATUS_FAILED:
+                        status = ctx.getString(item.canceled
+                                ? R.string.download_canceled
+                                : R.string.download_failed_short);
+                        if (item.error != null && !item.error.isEmpty()
+                                && !FastDownloadManager.ERROR_CANCELED.equals(item.error)) {
+                            status += " \u00b7 " + (FastDownloadManager.ERROR_INTERRUPTED
+                                    .equals(item.error)
+                                    ? ctx.getString(R.string.download_interrupted)
+                                    : item.error);
+                        }
+                        color = R.color.mt_error;
+                        break;
+                    default:
+                        status = ctx.getString(R.string.download_pending);
+                        break;
+                }
+                if (text.length() > 0) {
+                    text.append(" \u00b7 ");
+                }
+                text.append(status);
+                meta.setText(text.toString());
+                meta.setTextColor(ContextCompat.getColor(ctx, color));
+            }
+
+            private void bindProgress(DownloadRow item) {
+                boolean active = item.status == DownloadManager.STATUS_RUNNING
+                        || item.status == DownloadManager.STATUS_PENDING
+                        || item.status == DownloadManager.STATUS_PAUSED;
+                if (!active) {
+                    progressBar.setVisibility(View.GONE);
+                    progressBar.setIndeterminate(false);
+                    return;
+                }
                 if (item.totalBytes > 0) {
                     int percent = (int) Math.max(0, Math.min(100,
                             item.downloadedBytes * 100 / item.totalBytes));
                     progressBar.setVisibility(View.VISIBLE);
                     progressBar.setIndeterminate(false);
                     progressBar.setProgress(percent);
-                } else if (running) {
+                } else if (item.status == DownloadManager.STATUS_RUNNING) {
                     progressBar.setVisibility(View.VISIBLE);
                     progressBar.setIndeterminate(true);
                 } else {

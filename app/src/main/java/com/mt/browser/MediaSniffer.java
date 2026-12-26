@@ -189,6 +189,11 @@ public final class MediaSniffer {
 
     private final AtomicInteger generation = new AtomicInteger(0);
     private final Set<String> probed = new HashSet<>();
+    /** canonical key -> quality/size/format metadata. Guarded by itself. */
+    private final Map<String, MediaMeta> metaCache = new HashMap<>();
+    private final Set<String> metaProbed = new HashSet<>();
+    /** Variant canonical key -> master canonical key, learned from HLS masters. */
+    private final Map<String, String> masterOf = new HashMap<>();
     private final ThreadPoolExecutor probeExecutor;
 
     public MediaSniffer(@Nullable Listener listener) {
@@ -271,6 +276,11 @@ public final class MediaSniffer {
         synchronized (probed) {
             probed.clear();
         }
+        synchronized (metaCache) {
+            metaCache.clear();
+            metaProbed.clear();
+            masterOf.clear();
+        }
         currentMpd = "";
         currentPageUrl = "";
         pendingRawKey = "";
@@ -285,6 +295,29 @@ public final class MediaSniffer {
         synchronized (items) {
             return items.size();
         }
+    }
+
+    /** Number of distinct videos, grouping quality versions of the same capture. */
+    public int groupedSize() {
+        Set<String> keys = new HashSet<>();
+        synchronized (items) {
+            for (MediaItem item : items.values()) {
+                keys.add(groupKeyFor(item));
+            }
+        }
+        return keys.size();
+    }
+
+    /** Group key for the media sheet: manifest relationship wins over path rules. */
+    @NonNull
+    public String groupKeyFor(@NonNull MediaItem item) {
+        synchronized (metaCache) {
+            String master = masterOf.get(canonicalKey(item.url));
+            if (master != null) {
+                return "master:" + master;
+            }
+        }
+        return MediaGrouper.groupKey(item.url, item.type, item.title);
     }
 
     @NonNull
@@ -311,6 +344,11 @@ public final class MediaSniffer {
         generation.incrementAndGet();
         synchronized (probed) {
             probed.clear();
+        }
+        synchronized (metaCache) {
+            metaCache.clear();
+            metaProbed.clear();
+            masterOf.clear();
         }
         boolean changed;
         synchronized (items) {
@@ -1043,6 +1081,199 @@ public final class MediaSniffer {
         return out;
     }
 
+
+    // ---------------------------------------------------------------------------------
+    // Quality / size / format metadata for the media sheet
+    // ---------------------------------------------------------------------------------
+
+    private static final int MAX_META_PROBES_PER_PAGE = 30;
+    private static final int META_MANIFEST_BYTES = 256 * 1024;
+
+    /** Best metadata known right now without any network work. */
+    @NonNull
+    public MediaMeta cachedMeta(@NonNull MediaItem item) {
+        synchronized (metaCache) {
+            MediaMeta cached = metaCache.get(canonicalKey(item.url));
+            if (cached != null) {
+                return cached;
+            }
+        }
+        return MediaMeta.fromUrl(item.url, item.type);
+    }
+
+    /**
+     * Resolves quality/size/format for one item: URL tokens instantly, then one bounded
+     * background probe (HLS/DASH manifest parse, or HEAD/range size for progressive
+     * files) when probing is enabled. Result is cached per page; callback runs on the
+     * main thread. Single-use-token caution matches the content probe: probeEnabled off
+     * means no request at all.
+     */
+    public void requestMeta(@NonNull MediaItem item,
+                            @NonNull java.util.function.Consumer<MediaMeta> callback) {
+        String key = canonicalKey(item.url);
+        MediaMeta cached;
+        synchronized (metaCache) {
+            cached = metaCache.get(key);
+            if (cached != null) {
+                mainHandler.post(() -> callback.accept(cached));
+                return;
+            }
+        }
+        MediaMeta fromUrl = MediaMeta.fromUrl(item.url, item.type);
+        if (!probeEnabled || !enabled
+                || !(item.url.startsWith("http://") || item.url.startsWith("https://"))) {
+            mainHandler.post(() -> callback.accept(fromUrl));
+            return;
+        }
+        synchronized (metaCache) {
+            if (metaProbed.size() >= MAX_META_PROBES_PER_PAGE || !metaProbed.add(key)) {
+                mainHandler.post(() -> callback.accept(fromUrl));
+                return;
+            }
+        }
+        final int gen = generation.get();
+        try {
+            probeExecutor.execute(() -> {
+                MediaMeta meta = fetchMeta(item, fromUrl);
+                synchronized (metaCache) {
+                    if (gen == generation.get()) {
+                        metaCache.put(key, meta);
+                    }
+                }
+                if (gen == generation.get() && enabled) {
+                    mainHandler.post(() -> callback.accept(meta));
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            mainHandler.post(() -> callback.accept(fromUrl));
+        }
+    }
+
+    @NonNull
+    private MediaMeta fetchMeta(@NonNull MediaItem item, @NonNull MediaMeta fromUrl) {
+        HttpURLConnection c = null;
+        try {
+            c = openMetaConnection(item);
+            boolean manifest = MediaItem.TYPE_HLS.equals(item.type)
+                    || MediaItem.TYPE_DASH.equals(item.type);
+            if (!manifest) {
+                c.setRequestMethod("HEAD");
+            }
+            int code = c.getResponseCode();
+            if (code >= 400) {
+                return fromUrl;
+            }
+            if (manifest) {
+                String text = readBounded(c.getInputStream(), META_MANIFEST_BYTES);
+                if (text == null || text.isEmpty()) {
+                    return fromUrl;
+                }
+                if (MediaItem.TYPE_HLS.equals(item.type)) {
+                    rememberVariants(item, text);
+                    return fromUrl.merge(MediaMeta.parseHls(text, item.url));
+                }
+                return fromUrl.merge(MediaMeta.parseDash(text, item.url));
+            }
+            long total = totalLength(c, code);
+            if (total <= 0) {
+                // Some servers refuse HEAD or omit length; a 1-byte range probe
+                // reveals the total through Content-Range without downloading.
+                c.disconnect();
+                c = openMetaConnection(item);
+                c.setRequestProperty("Range", "bytes=0-0");
+                code = c.getResponseCode();
+                if (code < 400) {
+                    total = totalLength(c, code);
+                }
+            }
+            return total > 0 ? fromUrl.withSize(total, false) : fromUrl;
+        } catch (Exception e) {
+            return fromUrl;
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
+        }
+    }
+
+    @NonNull
+    private HttpURLConnection openMetaConnection(@NonNull MediaItem item) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(item.url).openConnection();
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(6000);
+        c.setInstanceFollowRedirects(true);
+        c.setUseCaches(false);
+        c.setRequestProperty("User-Agent", userAgent);
+        c.setRequestProperty("Accept", "*/*");
+        c.setRequestProperty("Accept-Encoding", "identity");
+        for (Map.Entry<String, String> e : item.headers.entrySet()) {
+            String k = e.getKey();
+            if (k != null && !"range".equalsIgnoreCase(k)
+                    && !"user-agent".equalsIgnoreCase(k)) {
+                c.setRequestProperty(k, e.getValue());
+            }
+        }
+        if (getIgnoreCase(item.headers, "Cookie") == null) {
+            try {
+                String cookie = cookieProvider != null
+                        ? cookieProvider.getCookie(item.url)
+                        : CookieManager.getInstance().getCookie(item.url);
+                if (cookie != null && !cookie.isEmpty()) {
+                    c.setRequestProperty("Cookie", cookie);
+                }
+            } catch (Exception ignored) {
+                // No cookie available.
+            }
+        }
+        return c;
+    }
+
+    @Nullable
+    private static String readBounded(@Nullable InputStream in, int maxBytes) {
+        if (in == null) {
+            return null;
+        }
+        try {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while (out.size() < maxBytes
+                    && (n = in.read(buf, 0, Math.min(buf.length, maxBytes - out.size()))) > 0) {
+                out.write(buf, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            try {
+                in.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** Records which variant playlists belong to this master, for sheet grouping. */
+    private void rememberVariants(@NonNull MediaItem master, @NonNull String playlist) {
+        String masterKey = canonicalKey(master.url);
+        boolean variantNext = false;
+        synchronized (metaCache) {
+            for (String raw : playlist.split("\\r?\\n")) {
+                String line = raw.trim();
+                if (line.startsWith("#EXT-X-STREAM-INF")) {
+                    variantNext = true;
+                } else if (variantNext && !line.isEmpty() && !line.startsWith("#")) {
+                    variantNext = false;
+                    try {
+                        String resolved = new URL(new URL(master.url), line).toString();
+                        masterOf.put(canonicalKey(resolved), masterKey);
+                    } catch (Exception ignored) {
+                        // Unresolvable variant line: path grouping still applies.
+                    }
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------------
@@ -1110,7 +1341,7 @@ public final class MediaSniffer {
         }
         mainHandler.post(() -> {
             notifyPending.set(false);
-            listener.onMediaChanged(size());
+            listener.onMediaChanged(groupedSize());
         });
     }
 

@@ -64,6 +64,17 @@
                 android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="13sp" />
 
+            <!-- Quality / size / format -->
+            <TextView
+                android:id="@+id/mediaMeta"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textSize="12sp" />
+
             <!-- DRM/ClearKey indicator -->
             <TextView
                 android:id="@+id/mediaDrmIndicator"

@@ -144,6 +144,7 @@ public class MainActivity extends AppCompatActivity {
     ImageButton btnBack;
     ImageButton btnForward;
     ImageButton btnShield;
+    TextView shieldBadge;
     EditText startUrlBar;
     BookmarkStore bookmarkStore;
     FaviconLoader faviconLoader;
@@ -227,6 +228,7 @@ public class MainActivity extends AppCompatActivity {
         btnBack = findViewById(R.id.btnBack);
         btnForward = findViewById(R.id.btnForward);
         btnShield = findViewById(R.id.btnShield);
+        shieldBadge = findViewById(R.id.shieldBadge);
         startUrlBar = findViewById(R.id.startUrlBar);
         bookmarkStore = new BookmarkStore(this);
         historyStore = new HistoryStore(this);

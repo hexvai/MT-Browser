@@ -170,12 +170,16 @@ public final class DownloadService extends Service {
     private Notification buildNotification() {
         FastDownloadManager current = manager;
         int active = 0;
+        int waitingForWifi = 0;
         long speed = 0;
         int progress = -1;
         String title = getString(R.string.download_notification_title);
         if (current != null) {
             FastDownloadManager.Task primary = null;
             for (FastDownloadManager.Task task : current.getTasks()) {
+                if (task.isWaitingForWifi()) {
+                    waitingForWifi++;
+                }
                 if (!task.isRunningOrQueued()) {
                     continue;
                 }
@@ -200,13 +204,19 @@ public final class DownloadService extends Service {
             }
         }
         String text;
-        if (active <= 0) {
+        if (active <= 0 && waitingForWifi > 0) {
+            text = getString(R.string.download_waiting_for_wifi_count, waitingForWifi);
+        } else if (active <= 0) {
             text = getString(R.string.download_notification_preparing);
         } else {
             text = active + " " + getString(active == 1
                     ? R.string.download_notification_one : R.string.download_notification_many);
             if (speed > 0) {
                 text += " · " + formatSpeed(speed);
+            }
+            if (waitingForWifi > 0) {
+                text += " · " + getString(
+                        R.string.download_waiting_for_wifi_count, waitingForWifi);
             }
         }
 

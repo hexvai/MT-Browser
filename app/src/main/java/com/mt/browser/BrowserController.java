@@ -606,9 +606,47 @@ final class BrowserController {
         }
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean shieldBadgeUpdatePending =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /**
+     * Called from the WebView intercept thread on every blocked request. Coalesces a
+     * burst of blocks into one UI-thread badge refresh.
+     */
+    void notifyBlockedCountChanged() {
+        if (!shieldBadgeUpdatePending.compareAndSet(false, true)) {
+            return;
+        }
+        host.runOnUiThread(() -> {
+            shieldBadgeUpdatePending.set(false);
+            updateShieldIcon();
+        });
+    }
+
     void updateShieldIcon() {
+        boolean enabled = host.adBlocker != null && host.adBlocker.isEnabled();
         if (host.btnShield != null) {
-            host.btnShield.setAlpha(host.adBlocker != null && host.adBlocker.isEnabled() ? 1f : 0.35f);
+            host.btnShield.setAlpha(enabled ? 1f : 0.35f);
+        }
+        if (host.shieldBadge == null) {
+            return;
+        }
+        Tab tab = host.getActiveTab();
+        int count = tab == null ? 0 : tab.blocked.get();
+        boolean show = enabled && tab != null && !tab.start && count > 0
+                && !host.adBlocker.isSiteAllowed(tab.pageHost);
+        if (!show) {
+            host.shieldBadge.setVisibility(View.GONE);
+            if (host.btnShield != null) {
+                host.btnShield.setContentDescription(host.getString(R.string.adblock));
+            }
+            return;
+        }
+        host.shieldBadge.setText(count > 99 ? "99+" : String.valueOf(count));
+        host.shieldBadge.setVisibility(View.VISIBLE);
+        if (host.btnShield != null) {
+            host.btnShield.setContentDescription(
+                    host.getString(R.string.adblock_blocked_count, count));
         }
     }
 
@@ -1200,6 +1238,7 @@ final class BrowserController {
             return;
         }
         boolean show = tab.start;
+        updateShieldIcon();
         // Same header + footer chrome on home and browsing (same size/style).
         if (host.bottomToolbar != null) {
             host.bottomToolbar.setVisibility(View.VISIBLE);
@@ -1447,7 +1486,7 @@ final class BrowserController {
 
     /** Live UI state for one media card's download button while its dialog is open. */
     private static final class MediaDownloadRow {
-        final String itemUrl;
+        String itemUrl;
         final ImageButton button;
         final TextView urlView;
         final String originalUrlText;
@@ -1468,34 +1507,20 @@ final class BrowserController {
         if (tab == null || tab.sniffer == null) {
             return;
         }
-        final List<MediaItem> items = tab.sniffer.getItems();
-        final List<MediaSniffer.ClearKeyEntry> keys = tab.sniffer.getClearKeyEntries();
+        final MediaSniffer sniffer = tab.sniffer;
+        final List<MediaItem> items = sniffer.getItems();
+        final List<MediaSniffer.ClearKeyEntry> keys = sniffer.getClearKeyEntries();
         if (items.isEmpty() && keys.isEmpty()) {
             Toast.makeText(host, R.string.media_none, Toast.LENGTH_SHORT).show();
             return;
         }
 
-        // Rows are rendered in the extension's order: captured KID:KEY pairs first, then
-        // detected media items. Each row keeps its own copy payload so long-press always
-        // copies exactly what the user sees.
-        final List<Map<String, Object>> rows = new ArrayList<>();
-        for (MediaSniffer.ClearKeyEntry key : keys) {
-            Map<String, Object> row = new HashMap<>();
-            row.put("type", ROW_TYPE_KEY);
-            row.put("title", shortHex(key.kid) + " : " + shortHex(key.key));
-            row.put("url", key.kid + ":" + key.key);
-            row.put("mpd", key.mpd);
-            rows.add(row);
-        }
+        // One row per captured video: quality versions of the same video are grouped
+        // (see MediaGrouper + manifest relationships learned by the sniffer).
+        final Map<String, List<MediaItem>> groups = new LinkedHashMap<>();
         for (MediaItem item : items) {
-            Map<String, Object> row = new HashMap<>();
-            String title = mediaName(item.url);
-            row.put("type", item.type);
-            row.put("title", title);
-            row.put("url", item.url);
-            row.put("media", item);
-            row.put("hasClearKey", item.hasClearKey());
-            rows.add(row);
+            groups.computeIfAbsent(sniffer.groupKeyFor(item),
+                    k -> new ArrayList<>()).add(item);
         }
 
         BottomSheetDialog dialog = new MTBottomSheetDialog(host);
@@ -1504,104 +1529,241 @@ final class BrowserController {
         TextView titleView = content.findViewById(R.id.dialogTitle);
         TextView clearAllBtn = content.findViewById(R.id.btnClearAll);
 
-        titleView.setText(host.getString(R.string.media_title, rows.size()));
+        titleView.setText(host.getString(R.string.media_title,
+                groups.size() + keys.size()));
 
         clearAllBtn.setOnClickListener(v -> {
-            tab.sniffer.reset();
+            sniffer.reset();
             dialog.dismiss();
             host.updateMediaButton(0);
         });
 
         mediaDownloadRows.clear();
-        dialog.setOnDismissListener(d -> mediaDownloadRows.clear());
+        final boolean[] sheetOpen = {true};
+        dialog.setOnDismissListener(d -> {
+            sheetOpen[0] = false;
+            mediaDownloadRows.clear();
+        });
 
-        for (int i = 0; i < rows.size(); i++) {
-            final Map<String, Object> row = rows.get(i);
+        // ClearKey rows first, unchanged: Copy only.
+        for (MediaSniffer.ClearKeyEntry key : keys) {
             View itemView = host.getLayoutInflater().inflate(R.layout.item_media, mediaList, false);
-
             TextView mediaType = itemView.findViewById(R.id.mediaType);
             TextView mediaTitle = itemView.findViewById(android.R.id.text1);
             TextView mediaUrl = itemView.findViewById(android.R.id.text2);
+            TextView mediaMeta = itemView.findViewById(R.id.mediaMeta);
+            itemView.findViewById(R.id.mediaDownloadBtn).setVisibility(View.GONE);
+            itemView.findViewById(R.id.mediaPlayBtn).setVisibility(View.GONE);
+            mediaType.setText(ROW_TYPE_KEY);
+            mediaTitle.setText(shortHex(key.kid) + " : " + shortHex(key.key));
+            String payload = key.kid + ":" + key.key;
+            mediaUrl.setText(shortUrl(payload));
+            mediaMeta.setVisibility(View.GONE);
+            itemView.findViewById(R.id.mediaCopyBtn)
+                    .setOnClickListener(v -> host.copyToClipboard(payload));
+            itemView.setOnClickListener(v -> host.copyToClipboard(payload));
+            itemView.setOnLongClickListener(v -> {
+                host.copyToClipboard(payload);
+                return true;
+            });
+            mediaList.addView(itemView);
+        }
+
+        for (List<MediaItem> versions : groups.values()) {
+            View itemView = host.getLayoutInflater().inflate(R.layout.item_media, mediaList, false);
+            TextView mediaType = itemView.findViewById(R.id.mediaType);
+            TextView mediaTitle = itemView.findViewById(android.R.id.text1);
+            TextView mediaUrl = itemView.findViewById(android.R.id.text2);
+            TextView mediaMeta = itemView.findViewById(R.id.mediaMeta);
             TextView drmIndicator = itemView.findViewById(R.id.mediaDrmIndicator);
             ImageButton downloadBtn = itemView.findViewById(R.id.mediaDownloadBtn);
             ImageButton playBtn = itemView.findViewById(R.id.mediaPlayBtn);
             ImageButton copyBtn = itemView.findViewById(R.id.mediaCopyBtn);
 
-            String type = (String) row.get("type");
-            String title = (String) row.get("title");
-            String url = (String) row.get("url");
-
-            mediaType.setText(type);
-            if (ROW_TYPE_KEY.equals(type)) {
-                playBtn.setVisibility(View.GONE);
-                // KID:KEY rows have no downloadable media URL.
-                downloadBtn.setVisibility(View.GONE);
+            final MediaItem[] defaultItem = {pickDefaultVersion(versions, sniffer)};
+            mediaType.setText(defaultItem[0].type);
+            mediaTitle.setText(mediaName(defaultItem[0].url));
+            mediaUrl.setText(shortUrl(defaultItem[0].url));
+            boolean hasClearKey = false;
+            for (MediaItem v : versions) {
+                hasClearKey |= v.hasClearKey();
             }
-            mediaTitle.setText(title);
-            mediaUrl.setText(shortUrl(url));
+            drmIndicator.setVisibility(hasClearKey ? View.VISIBLE : View.GONE);
 
-            boolean hasClearKey = Boolean.TRUE.equals(row.get("hasClearKey"));
-            if (hasClearKey) {
-                drmIndicator.setVisibility(View.VISIBLE);
-            } else {
-                drmIndicator.setVisibility(View.GONE);
+            final MediaDownloadRow downloadRow = new MediaDownloadRow(
+                    defaultItem[0].url, downloadBtn, mediaUrl,
+                    mediaUrl.getText().toString());
+            Runnable refreshMeta = () -> {
+                defaultItem[0] = pickDefaultVersion(versions, sniffer);
+                mediaType.setText(defaultItem[0].type);
+                mediaMeta.setText(groupMetaLine(versions, sniffer));
+                mediaMeta.setVisibility(View.VISIBLE);
+            };
+            refreshMeta.run();
+            for (MediaItem version : versions) {
+                sniffer.requestMeta(version, meta -> {
+                    if (sheetOpen[0]) {
+                        refreshMeta.run();
+                    }
+                });
             }
 
-            final String rowUrl = url;
-            final Object mediaObj = row.get("media");
+            // Reflect a download already running for any version when reopening.
+            for (MediaItem version : versions) {
+                FastDownloadManager.Task active = findActiveMediaTask(version.url);
+                if (active != null) {
+                    downloadRow.itemUrl = version.url;
+                    downloadRow.taskId = active.id;
+                    mediaDownloadRows.put(version.url, downloadRow);
+                    applyMediaTaskState(downloadRow, active);
+                    break;
+                }
+            }
 
-            if (mediaObj instanceof MediaItem) {
-                final MediaItem media = (MediaItem) mediaObj;
-                final MediaDownloadRow downloadRow = new MediaDownloadRow(
-                        media.url, downloadBtn, mediaUrl, mediaUrl.getText().toString());
-                downloadBtn.setOnClickListener(v -> {
-                    mediaDownloadRows.put(media.url, downloadRow);
+            downloadBtn.setOnClickListener(v -> {
+                java.util.function.Consumer<MediaItem> start = chosen -> {
+                    downloadRow.itemUrl = chosen.url;
+                    downloadRow.taskId = null;
+                    downloadRow.terminalShown = false;
+                    mediaDownloadRows.put(chosen.url, downloadRow);
                     if (host.permissionManager.needsLegacyStoragePermission()) {
-                        pendingMediaDownload = media;
+                        pendingMediaDownload = chosen;
                         host.permissionManager.requestLegacyStoragePermission();
                         return;
                     }
-                    startMediaDownload(media, downloadRow);
-                });
-                // Reflect a download already running for host URL when the dialog reopens.
-                FastDownloadManager.Task active = findActiveMediaTask(media.url);
-                if (active != null) {
-                    downloadRow.taskId = active.id;
-                    mediaDownloadRows.put(media.url, downloadRow);
-                    applyMediaTaskState(downloadRow, active);
-                }
-            }
-
-            itemView.setOnClickListener(v -> {
-                if (ROW_TYPE_KEY.equals(row.get("type"))) {
-                    host.copyToClipboard(rowUrl);
-                } else if (mediaObj instanceof MediaItem) {
-                    playMedia((MediaItem) mediaObj, dialog);
+                    startMediaDownload(chosen, downloadRow);
+                };
+                if (versions.size() > 1) {
+                    showVersionChooser(versions, sniffer, start);
+                } else {
+                    start.accept(defaultItem[0]);
                 }
             });
-
-            playBtn.setOnClickListener(v -> {
-                if (mediaObj instanceof MediaItem) {
-                    playMedia((MediaItem) mediaObj, dialog);
-                } else if (ROW_TYPE_KEY.equals(row.get("type"))) {
-                    host.copyToClipboard(rowUrl);
-                }
-            });
-
+            playBtn.setOnClickListener(v -> playMedia(defaultItem[0], dialog));
             copyBtn.setOnClickListener(v -> {
-                host.copyToClipboard(rowUrl);
+                if (versions.size() > 1) {
+                    showVersionChooser(versions, sniffer,
+                            chosen -> host.copyToClipboard(chosen.url));
+                } else {
+                    host.copyToClipboard(defaultItem[0].url);
+                }
             });
-
+            itemView.setOnClickListener(v -> playMedia(defaultItem[0], dialog));
             itemView.setOnLongClickListener(v -> {
-                host.copyToClipboard(rowUrl);
+                if (versions.size() > 1) {
+                    showVersionChooser(versions, sniffer,
+                            chosen -> host.copyToClipboard(chosen.url));
+                } else {
+                    host.copyToClipboard(defaultItem[0].url);
+                }
                 return true;
             });
-
             mediaList.addView(itemView);
         }
 
         dialog.setContentView(content);
         dialog.show();
+    }
+
+    /** Master playlist first (player adapts), else the highest known quality. */
+    @NonNull
+    static MediaItem pickDefaultVersion(@NonNull List<MediaItem> versions,
+                                        @NonNull MediaSniffer sniffer) {
+        MediaItem best = versions.get(0);
+        int bestScore = -1;
+        for (MediaItem item : versions) {
+            int score = qualityRank(sniffer.cachedMeta(item));
+            String path = item.url.toLowerCase(Locale.ROOT);
+            boolean master = (MediaItem.TYPE_HLS.equals(item.type)
+                    || MediaItem.TYPE_DASH.equals(item.type))
+                    && (path.contains("master") || path.contains("playlist")
+                    || path.contains("manifest")
+                    || sniffer.cachedMeta(item).variantCount > 1);
+            if (master) {
+                score += 100000;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = item;
+            }
+        }
+        return best;
+    }
+
+    static int qualityRank(@NonNull MediaMeta meta) {
+        int rank = 0;
+        if (meta.quality != null) {
+            String q = meta.quality.toLowerCase(Locale.ROOT);
+            if (q.contains("8k")) {
+                rank = 4320;
+            } else if (q.contains("4k")) {
+                rank = 2160;
+            } else {
+                java.util.regex.Matcher m =
+                        java.util.regex.Pattern.compile("(\\d{3,4})p").matcher(q);
+                if (m.find()) {
+                    rank = Integer.parseInt(m.group(1));
+                }
+            }
+        }
+        return rank * 1000 + (int) Math.min(999, meta.bitrateBps / 100000);
+    }
+
+    @NonNull
+    String groupMetaLine(@NonNull List<MediaItem> versions,
+                         @NonNull MediaSniffer sniffer) {
+        if (versions.size() == 1) {
+            return sniffer.cachedMeta(versions.get(0)).displayLine();
+        }
+        List<MediaItem> sorted = sortedVersions(versions, sniffer);
+        List<String> parts = new ArrayList<>();
+        java.util.Set<String> seenQuality = new java.util.LinkedHashSet<>();
+        java.util.Set<String> formats = new java.util.LinkedHashSet<>();
+        for (MediaItem item : sorted) {
+            MediaMeta meta = sniffer.cachedMeta(item);
+            if (meta.quality != null) {
+                seenQuality.add(meta.quality);
+            }
+            formats.add(meta.format);
+        }
+        parts.addAll(seenQuality);
+        if (parts.isEmpty()) {
+            parts.add(host.getString(R.string.media_versions, versions.size()));
+        }
+        parts.addAll(formats);
+        MediaMeta defaultMeta = sniffer.cachedMeta(pickDefaultVersion(versions, sniffer));
+        if (defaultMeta.sizeBytes > 0) {
+            parts.add((defaultMeta.sizeEstimated ? "~" : "")
+                    + MediaMeta.formatSize(defaultMeta.sizeBytes));
+        }
+        return String.join(" \u00B7 ", parts);
+    }
+
+    @NonNull
+    static List<MediaItem> sortedVersions(@NonNull List<MediaItem> versions,
+                                          @NonNull MediaSniffer sniffer) {
+        List<MediaItem> sorted = new ArrayList<>(versions);
+        sorted.sort((a, b) -> Integer.compare(
+                qualityRank(sniffer.cachedMeta(b)),
+                qualityRank(sniffer.cachedMeta(a))));
+        return sorted;
+    }
+
+    /** Lets the user pick which quality version Download/Copy acts on. */
+    void showVersionChooser(@NonNull List<MediaItem> versions,
+                            @NonNull MediaSniffer sniffer,
+                            @NonNull java.util.function.Consumer<MediaItem> action) {
+        List<MediaItem> sorted = sortedVersions(versions, sniffer);
+        String[] labels = new String[sorted.size()];
+        for (int i = 0; i < sorted.size(); i++) {
+            MediaItem item = sorted.get(i);
+            labels[i] = sniffer.cachedMeta(item).displayLine()
+                    + " \u00B7 " + mediaName(item.url);
+        }
+        new com.google.android.material.dialog.MaterialAlertDialogBuilder(host)
+                .setTitle(R.string.media_choose_quality)
+                .setItems(labels, (d, which) -> action.accept(sorted.get(which)))
+                .show();
     }
 
     @Nullable
@@ -1753,7 +1915,9 @@ final class BrowserController {
             android.util.Log.e("MTBrowser", "Media download failed to start", e);
         }
         if (task != null) {
-            Toast.makeText(host, host.getString(R.string.download_started, task.fileName),
+            Toast.makeText(host, task.isWaitingForWifi()
+                            ? host.getString(R.string.download_waiting_for_wifi)
+                            : host.getString(R.string.download_started, task.fileName),
                     Toast.LENGTH_SHORT).show();
             MediaDownloadRow target = row != null ? row : mediaDownloadRows.get(item.url);
             if (target != null) {
@@ -1775,6 +1939,9 @@ final class BrowserController {
         try {
             DownloadManager.Request request =
                     new DownloadManager.Request(Uri.parse(item.url));
+            if (FastDownloadManager.get(host).isWifiOnly()) {
+                request.setAllowedNetworkTypes(DownloadManager.Request.NETWORK_WIFI);
+            }
             request.setMimeType(mimeType);
             request.setTitle(fileName);
             request.setDescription(host.extractDomain(item.url));
@@ -1840,9 +2007,13 @@ final class BrowserController {
             row.button.setEnabled(true);
             row.button.setAlpha(1f);
             int percent = task.getProgressPercent();
-            row.urlView.setText(percent >= 0
-                    ? host.getString(R.string.download_paused_progress, percent)
-                    : host.getString(R.string.download_paused));
+            if (task.isWaitingForWifi()) {
+                row.urlView.setText(host.getString(R.string.download_waiting_for_wifi));
+            } else {
+                row.urlView.setText(percent >= 0
+                        ? host.getString(R.string.download_paused_progress, percent)
+                        : host.getString(R.string.download_paused));
+            }
             return;
         }
         if (task.isRunningOrQueued()) {

@@ -120,7 +120,7 @@ final class MenuController {
             Tab tab = host.getActiveTab();
             if (tab != null && tab.sniffer != null) {
                 tab.sniffer.setEnabled(!tab.sniffer.isEnabled());
-                host.updateMediaButton(tab.sniffer.size());
+                host.updateMediaButton(tab.sniffer.groupedSize());
             }
             dialog.dismiss();
         }));
@@ -404,6 +404,7 @@ final class MenuController {
                     ? R.string.shield_enable_site : R.string.disable_adblock_site));
             actions.add(() -> {
                 host.adBlocker.toggleSiteAllowed(site);
+                host.browserController.updateShieldIcon();
                 host.webView.reload();
             });
             if (!allowed) {

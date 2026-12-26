@@ -136,6 +136,7 @@ final class WebViewFactory {
                     // every subresource request on host page.
                     tab.pageHost = host.extractDomain(request.getUrl().toString());
                     tab.clearBlocked();
+                    host.browserController.notifyBlockedCountChanged();
                     if (tab.sniffer != null) {
                         // New top-level navigation: reset here, in request order, so the new
                         // page's early requests can never be wiped by a late onPageStarted.
@@ -149,6 +150,7 @@ final class WebViewFactory {
                 if (replaced != null) {
                     if (tab != null) {
                         tab.logBlocked(request.getUrl().toString());
+                        host.browserController.notifyBlockedCountChanged();
                     }
                     return replaced;
                 }
@@ -314,7 +316,7 @@ final class WebViewFactory {
                 if (index == host.activeTabIndex) {
                     host.webView = newWebView;
                     host.mediaSniffer = tab.sniffer;
-                    host.updateMediaButton(tab.sniffer == null ? 0 : tab.sniffer.size());
+                    host.updateMediaButton(tab.sniffer == null ? 0 : tab.sniffer.groupedSize());
                     host.browserController.applyStartScreen(tab);
                 }
 
@@ -711,6 +713,7 @@ final class WebViewFactory {
             return false;
         }
         opener.blocked.incrementAndGet();
+        host.browserController.notifyBlockedCountChanged();
         host.runOnUiThread(() -> {
             if (!host.tabs.contains(tab)) {
                 return;

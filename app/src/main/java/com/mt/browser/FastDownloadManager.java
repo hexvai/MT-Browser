@@ -4,6 +4,9 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -33,11 +36,13 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -83,6 +88,14 @@ public final class FastDownloadManager {
     private static final String PREFS = "fast_download_prefs";
     private static final String KEY_TASKS = "tasks";
     private static final String KEY_CONNECTIONS = "connections";
+    private static final String KEY_WIFI_ONLY = "wifi_only";
+    /**
+     * Ids of tasks paused only because Wi-Fi-only is on and the current network
+     * is metered. Kept in prefs (not the task table) so the pause reason
+     * survives process death without a schema change; a paused task whose id is
+     * absent here was paused by the user and must never auto-resume.
+     */
+    private static final String KEY_WIFI_WAITING_IDS = "wifi_waiting_ids";
     private static final String BROWSER_PREFS = "browser_settings";
     private static final String KEY_DNT = "dnt";
     private static final String WORK_ROOT = "fastdl_work";
@@ -93,6 +106,13 @@ public final class FastDownloadManager {
     public static final int STATUS_COMPLETED = 3;
     public static final int STATUS_FAILED = 4;
     public static final int STATUS_CANCELED = 5;
+
+    /** Why a task is {@link #STATUS_PAUSED}. */
+    public static final int PAUSE_NONE = 0;
+    /** Paused by the user (per-task or pause all); never auto-resumes. */
+    public static final int PAUSE_USER = 1;
+    /** Held by Wi-Fi-only on a metered network; auto-resumes on unmetered Wi-Fi. */
+    public static final int PAUSE_WIFI = 2;
 
     /** User-facing task error values that the downloads screen translates. */
     public static final String ERROR_INTERRUPTED = "Interrupted";
@@ -133,6 +153,8 @@ public final class FastDownloadManager {
         public volatile int connections = 8;
         public volatile boolean cancelRequested;
         public volatile boolean pauseRequested;
+        /** One of the {@code PAUSE_*} constants; meaningful while paused. */
+        public volatile int pauseReason = PAUSE_NONE;
         /** Final URL after probe redirects; parts are fetched from here. */
         public volatile String finalUrl;
         public volatile String etag;
@@ -202,6 +224,11 @@ public final class FastDownloadManager {
             return status == STATUS_PAUSED;
         }
 
+        /** True when Wi-Fi-only is holding this task for an unmetered network. */
+        public boolean isWaitingForWifi() {
+            return status == STATUS_PAUSED && pauseReason == PAUSE_WIFI;
+        }
+
         /** Adds (or subtracts) counted bytes without ever going below zero. */
         void adjustDownloaded(long delta) {
             while (true) {
@@ -238,6 +265,7 @@ public final class FastDownloadManager {
                 o.put("partsCount", partsCount);
                 o.put("keepFileName", keepFileName);
                 o.put("cookieFallback", allowGlobalCookieFallback);
+                o.put("pauseReason", pauseReason);
             } catch (Exception ignored) {
             }
             return o;
@@ -277,6 +305,8 @@ public final class FastDownloadManager {
             } else if (restoredStatus == STATUS_PAUSED) {
                 t.status = STATUS_PAUSED;
                 t.speedBps = 0;
+                int reason = o.optInt("pauseReason", PAUSE_USER);
+                t.pauseReason = reason == PAUSE_WIFI ? PAUSE_WIFI : PAUSE_USER;
             } else {
                 t.status = restoredStatus;
             }
@@ -306,6 +336,10 @@ public final class FastDownloadManager {
             16, 16, 30L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(128),
             new ThreadPoolExecutor.AbortPolicy());
     private volatile long lastServiceEnsureAt = 0;
+    private volatile boolean wifiOnly;
+    private final Object wifiWaitingLock = new Object();
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private final Runnable networkEvaluateRunnable = this::evaluateNetworkForWifiOnly;
     private final ScheduledExecutorService monitorPool =
             Executors.newSingleThreadScheduledExecutor();
 
@@ -337,13 +371,16 @@ public final class FastDownloadManager {
     private FastDownloadManager(@NonNull Context context) {
         appContext = context.getApplicationContext();
         prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        wifiOnly = prefs.getBoolean(KEY_WIFI_ONLY, false);
         store = new DownloadStore(appContext);
         loadTasks();
+        applyPersistedWifiWaiting();
         reconcileWorkState();
         cleanupStaleWorkDirs();
         // Publish the singleton first, then re-schedule queued/running tasks that
-        // survived a process restart (paused tasks stay paused, failed tasks keep
-        // their part files for Retry).
+        // survived a process restart (user-paused tasks stay paused, failed tasks
+        // keep their part files for Retry, Wi-Fi-held tasks follow Wi-Fi-only).
+        registerNetworkCallback();
         mainHandler.post(this::resumeRecoveredTasks);
     }
 
@@ -373,6 +410,205 @@ public final class FastDownloadManager {
     public void setConnections(int connections) {
         prefs.edit().putInt(KEY_CONNECTIONS, Math.max(1, Math.min(16, connections))).apply();
         notifyChanged();
+    }
+
+    // ------------------------------------------------------------------
+    // Wi-Fi-only
+    // ------------------------------------------------------------------
+
+    public boolean isWifiOnly() {
+        return wifiOnly;
+    }
+
+    /**
+     * Turns Wi-Fi-only on or off (persisted, default off). Turning it on while
+     * on a metered network immediately holds every queued/running download as
+     * waiting-for-Wi-Fi; turning it off resumes exactly those held downloads
+     * (user-paused downloads stay paused either way).
+     *
+     * @return downloads held (turning on) or resumed (turning off)
+     */
+    public int setWifiOnly(boolean enabled) {
+        wifiOnly = enabled;
+        prefs.edit().putBoolean(KEY_WIFI_ONLY, enabled).apply();
+        int affected;
+        if (enabled) {
+            affected = shouldWaitForWifi() ? pauseActiveInternal(PAUSE_WIFI) : 0;
+        } else {
+            affected = resumeWifiWaiting();
+        }
+        notifyChanged();
+        return affected;
+    }
+
+    /**
+     * True when the current network may be used under Wi-Fi-only: unmetered
+     * Wi-Fi, ethernet or VPN (a metered hotspot reports metered and is held).
+     * No network at all is not allowed, so downloads wait instead of failing.
+     */
+    public boolean isWifiOnlySatisfied() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return true; // cannot tell: never brick downloads on a lookup failure
+            }
+            Network network = cm.getActiveNetwork();
+            if (network == null) {
+                return false;
+            }
+            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            if (caps == null
+                    || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
+                return false;
+            }
+            return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+        } catch (Exception e) {
+            Log.w(TAG, "Could not read network state", e);
+            return true;
+        }
+    }
+
+    /** True when Wi-Fi-only currently forbids starting/resuming a download. */
+    public boolean shouldWaitForWifi() {
+        return wifiOnly && !isWifiOnlySatisfied();
+    }
+
+    public boolean isWaitingForWifi(@Nullable String id) {
+        Task task = getTask(id);
+        return task != null && task.isWaitingForWifi();
+    }
+
+    public int getWaitingForWifiCount() {
+        int count = 0;
+        for (Task task : getTasks()) {
+            if (task.isWaitingForWifi()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * One manager-level default-network callback for the singleton's lifetime.
+     * Events are debounced on the main handler so a Wi-Fi/mobile handover does
+     * not thrash pause/resume; evaluation itself is idempotent.
+     */
+    private void registerNetworkCallback() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null || networkCallback != null) {
+                return;
+            }
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(@NonNull Network network) {
+                    scheduleNetworkEvaluate();
+                }
+
+                @Override
+                public void onLost(@NonNull Network network) {
+                    scheduleNetworkEvaluate();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(@NonNull Network network,
+                                                  @NonNull NetworkCapabilities caps) {
+                    scheduleNetworkEvaluate();
+                }
+            };
+            cm.registerDefaultNetworkCallback(networkCallback);
+        } catch (Exception e) {
+            networkCallback = null;
+            Log.w(TAG, "Could not watch network changes", e);
+        }
+    }
+
+    private void scheduleNetworkEvaluate() {
+        if (!wifiOnly) {
+            return;
+        }
+        mainHandler.removeCallbacks(networkEvaluateRunnable);
+        mainHandler.postDelayed(networkEvaluateRunnable, 500);
+    }
+
+    /** Holds active downloads on metered networks; resumes held ones on Wi-Fi. */
+    private void evaluateNetworkForWifiOnly() {
+        if (!wifiOnly) {
+            return;
+        }
+        if (isWifiOnlySatisfied()) {
+            resumeWifiWaiting();
+        } else {
+            pauseActiveInternal(PAUSE_WIFI);
+        }
+    }
+
+    /** Resumes only Wi-Fi-held downloads; user-paused ones are untouched. */
+    private int resumeWifiWaiting() {
+        List<String> ids = new ArrayList<>();
+        for (Task task : getTasks()) {
+            if (task.isWaitingForWifi()) {
+                ids.add(task.id);
+            }
+        }
+        int resumed = 0;
+        for (String id : ids) {
+            if (resume(id)) {
+                resumed++;
+            }
+        }
+        return resumed;
+    }
+
+    /** Restores pause reasons from the persisted waiting set after a restart. */
+    private void applyPersistedWifiWaiting() {
+        Set<String> waiting = readWifiWaitingIds();
+        Set<String> kept = new HashSet<>();
+        for (Task task : getTasks()) {
+            synchronized (task) {
+                if (task.status == STATUS_PAUSED && waiting.contains(task.id)) {
+                    task.pauseReason = PAUSE_WIFI;
+                    kept.add(task.id);
+                } else if (task.status == STATUS_PAUSED) {
+                    task.pauseReason = PAUSE_USER;
+                }
+            }
+        }
+        if (!kept.equals(waiting)) {
+            writeWifiWaitingIds(kept);
+        }
+    }
+
+    @NonNull
+    private Set<String> readWifiWaitingIds() {
+        synchronized (wifiWaitingLock) {
+            Set<String> stored = prefs.getStringSet(KEY_WIFI_WAITING_IDS, null);
+            return stored == null ? new HashSet<>() : new HashSet<>(stored);
+        }
+    }
+
+    private void writeWifiWaitingIds(@NonNull Set<String> ids) {
+        synchronized (wifiWaitingLock) {
+            // commit(): the reason must be durable before a process death can
+            // turn a Wi-Fi-held download into an auto-resuming one, or the reverse.
+            prefs.edit().putStringSet(KEY_WIFI_WAITING_IDS, new HashSet<>(ids)).commit();
+        }
+    }
+
+    /** Adds/removes one id in the persisted waiting set, writing only on change. */
+    private void setWifiWaitingPersisted(@NonNull String id, boolean waiting) {
+        synchronized (wifiWaitingLock) {
+            Set<String> ids = readWifiWaitingIds();
+            boolean changed = waiting ? ids.add(id) : ids.remove(id);
+            if (changed) {
+                writeWifiWaitingIds(ids);
+            }
+        }
     }
 
     public void addListener(@NonNull Listener listener) {
@@ -556,6 +792,15 @@ public final class FastDownloadManager {
         }
         List<Call> calls;
         synchronized (task) {
+            if (task.status == STATUS_PAUSED && task.pauseReason == PAUSE_WIFI) {
+                // Explicit user pause of a Wi-Fi-held download: it must no
+                // longer auto-resume when Wi-Fi returns.
+                task.pauseReason = PAUSE_USER;
+                saveTask(task);
+                setWifiWaitingPersisted(task.id, false);
+                notifyChanged();
+                return true;
+            }
             if (task.status != STATUS_QUEUED && task.status != STATUS_RUNNING) {
                 return false;
             }
@@ -563,6 +808,7 @@ public final class FastDownloadManager {
             task.pauseRequested = true;
             task.cancelRequested = false;
             task.status = STATUS_PAUSED;
+            task.pauseReason = PAUSE_USER;
             task.error = null;
             task.speedBps = 0;
             saveTask(task);
@@ -573,7 +819,13 @@ public final class FastDownloadManager {
         return true;
     }
 
-    /** Resumes a paused download from the partial data kept on disk. */
+    /**
+     * Resumes a paused download from the partial data kept on disk.
+     *
+     * @return true when the download actually queued; false when Wi-Fi-only is
+     *         holding it (it stays paused as waiting-for-Wi-Fi and resumes by
+     *         itself on an unmetered network) or it was not paused
+     */
     public boolean resume(@Nullable String id) {
         Task task = getTask(id);
         if (task == null) {
@@ -584,8 +836,88 @@ public final class FastDownloadManager {
                 return false;
             }
         }
-        enqueueRun(task);
-        return true;
+        return enqueueRun(task);
+    }
+
+    /**
+     * Pauses every queued/running download as a user pause, and converts any
+     * Wi-Fi-held downloads to user-paused so they do not auto-resume later.
+     * System DownloadManager items are not owned here and are unaffected.
+     *
+     * @return how many queued/running downloads were paused
+     */
+    public int pauseAll() {
+        return pauseActiveInternal(PAUSE_USER);
+    }
+
+    /**
+     * Resumes every paused download. Under Wi-Fi-only on a metered network
+     * nothing starts: the downloads become waiting-for-Wi-Fi instead.
+     *
+     * @return how many downloads actually queued
+     */
+    public int resumeAll() {
+        List<String> ids = new ArrayList<>();
+        for (Task task : getTasks()) {
+            if (task.status == STATUS_PAUSED) {
+                ids.add(task.id);
+            }
+        }
+        int resumed = 0;
+        for (String id : ids) {
+            if (resume(id)) {
+                resumed++;
+            }
+        }
+        return resumed;
+    }
+
+    /**
+     * Pauses all queued/running downloads with one persist/notify. With
+     * {@link #PAUSE_USER} it also converts Wi-Fi-held downloads to user-paused;
+     * with {@link #PAUSE_WIFI} user-paused downloads are left exactly as they are.
+     */
+    private int pauseActiveInternal(int reason) {
+        List<Call> calls = new ArrayList<>();
+        Set<String> waitingIds = readWifiWaitingIds();
+        boolean waitingChanged = false;
+        int paused = 0;
+        boolean changed = false;
+        for (Task task : getTasks()) {
+            synchronized (task) {
+                if (task.isRunningOrQueued()) {
+                    task.runToken++;
+                    task.pauseRequested = true;
+                    task.cancelRequested = false;
+                    task.status = STATUS_PAUSED;
+                    task.pauseReason = reason;
+                    task.error = null;
+                    task.speedBps = 0;
+                    saveTask(task);
+                    calls.addAll(task.calls);
+                    paused++;
+                    changed = true;
+                    if (reason == PAUSE_WIFI) {
+                        waitingChanged |= waitingIds.add(task.id);
+                    } else {
+                        waitingChanged |= waitingIds.remove(task.id);
+                    }
+                } else if (reason == PAUSE_USER && task.isWaitingForWifi()) {
+                    task.pauseReason = PAUSE_USER;
+                    saveTask(task);
+                    waitingChanged |= waitingIds.remove(task.id);
+                    changed = true;
+                }
+            }
+        }
+        if (waitingChanged) {
+            writeWifiWaitingIds(waitingIds);
+        }
+        cancelCalls(calls);
+        if (changed) {
+            notifyChanged();
+        }
+        return paused;
     }
 
     public void cancel(@Nullable String id) {
@@ -602,12 +934,14 @@ public final class FastDownloadManager {
             task.cancelRequested = true;
             task.pauseRequested = false;
             task.status = STATUS_CANCELED;
+            task.pauseReason = PAUSE_NONE;
             task.error = ERROR_CANCELED;
             task.speedBps = 0;
             task.partsCount = 0;
             saveTask(task);
             calls = new ArrayList<>(task.calls);
         }
+        setWifiWaitingPersisted(task.id, false);
         cancelCalls(calls);
         // Safe even while a worker is unwinding: the worker sees the bumped token,
         // stops touching state, and its finally block cleans the directory again.
@@ -626,6 +960,7 @@ public final class FastDownloadManager {
                     task.cancelRequested = true;
                     task.pauseRequested = false;
                     task.status = STATUS_CANCELED;
+                    task.pauseReason = PAUSE_NONE;
                     task.error = ERROR_CANCELED;
                     task.speedBps = 0;
                     task.partsCount = 0;
@@ -633,6 +968,16 @@ public final class FastDownloadManager {
                     active.add(task);
                     calls.addAll(task.calls);
                 }
+            }
+        }
+        if (!active.isEmpty()) {
+            Set<String> waitingIds = readWifiWaitingIds();
+            boolean waitingChanged = false;
+            for (Task task : active) {
+                waitingChanged |= waitingIds.remove(task.id);
+            }
+            if (waitingChanged) {
+                writeWifiWaitingIds(waitingIds);
             }
         }
         cancelCalls(calls);
@@ -661,6 +1006,7 @@ public final class FastDownloadManager {
         synchronized (tasks) {
             tasks.remove(id);
         }
+        setWifiWaitingPersisted(id, false);
         deleteWorkDir(task);
         deleteTask(id);
         notifyChanged();
@@ -701,6 +1047,16 @@ public final class FastDownloadManager {
                 removed.add(task);
             }
         }
+        if (!removed.isEmpty()) {
+            Set<String> waitingIds = readWifiWaitingIds();
+            boolean waitingChanged = false;
+            for (Task task : removed) {
+                waitingChanged |= waitingIds.remove(task.id);
+            }
+            if (waitingChanged) {
+                writeWifiWaitingIds(waitingIds);
+            }
+        }
         for (Task task : removed) {
             deleteWorkDir(task);
             deleteTask(task.id);
@@ -709,6 +1065,18 @@ public final class FastDownloadManager {
     }
 
     public void shutdown() {
+        mainHandler.removeCallbacks(networkEvaluateRunnable);
+        if (networkCallback != null) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager)
+                        appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    cm.unregisterNetworkCallback(networkCallback);
+                }
+            } catch (Exception ignored) {
+            }
+            networkCallback = null;
+        }
         for (Task task : getTasks()) {
             if (task.isActive()) {
                 cancel(task.id);
@@ -728,12 +1096,32 @@ public final class FastDownloadManager {
      * and schedules a worker. The worker waits for a still-unwinding previous run
      * of the same task before touching the part files.
      */
-    private void enqueueRun(@NonNull Task task) {
+    /**
+     * @return true when a worker was scheduled; false when Wi-Fi-only held the
+     *         task as waiting-for-Wi-Fi instead of starting it on a metered network
+     */
+    private boolean enqueueRun(@NonNull Task task) {
+        if (shouldWaitForWifi()) {
+            synchronized (task) {
+                task.runToken++;
+                task.pauseRequested = true;
+                task.cancelRequested = false;
+                task.status = STATUS_PAUSED;
+                task.pauseReason = PAUSE_WIFI;
+                task.error = null;
+                task.speedBps = 0;
+                saveTask(task);
+            }
+            setWifiWaitingPersisted(task.id, true);
+            notifyChanged();
+            return false;
+        }
         final int token;
         synchronized (task) {
             task.cancelRequested = false;
             task.pauseRequested = false;
             task.status = STATUS_QUEUED;
+            task.pauseReason = PAUSE_NONE;
             task.error = null;
             task.speedBps = 0;
             task.finishedAt = 0;
@@ -742,6 +1130,7 @@ public final class FastDownloadManager {
             // Retry/Resume still auto-resumes instead of reverting to FAILED/PAUSED.
             saveTask(task);
         }
+        setWifiWaitingPersisted(task.id, false);
         ensureService();
         notifyChanged();
         try {
@@ -749,6 +1138,7 @@ public final class FastDownloadManager {
         } catch (RejectedExecutionException e) {
             fail(task, "Too many downloads");
         }
+        return true;
     }
 
     /** Serializes a new run behind a still-unwinding paused/canceled worker. */
@@ -779,16 +1169,33 @@ public final class FastDownloadManager {
     }
 
     private void runTask(@NonNull Task task, int token) {
+        boolean heldForWifi = false;
         synchronized (task) {
             if (task.runToken != token || task.status != STATUS_QUEUED
                     || task.cancelRequested) {
                 return;
             }
+            if (shouldWaitForWifi()) {
+                // Network turned metered between enqueue and start (the
+                // callback evaluation is debounced): hold instead of running.
+                task.pauseRequested = true;
+                task.status = STATUS_PAUSED;
+                task.pauseReason = PAUSE_WIFI;
+                task.speedBps = 0;
+                saveTask(task);
+                heldForWifi = true;
+            } else {
             task.status = STATUS_RUNNING;
             task.speedBps = 0;
             task.error = null;
             task.workerRunning = true;
             saveTask(task);
+            }
+        }
+        if (heldForWifi) {
+            setWifiWaitingPersisted(task.id, true);
+            notifyChanged();
+            return;
         }
         ensureService();
         notifyChanged();
@@ -984,6 +1391,7 @@ public final class FastDownloadManager {
                 if (!abandoned) {
                     task.fileUri = saved.toString();
                     task.status = STATUS_COMPLETED;
+                    task.pauseReason = PAUSE_NONE;
                     task.finishedAt = System.currentTimeMillis();
                     task.speedBps = 0;
                     if (task.totalBytes > 0) {
@@ -1001,6 +1409,7 @@ public final class FastDownloadManager {
         } catch (Exception e) {
             synchronized (task) {
                 if (task.runToken == token && task.status != STATUS_COMPLETED) {
+                    task.pauseReason = PAUSE_NONE;
                     if (task.cancelRequested) {
                         task.status = STATUS_CANCELED;
                         task.error = ERROR_CANCELED;
@@ -1042,9 +1451,11 @@ public final class FastDownloadManager {
                 return;
             }
             task.status = STATUS_FAILED;
+            task.pauseReason = PAUSE_NONE;
             task.error = message;
             task.speedBps = 0;
         }
+        setWifiWaitingPersisted(task.id, false);
         saveTask(task);
         notifyChanged();
     }
@@ -1825,17 +2236,25 @@ public final class FastDownloadManager {
     }
 
     /**
-     * Re-schedules downloads that were queued/running when the process died. Paused
-     * tasks stay paused (with their partial bytes) until the user taps Resume.
+     * Re-schedules downloads that were queued/running when the process died, plus
+     * Wi-Fi-held downloads when the network now allows them. User-paused tasks stay
+     * paused (with their partial bytes) until the user taps Resume.
      */
     private void resumeRecoveredTasks() {
         List<Task> recovered = new ArrayList<>();
         for (Task task : getTasks()) {
             if (task.status == STATUS_QUEUED) {
                 recovered.add(task);
+            } else if (task.isWaitingForWifi() && !shouldWaitForWifi()) {
+                // Held for Wi-Fi before the process died, but an unmetered
+                // network (or Wi-Fi-only off) is available now. User-paused
+                // tasks are never recovered here.
+                recovered.add(task);
             }
         }
         for (Task task : recovered) {
+            // enqueueRun re-checks Wi-Fi-only, so a queued task recovered on a
+            // metered network becomes waiting-for-Wi-Fi instead of running.
             enqueueRun(task);
         }
     }

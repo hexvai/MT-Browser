@@ -4,7 +4,10 @@
     android:id="@+id/downloadCard"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_margin="8dp"
+    android:layout_marginStart="8dp"
+    android:layout_marginTop="4dp"
+    android:layout_marginEnd="8dp"
+    android:layout_marginBottom="4dp"
     android:clickable="true"
     android:focusable="true"
     app:cardBackgroundColor="?attr/colorSurfaceContainer"
@@ -18,21 +21,13 @@
         android:orientation="horizontal"
         android:padding="16dp">
 
-        <!-- File-type icon -->
-        <FrameLayout
-            android:layout_width="40dp"
-            android:layout_height="40dp"
-            android:background="@drawable/bg_download_icon">
-
-            <ImageView
-                android:id="@+id/downloadIcon"
-                android:layout_width="20dp"
-                android:layout_height="20dp"
-                android:layout_gravity="center"
-                android:contentDescription="@null"
-                android:src="@drawable/ic_download"
-                app:tint="@color/mt_primary" />
-        </FrameLayout>
+        <ImageView
+            android:id="@+id/downloadIcon"
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:contentDescription="@null"
+            android:src="@drawable/ic_download"
+            app:tint="@color/mt_primary" />
 
         <LinearLayout
             android:layout_width="0dp"
@@ -51,68 +46,27 @@
                 android:textSize="14sp"
                 android:textStyle="bold" />
 
+            <!-- One meta line: size, status/progress, speed while running -->
             <TextView
-                android:id="@+id/downloadMime"
+                android:id="@+id/downloadMeta"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
+                android:layout_marginTop="3dp"
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="12sp" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:id="@+id/downloadSize"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:textColor="?attr/colorOnSurfaceVariant"
-                    android:textSize="12sp" />
-
-                <TextView
-                    android:id="@+id/downloadSpeedSep"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="4dp"
-                    android:layout_marginEnd="4dp"
-                    android:text="•"
-                    android:textColor="?attr/colorOnSurfaceVariant"
-                    android:textSize="12sp" />
-
-                <TextView
-                    android:id="@+id/downloadSpeed"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:textColor="@color/mt_secondary"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
 
             <ProgressBar
                 android:id="@+id/downloadProgress"
                 style="?android:attr/progressBarStyleHorizontal"
                 android:layout_width="match_parent"
                 android:layout_height="4dp"
-                android:layout_marginTop="6dp"
+                android:layout_marginTop="8dp"
                 android:max="100"
                 android:progress="0"
                 android:progressTint="@color/mt_primary"
                 android:visibility="gone" />
-
-            <TextView
-                android:id="@+id/downloadStatus"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:textColor="?attr/colorPrimary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
         </LinearLayout>
 
         <LinearLayout
@@ -125,7 +79,7 @@
             <TextView
                 android:id="@+id/downloadSecondaryAction"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
+                android:layout_height="48dp"
                 android:layout_marginBottom="4dp"
                 android:background="@drawable/bg_download_action"
                 android:clickable="true"
@@ -151,7 +105,7 @@
                 android:minWidth="64dp"
                 android:paddingStart="10dp"
                 android:paddingEnd="10dp"
-                android:text="@string/open"
+                android:text="@string/download_open"
                 android:textColor="?attr/colorOnPrimaryContainer"
                 android:textSize="12sp"
                 android:textStyle="bold" />

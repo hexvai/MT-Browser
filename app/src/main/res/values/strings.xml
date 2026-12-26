@@ -42,6 +42,8 @@
     <string name="new_tab">New tab</string>
     <string name="close_tab">Close tab</string>
     <string name="tab_limit">Tab limit reached</string>
+    <string name="tab_closed">Tab closed</string>
+    <string name="undo">Undo</string>
     <string name="tab_overview_more">Tab options</string>
     <string name="tab_overview_close_all">Close all tabs</string>
     <string name="tab_close_all_title">Close all tabs?</string>
@@ -395,4 +397,44 @@
     <string name="shield_enable_site">Block ads on this site again</string>
     <string name="playback_channel_name">Playback</string>
     <string name="playback_stop">Stop</string>
+    <string name="media_choose_quality">Choose quality</string>
+    <string name="media_versions">%1$d versions</string>
+    <!-- Download manager: pause all / sort / search / Wi-Fi only -->
+    <string name="download_pause_all">Pause all</string>
+    <string name="download_resume_all">Resume all</string>
+    <plurals name="downloads_paused_count">
+        <item quantity="one">Paused %1$d download</item>
+        <item quantity="other">Paused %1$d downloads</item>
+    </plurals>
+    <plurals name="downloads_resumed_count">
+        <item quantity="one">Resumed %1$d download</item>
+        <item quantity="other">Resumed %1$d downloads</item>
+    </plurals>
+    <string name="download_sort">Sort downloads</string>
+    <string name="download_sort_chip">Sort: %1$s</string>
+    <string name="download_sort_newest">Newest first</string>
+    <string name="download_sort_oldest">Oldest first</string>
+    <string name="download_sort_name">Name (A-Z)</string>
+    <string name="download_sort_size_largest">Largest first</string>
+    <string name="download_sort_size_smallest">Smallest first</string>
+    <string name="download_sort_status">Status (active first)</string>
+    <string name="download_sort_newest_short">Newest</string>
+    <string name="download_sort_oldest_short">Oldest</string>
+    <string name="download_sort_name_short">Name</string>
+    <string name="download_sort_size_largest_short">Largest</string>
+    <string name="download_sort_size_smallest_short">Smallest</string>
+    <string name="download_sort_status_short">Status</string>
+    <string name="search_downloads_hint">Search downloads</string>
+    <string name="clear_search">Clear search</string>
+    <string name="no_matching_downloads">No matching downloads</string>
+    <string name="download_waiting_for_wifi">Waiting for Wi-Fi</string>
+    <string name="download_waiting_for_wifi_count">%1$d waiting for Wi-Fi</string>
+    <string name="download_waiting_for_network">Waiting for network</string>
+    <string name="download_waiting_to_retry">Waiting to retry</string>
+    <string name="wifi_only_on_chip">Wi-Fi only: on</string>
+    <string name="wifi_only_off_chip">Wi-Fi only: off</string>
+    <string name="wifi_only_turned_on">Wi-Fi only on</string>
+    <string name="wifi_only_turned_on_waiting">Wi-Fi only on. Downloads will wait for Wi-Fi.</string>
+    <string name="wifi_only_turned_off">Wi-Fi only off</string>
+    <string name="download_resume_waiting_wifi">Waiting for Wi-Fi. Turn off Wi-Fi only to use mobile data.</string>
 </resources>

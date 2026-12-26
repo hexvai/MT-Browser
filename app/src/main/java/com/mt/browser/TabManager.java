@@ -36,6 +36,8 @@ import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.ItemTouchHelper;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.google.android.material.snackbar.Snackbar;
+
 import java.util.ArrayList;
 import java.util.List;
 
@@ -55,6 +57,20 @@ final class TabManager {
     private TabOverviewAdapter tabOverviewAdapter;
     private RecyclerView tabOverviewGrid;
     private TextView tabOverviewCount;
+    private Snackbar undoSnackbar;
+
+    /** In-memory snapshot of a tab closed from the overview, for Undo. Never persisted. */
+    private static final class ClosedTab {
+        int index;
+        String url;
+        String title;
+        boolean incognito;
+        boolean desktopSite;
+        boolean start;
+        boolean wasActive;
+        boolean wasOnlyTab;
+        Bitmap preview;
+    }
 
     TabManager(@NonNull MainActivity host) {
         this.host = host;
@@ -219,12 +235,13 @@ final class TabManager {
 
         Tab tab = host.tabs.get(index);
         host.mediaSniffer = tab.sniffer;
-        host.updateMediaButton(tab.sniffer == null ? 0 : tab.sniffer.size());
+        host.updateMediaButton(tab.sniffer == null ? 0 : tab.sniffer.groupedSize());
         host.urlBar.clearFocus();
         host.urlBar.setText(tab.start || tab.url == null ? "" : tab.url);
         host.browserController.updateGoButton();
         host.updateIncognitoChip();
         host.browserController.applyStartScreen(tab);
+        host.browserController.updateShieldIcon();
     }
 
     /** True when {@code tab} is a popup whose opener tab is still open. */
@@ -633,10 +650,106 @@ final class TabManager {
         if (index < 0 || index >= host.tabs.size()) {
             return;
         }
+        Tab closing = host.tabs.get(index);
+        ClosedTab snapshot = new ClosedTab();
+        snapshot.index = index;
+        snapshot.url = closing.url;
+        snapshot.title = closing.title;
+        snapshot.incognito = closing.incognito;
+        snapshot.desktopSite = closing.desktopSite;
+        snapshot.start = closing.start;
+        snapshot.wasActive = index == host.activeTabIndex;
+        snapshot.wasOnlyTab = host.tabs.size() == 1;
+        // releaseTab only drops the reference (no recycle), so the bitmap stays valid.
+        snapshot.preview = closing.preview;
+
         closeTab(index);
-        if (host.tabs.size() <= 1
-                && tabSwitcherDialog != null && tabSwitcherDialog.isShowing()) {
+        boolean overviewOpen = tabSwitcherDialog != null && tabSwitcherDialog.isShowing();
+        if (host.tabs.size() <= 1 && overviewOpen) {
             tabSwitcherDialog.dismiss();
+            overviewOpen = false;
+        }
+        showUndoCloseSnackbar(snapshot, overviewOpen);
+    }
+
+    private void showUndoCloseSnackbar(@NonNull ClosedTab snapshot, boolean overviewOpen) {
+        View anchor = overviewOpen && tabOverviewGrid != null
+                ? tabOverviewGrid
+                : host.findViewById(R.id.root);
+        if (anchor == null) {
+            anchor = host.browserRoot;
+        }
+        if (anchor == null) {
+            return;
+        }
+        if (undoSnackbar != null) {
+            undoSnackbar.dismiss();
+        }
+        Snackbar snackbar = Snackbar.make(anchor, R.string.tab_closed, 5000);
+        snackbar.setAction(R.string.undo, v -> restoreClosedTab(snapshot));
+        if (!overviewOpen && host.bottomToolbar != null
+                && host.bottomToolbar.getVisibility() == View.VISIBLE) {
+            snackbar.setAnchorView(host.bottomToolbar);
+        }
+        undoSnackbar = snackbar;
+        snackbar.show();
+    }
+
+    /** Recreates a tab closed from the overview at its original position. */
+    private void restoreClosedTab(@NonNull ClosedTab snapshot) {
+        // Closing the only tab left a fresh start tab behind; undo replaces it.
+        boolean replacePlaceholder = snapshot.wasOnlyTab && host.tabs.size() == 1
+                && host.tabs.get(0).start && !snapshot.start;
+        if (!replacePlaceholder && host.tabs.size() >= MainActivity.MAX_TABS) {
+            Toast.makeText(host, R.string.tab_limit, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Tab restored = addStartTab(false, snapshot.incognito);
+        if (restored == null) {
+            Toast.makeText(host, R.string.tab_limit, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        host.tabs.remove(restored);
+        if (replacePlaceholder) {
+            Tab placeholder = host.tabs.remove(0);
+            releaseTab(placeholder);
+            host.activeTabIndex = -1;
+        }
+        int insertAt = Math.max(0, Math.min(snapshot.index, host.tabs.size()));
+        host.tabs.add(insertAt, restored);
+
+        restored.start = snapshot.start;
+        restored.url = snapshot.url == null ? "" : snapshot.url;
+        restored.pageHost = host.extractDomain(restored.url);
+        restored.title = snapshot.title == null || snapshot.title.isEmpty()
+                ? host.getString(snapshot.incognito
+                        ? R.string.private_tab : R.string.new_tab)
+                : snapshot.title;
+        restored.preview = snapshot.preview;
+        if (snapshot.desktopSite) {
+            restored.desktopSite = true;
+            restored.mobileUserAgent = restored.webView.getSettings().getUserAgentString();
+            restored.webView.getSettings().setUserAgentString(MainActivity.DESKTOP_USER_AGENT);
+        }
+        if (!restored.start && !restored.url.isEmpty()) {
+            restored.webView.loadUrl(restored.url);
+        }
+
+        rebuildTabStrip();
+        if (tabOverviewAdapter != null && tabSwitcherDialog != null
+                && tabSwitcherDialog.isShowing()) {
+            tabOverviewAdapter.notifyItemInserted(insertAt);
+            tabOverviewAdapter.notifyItemRangeChanged(0, host.tabs.size());
+            updateTabOverviewHeader();
+            if (tabOverviewGrid != null) {
+                tabOverviewGrid.smoothScrollToPosition(insertAt);
+            }
+        }
+        if (snapshot.wasActive || replacePlaceholder) {
+            selectTab(insertAt);
+        } else if (insertAt <= host.activeTabIndex) {
+            host.activeTabIndex++;
+            rebuildTabStrip();
         }
     }
 
