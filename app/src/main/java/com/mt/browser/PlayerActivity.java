@@ -1,6 +1,8 @@
 package com.mt.browser;
 
+import android.media.AudioManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.GestureDetector;
@@ -83,6 +85,10 @@ public class PlayerActivity extends AppCompatActivity {
     public static final String EXTRA_TYPE = "com.mt.browser.extra.MEDIA_TYPE";
 
     private static final String STATE_POSITION = "state_position";
+    private static final String RESUME_PREFS = "player_resume";
+    private boolean swiping;
+    private boolean swipeBrightness;
+    private float swipeLevel;
     private static final String STATE_PLAY_WHEN_READY = "state_play_when_ready";
     private static final String STATE_MIME_INDEX = "state_mime_index";
     private static final String STATE_HEADER_INDEX = "state_header_index";
@@ -238,6 +244,12 @@ public class PlayerActivity extends AppCompatActivity {
             public boolean onDoubleTap(@NonNull MotionEvent e) {
                 return handleDoubleTapSeek(e);
             }
+
+            @Override
+            public boolean onScroll(@Nullable MotionEvent start, @NonNull MotionEvent move,
+                                    float dx, float dy) {
+                return start != null && handleSwipe(start, move, dx, dy);
+            }
         });
 
         if (currentTitle != null && !currentTitle.isEmpty()) {
@@ -257,6 +269,11 @@ public class PlayerActivity extends AppCompatActivity {
                     mimeCandidates.size() - 1));
             headerIndex = Math.max(0, Math.min(savedInstanceState.getInt(STATE_HEADER_INDEX, 0),
                     headerProfiles.size() - 1));
+        }
+
+        if (savedInstanceState == null && currentUrl != null) {
+            startPosition = getSharedPreferences(RESUME_PREFS, MODE_PRIVATE)
+                    .getLong(resumeKey(currentUrl), 0);
         }
 
         httpFactory = new OkHttpDataSource.Factory(PLAYER_HTTP_CLIENT);
@@ -652,6 +669,16 @@ public class PlayerActivity extends AppCompatActivity {
         if (doubleTapDetector != null) {
             doubleTapDetector.onTouchEvent(ev);
         }
+        if (action == MotionEvent.ACTION_DOWN) {
+            swiping = false;
+        }
+        if (swiping && !swallowTouchUntilUp) {
+            MotionEvent cancel = MotionEvent.obtain(ev);
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            super.dispatchTouchEvent(cancel);
+            cancel.recycle();
+            swallowTouchUntilUp = true;
+        }
         if (doubleTapHandled) {
             doubleTapHandled = false;
             swallowTouchUntilUp = true;
@@ -664,6 +691,165 @@ public class PlayerActivity extends AppCompatActivity {
             return true;
         }
         return super.dispatchTouchEvent(ev);
+    }
+
+    /** Vertical swipes: left half sets brightness, right half sets volume. */
+    private boolean handleSwipe(@NonNull MotionEvent start, @NonNull MotionEvent move,
+                                float dx, float dy) {
+        if (playerView == null) {
+            return false;
+        }
+        int height = playerView.getHeight();
+        int width = playerView.getWidth();
+        if (height == 0 || move.getPointerCount() > 1
+                || (errorOverlay != null && errorOverlay.getVisibility() == View.VISIBLE)) {
+            return false;
+        }
+        if (!swiping) {
+            // Leave the top and bottom edges to system gestures and playback controls.
+            boolean atEdge = start.getY() < height * 0.1f || start.getY() > height * 0.85f;
+            float totalY = Math.abs(move.getY() - start.getY());
+            float totalX = Math.abs(move.getX() - start.getX());
+            if (atEdge || totalY < totalX * 1.5f || Math.abs(dy) < Math.abs(dx)) {
+                return false;
+            }
+            swiping = true;
+            swipeBrightness = start.getX() < width / 2f;
+            if (swipeBrightness) {
+                float current = getWindow().getAttributes().screenBrightness;
+                swipeLevel = current < 0 ? 0.5f : current;
+            } else {
+                AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+                int max = audio == null ? 0
+                        : audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                swipeLevel = max <= 0 ? 0f
+                        : (float) audio.getStreamVolume(AudioManager.STREAM_MUSIC) / max;
+            }
+        }
+        swipeLevel = Math.max(0f, Math.min(1f, swipeLevel + dy / (height * 0.7f)));
+        if (swipeBrightness) {
+            WindowManager.LayoutParams params = getWindow().getAttributes();
+            params.screenBrightness = Math.max(0.01f, swipeLevel);
+            getWindow().setAttributes(params);
+        } else {
+            AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+            int max = audio == null ? 0
+                    : audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (audio != null && max > 0) {
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC,
+                        Math.round(swipeLevel * max), 0);
+            }
+        }
+        if (seekFeedback != null) {
+            seekFeedback.removeCallbacks(hideSeekFeedbackRunnable);
+            seekFeedback.animate().cancel();
+            seekFeedback.setAlpha(1f);
+            seekFeedback.setScaleX(1f);
+            seekFeedback.setScaleY(1f);
+            seekFeedback.setVisibility(View.VISIBLE);
+            if (seekFeedbackIcon != null) {
+                seekFeedbackIcon.setVisibility(View.GONE);
+            }
+            if (seekFeedbackText != null) {
+                seekFeedbackText.setText(getString(swipeBrightness
+                        ? R.string.player_brightness : R.string.player_volume,
+                        Math.round(swipeLevel * 100)));
+            }
+            seekFeedback.postDelayed(hideSeekFeedbackRunnable, 800);
+        }
+        return true;
+    }
+
+    /** Resume positions are keyed by a hash so signed media URLs are never stored. */
+    @NonNull
+    private static String resumeKey(@NonNull String url) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(url.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(url.hashCode());
+        }
+    }
+
+    private void saveResumePosition() {
+        if (player == null || currentUrl == null || player.isCurrentMediaItemLive()) {
+            return;
+        }
+        long duration = player.getDuration();
+        long position = player.getCurrentPosition();
+        if (duration == C.TIME_UNSET || duration <= 0) {
+            return;
+        }
+        android.content.SharedPreferences prefs =
+                getSharedPreferences(RESUME_PREFS, MODE_PRIVATE);
+        android.content.SharedPreferences.Editor editor = prefs.edit();
+        String key = resumeKey(currentUrl);
+        if (prefs.getAll().size() > 300 && !prefs.contains(key)) {
+            editor.clear();
+        }
+        if (position > 10_000 && position < duration * 0.95) {
+            editor.putLong(key, position);
+        } else {
+            editor.remove(key);
+        }
+        editor.apply();
+    }
+
+    /** Keeps the video playing in a small window when the user leaves with Home. */
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && player != null
+                && player.isPlaying() && getPackageManager()
+                .hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            try {
+                enterPictureInPictureMode(new android.app.PictureInPictureParams.Builder()
+                        .setAspectRatio(pipAspectRatio())
+                        .build());
+            } catch (IllegalStateException | IllegalArgumentException ignored) {
+                // Picture-in-picture is turned off for this app.
+            }
+        }
+    }
+
+    /** Actual video aspect ratio, clamped to the range Android PiP accepts. */
+    @NonNull
+    private android.util.Rational pipAspectRatio() {
+        androidx.media3.common.VideoSize size = player == null ? null : player.getVideoSize();
+        if (size != null && size.width > 0 && size.height > 0) {
+            float ratio = (float) size.width / size.height;
+            if (size.pixelWidthHeightRatio > 0) {
+                ratio *= size.pixelWidthHeightRatio;
+            }
+            ratio = Math.max(0.42f, Math.min(2.39f, ratio));
+            return new android.util.Rational(Math.round(ratio * 1000), 1000);
+        }
+        return new android.util.Rational(16, 9);
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean inPip,
+                                              @NonNull android.content.res.Configuration config) {
+        super.onPictureInPictureModeChanged(inPip, config);
+        if (playerView != null) {
+            playerView.setUseController(!inPip);
+        }
+        if (inPip) {
+            if (playerTitle != null) {
+                playerTitle.setVisibility(View.GONE);
+            }
+            if (seekFeedback != null) {
+                seekFeedback.setVisibility(View.GONE);
+            }
+        } else {
+            enterImmersive();
+        }
     }
 
     private boolean handleDoubleTapSeek(@NonNull MotionEvent e) {
@@ -755,6 +941,9 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void showSeekFeedback(boolean forward) {
+        if (seekFeedbackIcon != null) {
+            seekFeedbackIcon.setVisibility(View.VISIBLE);
+        }
         if (seekFeedback == null) {
             return;
         }
@@ -842,6 +1031,7 @@ public class PlayerActivity extends AppCompatActivity {
     @Override
     protected void onStop() {
         super.onStop();
+        saveResumePosition();
         if (player != null) {
             wasPlayingBeforeStop = player.getPlayWhenReady()
                     && player.getPlaybackState() != Player.STATE_ENDED;

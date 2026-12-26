@@ -384,4 +384,13 @@
     <string name="block_log_empty">Nothing has been blocked on this page.</string>
     <string name="clear_allowed">Clear allowed</string>
     <string name="allow_host_question">Allow this address on all sites and reload?</string>
+    <string name="player_brightness">Brightness %1$d%%</string>
+    <string name="player_volume">Volume %1$d%%</string>
+    <string name="menu_section_page">Page</string>
+    <string name="menu_back">Back</string>
+    <string name="menu_forward">Forward</string>
+    <string name="menu_reload">Reload</string>
+    <string name="shield_turn_on">Turn ad blocking on</string>
+    <string name="shield_turn_off">Turn ad blocking off</string>
+    <string name="shield_enable_site">Block ads on this site again</string>
 </resources>

@@ -81,6 +81,7 @@
 
         <activity
             android:name=".PlayerActivity"
+            android:supportsPictureInPicture="true"
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
             android:exported="false"
             android:theme="@style/Theme.MTBrowser" />

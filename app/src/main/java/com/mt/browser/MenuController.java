@@ -74,10 +74,6 @@ final class MenuController {
                 host.getString(R.string.bookmarks), false, v -> {
             dialog.dismiss(); host.browserController.showBookmarksDialog();
         }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_bookmark_plus,
-                host.getString(R.string.add_bookmark), false, v -> {
-            dialog.dismiss(); if (browsing) host.browserController.showBookmarkDialog(null);
-        }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_history,
                 host.getString(R.string.history), false, v -> {
             dialog.dismiss(); host.browserController.showHistoryDialog();
@@ -141,49 +137,8 @@ final class MenuController {
         java.util.List<MenuGlassSpec> utility = new java.util.ArrayList<>();
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
                 adblockLabel(), host.adBlocker.isEnabled(), v -> {
-            host.adBlocker.toggle(); host.browserController.updateShieldIcon(); dialog.dismiss();
-        }));
-        Tab current = host.tabManager.findTab(host.webView);
-        String site = current == null ? null : current.pageHost;
-        if (browsing && site != null && !site.isEmpty() && host.adBlocker.isEnabled()) {
-            boolean allowed = host.adBlocker.isSiteAllowed(site);
-            utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
-                    host.getString(R.string.disable_adblock_site), allowed, v -> {
-                host.adBlocker.toggleSiteAllowed(site);
-                dialog.dismiss();
-                host.webView.reload();
-            }));
-        }
-        if (browsing && current != null && site != null && !site.isEmpty()
-                && host.adBlocker.isEnabled() && !host.adBlocker.isSiteAllowed(site)) {
-            utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
-                    host.getString(R.string.block_element), false, v -> {
-                dialog.dismiss();
-                host.webViewFactory.startElementPicker(current);
-            }));
-            if (!host.adBlocker.hiddenElements(site).isEmpty()) {
-                utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
-                        host.getString(R.string.reset_hidden_elements), false, v -> {
-                    dialog.dismiss();
-                    host.adBlocker.clearHiddenElements(site);
-                    host.webView.reload();
-                }));
-            }
-        }
-        if (browsing && current != null) {
-            utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
-                    host.getString(R.string.block_log), false, v -> {
-                dialog.dismiss();
-                showBlockLog(current);
-            }));
-        }
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_list_filter,
-                host.getString(R.string.manage_filter_lists), false, v -> {
-            dialog.dismiss(); host.browserSettings.showFilterListsDialog();
-        }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_wrench,
-                host.getString(R.string.tools), false, v -> {
-            dialog.dismiss(); host.browserSettings.showSettingsDialog();
+            dialog.dismiss();
+            showShieldDialog(browsing);
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_settings,
                 host.getString(R.string.settings_short), false, v -> {
@@ -213,6 +168,30 @@ final class MenuController {
                 host.getString(R.string.exit_browser), false, v -> {
             dialog.dismiss(); host.confirmExit();
         }));
+
+        // Page controls, always in the same place at the top. Hidden on the home
+        // screen, where Reload/Add bookmark would be no-ops.
+        if (browsing) {
+            java.util.List<MenuGlassSpec> page = new java.util.ArrayList<>();
+            page.add(new MenuGlassSpec(R.drawable.ic_back,
+                    host.getString(R.string.menu_back), false, v -> {
+                dialog.dismiss(); if (host.btnBack != null) host.btnBack.performClick();
+            }));
+            page.add(new MenuGlassSpec(R.drawable.ic_forward,
+                    host.getString(R.string.menu_forward), false, v -> {
+                dialog.dismiss(); if (host.btnForward != null) host.btnForward.performClick();
+            }));
+            page.add(new MenuGlassSpec(R.drawable.ic_reload,
+                    host.getString(R.string.menu_reload), false, v -> {
+                dialog.dismiss(); if (browsing) host.webView.reload();
+            }));
+            page.add(new MenuGlassSpec(R.drawable.ic_lucide_bookmark_plus,
+                    host.getString(R.string.add_bookmark), false, v -> {
+                dialog.dismiss(); if (browsing) host.browserController.showBookmarkDialog(null);
+            }));
+            addGlassMenuSection(container, host.getString(R.string.menu_section_page),
+                    page, compact, wide);
+        }
 
         addGlassMenuSection(container, host.getString(R.string.menu_section_primary),
                 primary, compact, wide);
@@ -367,110 +346,6 @@ final class MenuController {
 
 
 
-    void showMenuPage(LinearLayout[] pages, TextView[] dotViews, int index) {
-        int active = host.resolveThemeColor(com.google.android.material.R.attr.colorOnSurface);
-        int inactive = host.resolveThemeColor(
-                com.google.android.material.R.attr.colorOnSurfaceVariant);
-        for (int i = 0; i < pages.length; i++) {
-            pages[i].setVisibility(i == index ? View.VISIBLE : View.GONE);
-            dotViews[i].setTextColor(i == index ? active : inactive);
-            dotViews[i].setAlpha(i == index ? 1f : 0.4f);
-        }
-    }
-
-
-    void addMenuGridRow(LinearLayout page, View... cells) {
-        LinearLayout row = new LinearLayout(host);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        for (View cell : cells) {
-            row.addView(cell, new LinearLayout.LayoutParams(
-                    0, host.dp(74), 1f));
-        }
-        page.addView(row);
-    }
-
-
-    View menuCell(int iconRes, String label, boolean active,
-                          View.OnClickListener click) {
-        int color = host.resolveThemeColor(active
-                ? com.google.android.material.R.attr.colorPrimary
-                : com.google.android.material.R.attr.colorOnSurface);
-        LinearLayout cell = new LinearLayout(host);
-        cell.setOrientation(LinearLayout.VERTICAL);
-        cell.setGravity(android.view.Gravity.CENTER);
-        cell.setPadding(host.dp(2), host.dp(8), host.dp(2), host.dp(8));
-        cell.setBackgroundResource(android.R.drawable.list_selector_background);
-        cell.setClickable(true);
-        cell.setFocusable(true);
-        cell.setContentDescription(label);
-        ImageView icon = new ImageView(host);
-        icon.setImageResource(iconRes);
-        icon.setColorFilter(color);
-        cell.addView(icon, new LinearLayout.LayoutParams(host.dp(24), host.dp(24)));
-        TextView text = new TextView(host);
-        text.setText(label);
-        text.setTextSize(12);
-        text.setTextColor(color);
-        text.setGravity(android.view.Gravity.CENTER);
-        text.setMaxLines(2);
-        text.setPadding(0, host.dp(6), 0, 0);
-        cell.addView(text);
-        cell.setOnClickListener(click);
-        return cell;
-    }
-
-
-    void addMenuSection(@NonNull LinearLayout container, int titleRes) {
-        View section = host.getLayoutInflater().inflate(R.layout.menu_section, container, false);
-        TextView title = section.findViewById(R.id.menuSectionTitle);
-        title.setText(titleRes);
-        container.addView(section);
-    }
-
-
-    /** Four primary actions pinned to the top of the menu. */
-    void addQuickActions(@NonNull LinearLayout container,
-                                 @NonNull BottomSheetDialog dialog) {
-        LinearLayout row = new LinearLayout(host);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(host.dp(8), host.dp(8), host.dp(8), host.dp(4));
-        container.addView(row, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        addQuickAction(row, R.drawable.ic_new_tab, host.getString(R.string.new_tab), v -> {
-            dialog.dismiss();
-            if (host.tabManager.addStartTab(true) == null) {
-                Toast.makeText(host, R.string.tab_limit, Toast.LENGTH_SHORT).show();
-            }
-        });
-        addQuickAction(row, R.drawable.ic_switch_incognito,
-                host.getString(R.string.private_tab_short), v -> {
-            dialog.dismiss();
-            host.tabManager.addPrivateTab();
-        });
-        addQuickAction(row, R.drawable.ic_history, host.getString(R.string.history), v -> {
-            dialog.dismiss();
-            host.browserController.showHistoryDialog();
-        });
-        addQuickAction(row, R.drawable.ic_download, host.getString(R.string.downloads), v -> {
-            dialog.dismiss();
-            host.openDownloads();
-        });
-    }
-
-
-    void addQuickAction(@NonNull LinearLayout row, int iconRes, @NonNull String label,
-                                @NonNull View.OnClickListener click) {
-        View tile = host.getLayoutInflater().inflate(R.layout.menu_quick_action, row, false);
-        ImageView icon = tile.findViewById(R.id.quickActionIcon);
-        icon.setImageResource(iconRes);
-        TextView text = tile.findViewById(R.id.quickActionLabel);
-        text.setText(label);
-        tile.setOnClickListener(click);
-        row.addView(tile);
-    }
-
-
     /** "Ad blocking", plus how many requests were blocked on the open page. */
     private String adblockLabel() {
         String label = host.getString(R.string.adblock);
@@ -509,5 +384,50 @@ final class MenuController {
             });
         }
         log.show();
+    }
+
+    /** Every ad-blocking control on one screen. */
+    private void showShieldDialog(boolean browsing) {
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        boolean on = host.adBlocker.isEnabled();
+        labels.add(host.getString(on ? R.string.shield_turn_off : R.string.shield_turn_on));
+        actions.add(() -> {
+            host.adBlocker.toggle();
+            host.browserController.updateShieldIcon();
+        });
+        Tab tab = host.tabManager.findTab(host.webView);
+        String site = tab == null ? null : tab.pageHost;
+        if (browsing && on && site != null && !site.isEmpty()) {
+            boolean allowed = host.adBlocker.isSiteAllowed(site);
+            labels.add(host.getString(allowed
+                    ? R.string.shield_enable_site : R.string.disable_adblock_site));
+            actions.add(() -> {
+                host.adBlocker.toggleSiteAllowed(site);
+                host.webView.reload();
+            });
+            if (!allowed) {
+                labels.add(host.getString(R.string.block_element));
+                actions.add(() -> host.webViewFactory.startElementPicker(tab));
+                if (!host.adBlocker.hiddenElements(site).isEmpty()) {
+                    labels.add(host.getString(R.string.reset_hidden_elements));
+                    actions.add(() -> {
+                        host.adBlocker.clearHiddenElements(site);
+                        host.webView.reload();
+                    });
+                }
+            }
+        }
+        if (browsing && tab != null) {
+            labels.add(host.getString(R.string.block_log));
+            actions.add(() -> showBlockLog(tab));
+        }
+        labels.add(host.getString(R.string.manage_filter_lists));
+        actions.add(() -> host.browserSettings.showFilterListsDialog());
+
+        new com.google.android.material.dialog.MaterialAlertDialogBuilder(host)
+                .setTitle(adblockLabel())
+                .setItems(labels.toArray(new String[0]), (d, which) -> actions.get(which).run())
+                .show();
     }
 }
