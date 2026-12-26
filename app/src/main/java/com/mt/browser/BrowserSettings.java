@@ -52,40 +52,51 @@ final class BrowserSettings {
     private static final String SEARCH_URL = "https://duckduckgo.com/?q=";
 
     private final MainActivity host;
-    private final SharedPreferences prefs;
+    private SharedPreferences prefs;
 
     BrowserSettings(@NonNull MainActivity host) {
+        // Only store the host here: this object is built during MainActivity's field
+        // initialization, before the activity is attached to a base Context. Opening
+        // SharedPreferences must wait until first use (after attach) or getSharedPreferences
+        // throws a NullPointerException and the app crashes on launch.
         this.host = host;
-        this.prefs = host.getSharedPreferences(PREF_BROWSER_SETTINGS, MainActivity.MODE_PRIVATE);
     }
 
     SharedPreferences prefs() {
+        if (prefs == null) {
+            try {
+                prefs = host.getSharedPreferences(PREF_BROWSER_SETTINGS,
+                        MainActivity.MODE_PRIVATE);
+            } catch (RuntimeException ignored) {
+                // Activity not attached yet; caller will retry after onCreate.
+            }
+        }
         return prefs;
     }
 
     boolean isAcceptCookies() {
-        return prefs == null || prefs.getBoolean(KEY_ACCEPT_COOKIES, true);
+        return prefs() == null || prefs().getBoolean(KEY_ACCEPT_COOKIES, true);
     }
 
     boolean isThirdPartyCookies() {
-        return prefs == null || prefs.getBoolean(KEY_THIRD_PARTY_COOKIES, true);
+        return prefs() == null || prefs().getBoolean(KEY_THIRD_PARTY_COOKIES, true);
     }
 
     boolean isDnt() {
-        return prefs != null && prefs.getBoolean(KEY_DNT, false);
+        return prefs() != null && prefs().getBoolean(KEY_DNT, false);
     }
 
     boolean isClearCookiesOnExit() {
-        return prefs != null && prefs.getBoolean(KEY_CLEAR_COOKIES_ON_EXIT, false);
+        return prefs() != null && prefs().getBoolean(KEY_CLEAR_COOKIES_ON_EXIT, false);
     }
 
     boolean isFloatingMediaEnabled() {
-        return prefs == null || prefs.getBoolean(KEY_FLOATING_MEDIA, true);
+        return prefs() == null || prefs().getBoolean(KEY_FLOATING_MEDIA, true);
     }
 
     int searchEngine() {
-        return prefs == null ? DEFAULT_SEARCH_ENGINE
-                : prefs.getInt(KEY_SEARCH_ENGINE, DEFAULT_SEARCH_ENGINE);
+        return prefs() == null ? DEFAULT_SEARCH_ENGINE
+                : prefs().getInt(KEY_SEARCH_ENGINE, DEFAULT_SEARCH_ENGINE);
     }
 
     String searchEngineName() {
@@ -106,12 +117,12 @@ final class BrowserSettings {
     }
 
     int themeMode() {
-        return prefs == null ? 0 : prefs.getInt(KEY_THEME_MODE, 0);
+        return prefs() == null ? 0 : prefs().getInt(KEY_THEME_MODE, 0);
     }
 
     void setThemeMode(int mode) {
-        if (prefs != null) {
-            prefs.edit().putInt(KEY_THEME_MODE, mode).apply();
+        if (prefs() != null) {
+            prefs().edit().putInt(KEY_THEME_MODE, mode).apply();
         }
     }
 
@@ -210,7 +221,7 @@ final class BrowserSettings {
         if (acceptCookies != null) {
             acceptCookies.setChecked(isAcceptCookies());
             acceptCookies.setOnCheckedChangeListener((button, checked) -> {
-                prefs.edit().putBoolean(KEY_ACCEPT_COOKIES, checked).apply();
+                prefs().edit().putBoolean(KEY_ACCEPT_COOKIES, checked).apply();
                 host.applyCookieSettings();
                 host.updateCookieSummary(cookieSummary);
             });
@@ -218,19 +229,19 @@ final class BrowserSettings {
         if (thirdParty != null) {
             thirdParty.setChecked(isThirdPartyCookies());
             thirdParty.setOnCheckedChangeListener((button, checked) -> {
-                prefs.edit().putBoolean(KEY_THIRD_PARTY_COOKIES, checked).apply();
+                prefs().edit().putBoolean(KEY_THIRD_PARTY_COOKIES, checked).apply();
                 host.applyCookieSettings();
             });
         }
         if (dnt != null) {
             dnt.setChecked(isDnt());
             dnt.setOnCheckedChangeListener((button, checked) ->
-                    prefs.edit().putBoolean(KEY_DNT, checked).apply());
+                    prefs().edit().putBoolean(KEY_DNT, checked).apply());
         }
         if (clearOnExit != null) {
             clearOnExit.setChecked(isClearCookiesOnExit());
             clearOnExit.setOnCheckedChangeListener((button, checked) ->
-                    prefs.edit().putBoolean(KEY_CLEAR_COOKIES_ON_EXIT, checked).apply());
+                    prefs().edit().putBoolean(KEY_CLEAR_COOKIES_ON_EXIT, checked).apply());
         }
         host.updateCookieSummary(cookieSummary);
         View siteCookiesBtn = content.findViewById(R.id.settingsSiteCookiesBtn);
@@ -247,7 +258,7 @@ final class BrowserSettings {
         if (floating != null) {
             floating.setChecked(isFloatingMediaEnabled());
             floating.setOnCheckedChangeListener((button, checked) -> {
-                prefs.edit().putBoolean(KEY_FLOATING_MEDIA, checked).apply();
+                prefs().edit().putBoolean(KEY_FLOATING_MEDIA, checked).apply();
                 host.updateFloatingMediaVisibility();
             });
         }
@@ -279,7 +290,7 @@ final class BrowserSettings {
     }
 
     boolean isNightModeActive() {
-        int mode = prefs == null ? 0 : prefs.getInt(KEY_THEME_MODE, 0);
+        int mode = prefs() == null ? 0 : prefs().getInt(KEY_THEME_MODE, 0);
         if (mode == 2) {
             return true;
         }
@@ -298,7 +309,7 @@ final class BrowserSettings {
         new AlertDialog.Builder(host)
                 .setTitle(R.string.search_engine)
                 .setSingleChoiceItems(engines, clamped, (dialog, which) -> {
-                    prefs.edit().putInt(KEY_SEARCH_ENGINE, which).apply();
+                    prefs().edit().putInt(KEY_SEARCH_ENGINE, which).apply();
                     dialog.dismiss();
                 })
                 .setNegativeButton(R.string.cancel, null)
@@ -306,7 +317,7 @@ final class BrowserSettings {
     }
 
     void applyThemeMode() {
-        int mode = prefs == null ? 0 : prefs.getInt(KEY_THEME_MODE, 0);
+        int mode = prefs() == null ? 0 : prefs().getInt(KEY_THEME_MODE, 0);
         int nightMode = mode == 1 ? AppCompatDelegate.MODE_NIGHT_NO
                 : mode == 2 ? AppCompatDelegate.MODE_NIGHT_YES
                 : AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM;
@@ -316,11 +327,11 @@ final class BrowserSettings {
     void showAppearanceDialog() {
         String[] options = {host.getString(R.string.theme_system),
                 host.getString(R.string.theme_light), host.getString(R.string.theme_dark)};
-        int selected = prefs.getInt(KEY_THEME_MODE, 0);
+        int selected = prefs().getInt(KEY_THEME_MODE, 0);
         new AlertDialog.Builder(host)
                 .setTitle(R.string.appearance)
                 .setSingleChoiceItems(options, selected, (dialog, which) -> {
-                    prefs.edit().putInt(KEY_THEME_MODE, which).apply();
+                    prefs().edit().putInt(KEY_THEME_MODE, which).apply();
                     dialog.dismiss();
                     applyThemeMode();
                 })
