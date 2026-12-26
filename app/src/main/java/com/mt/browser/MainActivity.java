@@ -1072,7 +1072,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** Resolves a Material theme color attribute to an ARGB color. */
-    private int resolveThemeColor(int attr) {
+    int resolveThemeColor(int attr) {
         TypedValue value = new TypedValue();
         if (getTheme().resolveAttribute(attr, value, true)) {
             if (value.resourceId != 0) {
