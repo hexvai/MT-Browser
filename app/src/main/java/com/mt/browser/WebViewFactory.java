@@ -101,13 +101,13 @@ final class WebViewFactory {
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return host.handleUri(request.getUrl());
+                return host.browserController.handleUri(request.getUrl());
             }
 
             @SuppressWarnings("deprecation")
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                return host.handleUri(Uri.parse(url));
+                return host.browserController.handleUri(Uri.parse(url));
             }
 
 @Nullable
@@ -168,8 +168,8 @@ final class WebViewFactory {
                 }
                 if (view == host.webView) {
                     host.showProgress();
-                    host.updateUrlBar(url);
-                    host.updateGoButton();
+                    host.browserController.updateUrlBar(url);
+                    host.browserController.updateGoButton();
                 }
             }
 
@@ -189,9 +189,9 @@ final class WebViewFactory {
                 if (view == host.webView) {
                     host.hideProgress();
                     if (tab == null || !tab.start) {
-                        host.updateUrlBar(url);
+                        host.browserController.updateUrlBar(url);
                     }
-                    host.updateGoButton();
+                    host.browserController.updateGoButton();
 
                     // Save to history (skip start screen, failed loads, private tabs)
                     if (tab != null && !tab.start && !tab.incognito
@@ -223,8 +223,8 @@ final class WebViewFactory {
                     host.tabManager.refreshTabCard(tab);
                 }
                 if (view == host.webView) {
-                    host.updateUrlBar(url);
-                    host.updateGoButton();
+                    host.browserController.updateUrlBar(url);
+                    host.browserController.updateGoButton();
                 }
             }
 
@@ -278,7 +278,7 @@ final class WebViewFactory {
                 }
                 installScriptlets(tab);
                 if (tab.desktopSite) {
-                    host.setDesktopSite(tab, true);
+                    host.browserController.setDesktopSite(tab, true);
                 }
                 newWebView.setDownloadListener((dlUrl, ua, cd, mime, len) ->
                         host.enqueueDownload(dlUrl, ua, cd, mime, tab));
@@ -293,7 +293,7 @@ final class WebViewFactory {
                     host.webView = newWebView;
                     host.mediaSniffer = tab.sniffer;
                     host.updateMediaButton(tab.sniffer == null ? 0 : tab.sniffer.size());
-                    host.applyStartScreen(tab);
+                    host.browserController.applyStartScreen(tab);
                 }
 
                 // Reload the URL if it was a real page (not start screen)
@@ -361,7 +361,7 @@ final class WebViewFactory {
                 } else {
                     host.showProgress();
                 }
-                host.updateGoButton();
+                host.browserController.updateGoButton();
             }
 
             @Override
@@ -374,7 +374,7 @@ final class WebViewFactory {
                 tab.title = cleaned.isEmpty() ? tab.url : cleaned;
                 host.tabManager.refreshTabCard(tab);
                 if (view == host.webView) {
-                    host.updatePageTitle();
+                    host.browserController.updatePageTitle();
                 }
             }
 
@@ -411,7 +411,7 @@ final class WebViewFactory {
                 // on the start screen.
                 tab.start = false;
                 if (popup == host.webView) {
-                    host.applyStartScreen(tab);
+                    host.browserController.applyStartScreen(tab);
                 }
                 WebView.WebViewTransport transport =
                         (WebView.WebViewTransport) resultMsg.obj;

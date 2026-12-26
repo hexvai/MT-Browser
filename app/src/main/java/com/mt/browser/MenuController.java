@@ -76,7 +76,7 @@ final class MenuController {
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_bookmark_plus,
                 host.getString(R.string.add_bookmark), false, v -> {
-            dialog.dismiss(); if (browsing) host.showBookmarkDialog(null);
+            dialog.dismiss(); if (browsing) host.browserController.showBookmarkDialog(null);
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_history,
                 host.getString(R.string.history), false, v -> {
@@ -104,20 +104,20 @@ final class MenuController {
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_share,
                 host.getString(R.string.share), false, v -> {
-            dialog.dismiss(); if (browsing) host.shareCurrentPage();
+            dialog.dismiss(); if (browsing) host.browserController.shareCurrentPage();
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_text_search,
                 host.getString(R.string.find_in_page), false, v -> {
-            dialog.dismiss(); if (browsing) host.showFindInPageDialog();
+            dialog.dismiss(); if (browsing) host.browserController.showFindInPageDialog();
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_languages,
                 host.getString(R.string.translate_page), false, v -> {
-            dialog.dismiss(); if (browsing) host.translateCurrentPage();
+            dialog.dismiss(); if (browsing) host.browserController.translateCurrentPage();
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_monitor,
                 host.getString(R.string.desktop_site),
                 activeMenuTab != null && activeMenuTab.desktopSite, v -> {
-            dialog.dismiss(); if (browsing) host.toggleDesktopSite();
+            dialog.dismiss(); if (browsing) host.browserController.toggleDesktopSite();
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_cast,
                 host.getString(R.string.capture_media), snifferOn, v -> {
@@ -130,7 +130,7 @@ final class MenuController {
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
                 host.getString(R.string.view_page_source), false, v -> {
-            dialog.dismiss(); if (browsing) host.showPageSourceDialog();
+            dialog.dismiss(); if (browsing) host.browserController.showPageSourceDialog();
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_film,
                 host.getString(R.string.view_page_resources), false, v -> {
@@ -141,7 +141,7 @@ final class MenuController {
         java.util.List<MenuGlassSpec> utility = new java.util.ArrayList<>();
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
                 host.getString(R.string.adblock), host.adBlocker.isEnabled(), v -> {
-            host.adBlocker.toggle(); host.updateShieldIcon(); dialog.dismiss();
+            host.adBlocker.toggle(); host.browserController.updateShieldIcon(); dialog.dismiss();
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_list_filter,
                 host.getString(R.string.manage_filter_lists), false, v -> {

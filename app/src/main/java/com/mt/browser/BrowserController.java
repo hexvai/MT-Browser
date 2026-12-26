@@ -1,0 +1,1403 @@
+package com.mt.browser;
+
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.LayoutInflater;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.webkit.WebView;
+import android.widget.BaseAdapter;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ListPopupWindow;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.appcompat.app.AlertDialog;
+
+import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Owns browsing interactions that are not tab lifecycle or WebView construction:
+ * URL-bar/search suggestions, navigation and URL-to-search resolution, the home/start
+ * screen toggle, page actions (find, translate, desktop site, share, source), the
+ * bookmarks grid/editor, and the entry points wired into the browser chrome.
+ */
+final class BrowserController {
+
+    private final MainActivity host;
+
+    private ListPopupWindow suggestionPopup;
+    private SuggestionAdapter suggestionAdapter;
+    private EditText suggestionBar;
+    private View suggestionAnchor;
+    private int suggestionGeneration;
+    private boolean suppressSuggestionUpdates;
+
+    BrowserController(@NonNull MainActivity host) {
+        this.host = host;
+    }
+
+    /** Built-in completions for address-bar typing (e.g. "goo" -> google.com). */
+    private static final String[][] POPULAR_SITES = {
+            {"google.com", "Google"},
+            {"youtube.com", "YouTube"},
+            {"facebook.com", "Facebook"},
+            {"instagram.com", "Instagram"},
+            {"wikipedia.org", "Wikipedia"},
+            {"amazon.com", "Amazon"},
+            {"x.com", "X"},
+            {"twitter.com", "Twitter"},
+            {"gmail.com", "Gmail"},
+            {"reddit.com", "Reddit"},
+            {"github.com", "GitHub"},
+            {"chatgpt.com", "ChatGPT"},
+            {"whatsapp.com", "WhatsApp"},
+            {"netflix.com", "Netflix"},
+            {"linkedin.com", "LinkedIn"},
+            {"pinterest.com", "Pinterest"},
+            {"microsoft.com", "Microsoft"},
+            {"apple.com", "Apple"},
+            {"yahoo.com", "Yahoo"},
+            {"ebay.com", "eBay"},
+            {"quora.com", "Quora"},
+            {"stackoverflow.com", "Stack Overflow"},
+            {"spotify.com", "Spotify"},
+            {"telegram.org", "Telegram"},
+            {"tiktok.com", "TikTok"}
+    };
+
+    private final class SuggestionAdapter extends BaseAdapter {
+        private List<UrlSuggestion> items = new ArrayList<>();
+
+        void setItems(@NonNull List<UrlSuggestion> newItems) {
+            items = newItems;
+            notifyDataSetChanged();
+        }
+
+        @Override
+        public int getCount() {
+            return items.size();
+        }
+
+        @Override
+        public UrlSuggestion getItem(int position) {
+            return items.get(position);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return position;
+        }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            View row = convertView;
+            if (row == null) {
+                row = host.getLayoutInflater().inflate(
+                        R.layout.item_url_suggestion, parent, false);
+            }
+            UrlSuggestion item = getItem(position);
+            ImageView icon = row.findViewById(R.id.suggestionIcon);
+            TextView title = row.findViewById(R.id.suggestionTitle);
+            TextView subtitle = row.findViewById(R.id.suggestionSubtitle);
+            icon.setImageResource(item.iconRes);
+            title.setText(item.title);
+            subtitle.setText(item.subtitle);
+            return row;
+        }
+    }
+
+    private static final class UrlSuggestion {
+        final String title;
+        final String subtitle;
+        final String url;
+        final int iconRes;
+
+        UrlSuggestion(@NonNull String title, @NonNull String subtitle,
+                      @NonNull String url, int iconRes) {
+            this.title = title;
+            this.subtitle = subtitle;
+            this.url = url;
+            this.iconRes = iconRes;
+        }
+    }
+
+    void setupUrlBar() {
+        suggestionAdapter = new SuggestionAdapter();
+        suggestionPopup = new ListPopupWindow(host);
+        suggestionPopup.setAdapter(suggestionAdapter);
+        suggestionPopup.setModal(false);
+        suggestionPopup.setInputMethodMode(ListPopupWindow.INPUT_METHOD_NEEDED);
+        suggestionPopup.setVerticalOffset(host.dp(2));
+        GradientDrawable popupBg = new GradientDrawable();
+        popupBg.setColor(host.resolveThemeColor(
+                com.google.android.material.R.attr.colorSurfaceContainer));
+        popupBg.setCornerRadius(host.dp(16));
+        suggestionPopup.setBackgroundDrawable(popupBg);
+        suggestionPopup.setOnItemClickListener((parent, view, position, id) -> {
+            if (suggestionAdapter == null || position < 0
+                    || position >= suggestionAdapter.getCount()) {
+                return;
+            }
+            UrlSuggestion suggestion = suggestionAdapter.getItem(position);
+            EditText bar = suggestionBar;
+            dismissUrlSuggestions();
+            if (bar != null) {
+                selectUrlSuggestion(bar, suggestion);
+            }
+        });
+
+        host.urlBar.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence text, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence text, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable editable) {
+                if (!suppressSuggestionUpdates) {
+                    requestUrlSuggestions(host.urlBar,
+                            editable == null ? "" : editable.toString());
+                }
+            }
+        });
+
+        host.urlBar.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_GO
+                    || actionId == EditorInfo.IME_ACTION_DONE) {
+                navigateFromBar();
+                return true;
+            }
+            return false;
+        });
+
+        host.urlBar.setOnFocusChangeListener((v, hasFocus) -> {
+            updateGoButton();
+            if (hasFocus) {
+                host.urlBar.selectAll();
+                return;
+            }
+            dismissUrlSuggestions();
+            Tab active = host.getActiveTab();
+            if (active != null && active.start) {
+                host.urlBar.setText("");
+            } else if (host.webView != null && host.webView.getUrl() != null) {
+                host.urlBar.setText(host.webView.getUrl());
+            }
+            host.urlBar.setVisibility(View.GONE);
+            if (host.pageTitle != null) {
+                host.pageTitle.setVisibility(View.VISIBLE);
+            }
+            updatePageTitle();
+            updateGoButton();
+        });
+    }
+
+    void requestUrlSuggestions(@NonNull EditText bar, @Nullable String raw) {
+        if (suggestionPopup == null || suggestionAdapter == null || !bar.hasFocus()) {
+            return;
+        }
+        String query = raw == null ? "" : raw.trim();
+        if (query.isEmpty() || query.length() > 200) {
+            dismissUrlSuggestions();
+            return;
+        }
+        final int generation = ++suggestionGeneration;
+        suggestionBar = bar;
+        Set<String> seen = new HashSet<>();
+        List<UrlSuggestion> initial = buildSyncSuggestions(query, seen);
+        while (initial.size() >= 7) {
+            initial.remove(initial.size() - 1);
+        }
+        addSearchSuggestion(initial, query);
+        showUrlSuggestions(bar, initial);
+
+        if (host.historyStore != null) {
+            host.historyStore.searchHistory(query, results -> {
+                if (generation != suggestionGeneration || bar != suggestionBar
+                        || !bar.hasFocus()) {
+                    return;
+                }
+                String current = bar.getText() == null
+                        ? "" : bar.getText().toString().trim();
+                if (!query.equals(current)) {
+                    return;
+                }
+                Set<String> historySeen = new HashSet<>();
+                List<UrlSuggestion> all = buildSyncSuggestions(query, historySeen);
+                if (results != null) {
+                    for (HistoryStore.HistoryItem item : results) {
+                        if (all.size() >= 6) {
+                            break;
+                        }
+                        if (item == null || item.url == null || item.url.isEmpty()) {
+                            continue;
+                        }
+                        String title = item.title == null ? "" : item.title.trim();
+                        if (title.isEmpty() || title.startsWith("http://")
+                                || title.startsWith("https://")) {
+                            title = item.url;
+                        }
+                        addSuggestion(all, historySeen, new UrlSuggestion(
+                                title, item.url, item.url,
+                                R.drawable.ic_lucide_history));
+                    }
+                }
+                while (all.size() >= 7) {
+                    all.remove(all.size() - 1);
+                }
+                addSearchSuggestion(all, query);
+                showUrlSuggestions(bar, all);
+            });
+        }
+    }
+
+    @NonNull
+    List<UrlSuggestion> buildSyncSuggestions(@NonNull String query,
+                                                     @NonNull Set<String> seen) {
+        List<UrlSuggestion> items = new ArrayList<>();
+        String raw = query.trim();
+        String lower = raw.toLowerCase(Locale.ROOT);
+        String bare = lower.startsWith("www.") ? lower.substring(4) : lower;
+
+        // Popular domains: "goo" -> google.com, "you" -> youtube.com, etc.
+        if (bare.length() >= 2 && !bare.contains(" ") && !bare.contains("/")
+                && !bare.contains("?") && !bare.contains("#")
+                && !bare.contains(":")) {
+            for (String[] site : POPULAR_SITES) {
+                String domain = site[0];
+                String name = site[1];
+                String nameLower = name.toLowerCase(Locale.ROOT);
+                boolean match = domain.startsWith(bare) || nameLower.startsWith(bare)
+                        || (bare.length() >= 3 && domain.contains(bare));
+                if (match) {
+                    addSuggestion(items, seen, new UrlSuggestion(domain, name,
+                            "https://" + domain + "/", R.drawable.ic_lucide_globe));
+                    if (items.size() >= 4) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Explicit links/domains: offer a direct "Open link" row.
+        boolean looksLikeUrl = !raw.contains(" ")
+                && (lower.startsWith("http://") || lower.startsWith("https://")
+                || (raw.contains(".") && raw.matches(
+                        "^[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+$")
+                && !raw.endsWith(".")));
+        if (looksLikeUrl) {
+            addSuggestion(items, seen, new UrlSuggestion(raw,
+                    host.getString(R.string.url_suggestion_open), toUrl(raw),
+                    R.drawable.ic_lucide_globe));
+        }
+
+        // Bookmarks matching the query.
+        if (host.bookmarkStore != null) {
+            for (BookmarkStore.Bookmark bookmark : host.bookmarkStore.getAll()) {
+                if (items.size() >= 6) {
+                    break;
+                }
+                String title = bookmark.title == null ? "" : bookmark.title;
+                String url = bookmark.url == null ? "" : bookmark.url;
+                if (title.toLowerCase(Locale.ROOT).contains(lower)
+                        || url.toLowerCase(Locale.ROOT).contains(lower)) {
+                    String displayTitle = title.trim().isEmpty() ? url : title;
+                    addSuggestion(items, seen, new UrlSuggestion(displayTitle, url,
+                            url, R.drawable.ic_lucide_bookmark));
+                }
+            }
+        }
+        return items;
+    }
+
+    void addSearchSuggestion(@NonNull List<UrlSuggestion> items,
+                                     @NonNull String query) {
+        items.add(new UrlSuggestion(query,
+                host.getString(R.string.url_suggestion_search, host.browserSettings.searchEngineName()),
+                toUrl(query), R.drawable.ic_search));
+    }
+
+    void addSuggestion(@NonNull List<UrlSuggestion> items,
+                               @NonNull Set<String> seen,
+                               @NonNull UrlSuggestion suggestion) {
+        String key = bookmarkKey(suggestion.url);
+        if (key.isEmpty() || !seen.add(key)) {
+            return;
+        }
+        items.add(suggestion);
+    }
+
+    void showUrlSuggestions(@NonNull EditText bar,
+                                    @NonNull List<UrlSuggestion> items) {
+        if (suggestionPopup == null || suggestionAdapter == null || items.isEmpty()) {
+            if (suggestionPopup != null && suggestionPopup.isShowing()) {
+                suggestionPopup.dismiss();
+            }
+            return;
+        }
+        View anchor = bar == host.urlBar ? host.browserTopBar : (View) bar.getParent();
+        if (anchor == null) {
+            anchor = bar;
+        }
+        suggestionAdapter.setItems(items);
+        if (suggestionPopup.isShowing() && suggestionAnchor == anchor) {
+            return;
+        }
+        if (suggestionPopup.isShowing()) {
+            suggestionPopup.dismiss();
+        }
+        int width = anchor.getWidth();
+        if (width <= 0) {
+            width = host.getResources().getDisplayMetrics().widthPixels;
+        }
+        suggestionAnchor = anchor;
+        suggestionPopup.setAnchorView(anchor);
+        suggestionPopup.setWidth(width);
+        suggestionPopup.setHorizontalOffset(0);
+        try {
+            suggestionPopup.show();
+        } catch (Exception ignored) {
+            suggestionAnchor = null;
+        }
+    }
+
+    void dismissUrlSuggestions() {
+        suggestionGeneration++;
+        suggestionBar = null;
+        suggestionAnchor = null;
+        if (suggestionPopup != null && suggestionPopup.isShowing()) {
+            try {
+                suggestionPopup.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    void selectUrlSuggestion(@NonNull EditText bar,
+                                     @NonNull UrlSuggestion suggestion) {
+        suppressSuggestionUpdates = true;
+        bar.setText(suggestion.url);
+        bar.setSelection(bar.getText().length());
+        suppressSuggestionUpdates = false;
+        dismissUrlSuggestions();
+        if (bar == host.urlBar) {
+            navigateFromBar();
+        } else {
+            navigateFromStart();
+        }
+    }
+
+    void toggleBookmarkForCurrentPage() {
+        Tab tab = host.getActiveTab();
+        if (tab == null || tab.start || tab.url == null
+                || !(tab.url.startsWith("http://") || tab.url.startsWith("https://"))) {
+            return;
+        }
+        BookmarkStore.Bookmark existing = findBookmarkForUrl(tab.url);
+        if (existing != null) {
+            showBookmarkDialog(existing);
+            return;
+        }
+        String url = normalizeBookmarkUrl(tab.url);
+        if (url.isEmpty()) {
+            return;
+        }
+        String title = tab.title != null ? tab.title.trim() : "";
+        if (title.isEmpty() || title.startsWith("http://")
+                || title.startsWith("https://")) {
+            String host = host.extractDomain(url);
+            title = host.isEmpty() ? url : host;
+        }
+        try {
+            host.bookmarkStore.add(title, url);
+            renderBookmarks();
+            updateBookmarkButton();
+            Toast.makeText(host, R.string.bookmark_added_message, Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            android.util.Log.e("MTBrowser", "Saving bookmark failed", e);
+            Toast.makeText(host, R.string.bookmark_save_failed,
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Nullable
+    BookmarkStore.Bookmark findBookmarkForUrl(@Nullable String url) {
+        if (host.bookmarkStore == null) {
+            return null;
+        }
+        String key = bookmarkKey(url);
+        if (key.isEmpty()) {
+            return null;
+        }
+        for (BookmarkStore.Bookmark bookmark : host.bookmarkStore.getAll()) {
+            if (key.equals(bookmarkKey(bookmark.url))) {
+                return bookmark;
+            }
+        }
+        return null;
+    }
+
+    @NonNull
+    static String bookmarkKey(@Nullable String url) {
+        if (url == null) {
+            return "";
+        }
+        String value = url.trim();
+        if (value.isEmpty()) {
+            return "";
+        }
+        try {
+            Uri uri = Uri.parse(value);
+            String host = uri.getHost();
+            if (host != null) {
+                host = host.toLowerCase(Locale.ROOT);
+                if (host.startsWith("www.")) {
+                    host = host.substring(4);
+                }
+                String path = uri.getPath() == null ? "" : uri.getPath();
+                while (path.endsWith("/")) {
+                    path = path.substring(0, path.length() - 1);
+                }
+                String query = uri.getQuery();
+                return host + path + (query == null || query.isEmpty()
+                        ? "" : "?" + query);
+            }
+        } catch (Exception ignored) {
+        }
+        String key = value.toLowerCase(Locale.ROOT);
+        int scheme = key.indexOf("://");
+        if (scheme >= 0) {
+            key = key.substring(scheme + 3);
+        }
+        if (key.startsWith("www.")) {
+            key = key.substring(4);
+        }
+        while (key.endsWith("/")) {
+            key = key.substring(0, key.length() - 1);
+        }
+        return key;
+    }
+
+    void updateBookmarkButton() {
+        if (host.btnBookmark == null) {
+            return;
+        }
+        Tab tab = host.getActiveTab();
+        boolean browsing = tab != null && !tab.start && tab.url != null
+                && (tab.url.startsWith("http://") || tab.url.startsWith("https://"));
+        if (!browsing) {
+            host.btnBookmark.setVisibility(View.GONE);
+            return;
+        }
+        boolean saved = findBookmarkForUrl(tab.url) != null;
+        host.btnBookmark.setVisibility(View.VISIBLE);
+        host.btnBookmark.setImageResource(saved
+                ? R.drawable.ic_lucide_bookmark : R.drawable.ic_lucide_bookmark_plus);
+        host.btnBookmark.setContentDescription(host.getString(saved
+                ? R.string.bookmarked : R.string.add_bookmark));
+        host.btnBookmark.setColorFilter(host.resolveThemeColor(saved
+                ? com.google.android.material.R.attr.colorPrimary
+                : com.google.android.material.R.attr.colorOnSurface));
+    }
+
+    void setupStartScreen() {
+        View btnStartGo = host.findViewById(R.id.btnStartGo);
+
+        host.startUrlBar.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_GO
+                    || actionId == EditorInfo.IME_ACTION_DONE) {
+                navigateFromStart();
+                return true;
+            }
+            return false;
+        });
+        btnStartGo.setOnClickListener(v -> navigateFromStart());
+        host.startUrlBar.setOnFocusChangeListener((v, hasFocus) -> {
+            if (!hasFocus) {
+                dismissUrlSuggestions();
+            }
+        });
+
+        host.startUrlBar.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence text, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence text, int start, int before, int count) {
+                setStartGoVisible(text != null && text.length() > 0);
+            }
+
+            @Override
+            public void afterTextChanged(Editable editable) {
+                if (!suppressSuggestionUpdates) {
+                    requestUrlSuggestions(host.startUrlBar,
+                            editable == null ? "" : editable.toString());
+                }
+            }
+        });
+        setStartGoVisible(false);
+
+        // Render bookmarks grid
+        renderBookmarks();
+    }
+
+    void setStartGoVisible(boolean visible) {
+        View button = host.findViewById(R.id.btnStartGo);
+        if (button == null) {
+            return;
+        }
+        button.animate().cancel();
+        if (visible) {
+            if (button.getVisibility() != View.VISIBLE) {
+                button.setAlpha(0f);
+                button.setScaleX(0.9f);
+                button.setScaleY(0.9f);
+                button.setVisibility(View.VISIBLE);
+            }
+            button.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(180)
+                    .start();
+        } else if (button.getVisibility() == View.VISIBLE) {
+            button.animate()
+                    .alpha(0f)
+                    .scaleX(0.9f)
+                    .scaleY(0.9f)
+                    .setDuration(140)
+                    .withEndAction(() -> button.setVisibility(View.GONE))
+                    .start();
+        }
+    }
+
+    void updateShieldIcon() {
+        if (host.btnShield != null) {
+            host.btnShield.setAlpha(host.adBlocker != null && host.adBlocker.isEnabled() ? 1f : 0.35f);
+        }
+    }
+
+    void updatePageTitle() {
+        updateBookmarkButton();
+        if (host.pageTitle == null) {
+            return;
+        }
+        Tab tab = host.getActiveTab();
+        if (tab != null && tab.start) {
+            host.pageTitle.setText(R.string.app_name);
+            return;
+        }
+        String title = tab != null && tab.title != null ? tab.title.trim() : "";
+        if (title.isEmpty() || title.startsWith("http://") || title.startsWith("https://")) {
+            String host = tab != null ? host.extractDomain(tab.url) : "";
+            title = host.isEmpty() ? host.getString(R.string.app_name) : host;
+        }
+        host.pageTitle.setText(title);
+    }
+
+    void translateCurrentPage() {
+        String url = host.webView == null ? null : host.webView.getUrl();
+        Tab tab = host.getActiveTab();
+        if (url == null || url.isEmpty() || (tab != null && (tab.start || tab.incognito))) {
+            Toast.makeText(host, R.string.no_app, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            String target = Locale.getDefault().getLanguage();
+            loadInActiveTab("https://translate.google.com/translate?sl=auto&tl=" + target + "&u="
+                    + URLEncoder.encode(url, "UTF-8"));
+        } catch (Exception e) {
+            android.util.Log.e("MTBrowser", "Could not prepare page translation", e);
+            Toast.makeText(host, R.string.error_unknown, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    void toggleDesktopSite() {
+        Tab tab = host.getActiveTab();
+        if (tab == null || tab.start || tab.webView.getUrl() == null) {
+            Toast.makeText(host, R.string.desktop_site_desc, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        setDesktopSite(tab, !tab.desktopSite);
+    }
+
+    void setDesktopSite(@NonNull Tab tab, boolean enabled) {
+        android.webkit.WebSettings settings = tab.webView.getSettings();
+        String url = tab.webView.getUrl();
+        if (enabled) {
+            tab.mobileUserAgent = settings.getUserAgentString();
+            settings.setUserAgentString(MainActivity.DESKTOP_USER_AGENT);
+        } else {
+            settings.setUserAgentString(tab.mobileUserAgent);
+        }
+        tab.desktopSite = enabled;
+        if (url != null && !url.isEmpty()) {
+            tab.webView.loadUrl(url);
+        }
+        Toast.makeText(host, enabled
+                ? R.string.desktop_site_enabled : R.string.desktop_site_disabled,
+                Toast.LENGTH_SHORT).show();
+    }
+
+    void shareCurrentPage() {
+        String url = host.webView == null ? null : host.webView.getUrl();
+        Tab tab = host.getActiveTab();
+        if (url == null || url.isEmpty() || (tab != null && tab.start)
+                || !(url.startsWith("http://") || url.startsWith("https://"))) {
+            Toast.makeText(host, R.string.no_app, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent share = new Intent(Intent.ACTION_SEND);
+        share.setType("text/plain");
+        share.putExtra(Intent.EXTRA_TEXT, url);
+        try {
+            host.startActivity(Intent.createChooser(share, host.getString(R.string.share)));
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(host, R.string.no_app, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    void showFindInPageDialog() {
+        if (host.webView == null) {
+            return;
+        }
+        final WebView target = host.webView;
+        EditText input = new EditText(host);
+        input.setSingleLine(true);
+        input.setHint(R.string.find_in_page_hint);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+        input.setSelectAllOnFocus(true);
+        int pad = host.dp(20);
+        input.setPadding(pad, host.dp(12), pad, host.dp(12));
+        target.setFindListener((activeMatchOrdinal, numberOfMatches, isDoneCounting) -> {
+            if (isDoneCounting) {
+                Toast.makeText(host, numberOfMatches == 0
+                        ? host.getString(R.string.find_no_matches)
+                        : host.getString(R.string.find_matches, numberOfMatches),
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+        AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle(R.string.find_in_page)
+                .setView(input)
+                .setPositiveButton(R.string.find_in_page, null)
+                .setNeutralButton(R.string.find_next, null)
+                .setNegativeButton(R.string.close, null)
+                .create();
+        dialog.setOnShowListener(ignored -> {
+            input.requestFocus();
+            showKeyboard(input);
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                String query = input.getText().toString().trim();
+                if (query.isEmpty()) {
+                    input.setError(host.getString(R.string.find_in_page_hint));
+                    return;
+                }
+                target.findAllAsync(query);
+            });
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v ->
+                    target.findNext(true));
+        });
+        // Highlights stay while the user reads; cleared only when dialog closes.
+        dialog.setOnDismissListener(ignored -> {
+            target.clearMatches();
+            target.setFindListener(null);
+        });
+        dialog.show();
+    }
+
+    void showPageSourceDialog() {
+        Tab tab = host.getActiveTab();
+        if (tab == null || tab.webView == null || tab.start) {
+            Toast.makeText(host, R.string.no_page_loaded, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        BottomSheetDialog dialog = new MTBottomSheetDialog(host);
+        View content = host.getLayoutInflater().inflate(R.layout.dialog_page_source, null);
+        TextView titleView = content.findViewById(R.id.dialogTitle);
+        TextView sourceView = content.findViewById(R.id.pageSource);
+        ProgressBar progressBar = content.findViewById(R.id.progressBar);
+        android.widget.ScrollView scrollView = content.findViewById(R.id.sourceScrollView);
+        TextView copyBtn = content.findViewById(R.id.btnCopySource);
+        TextView shareBtn = content.findViewById(R.id.btnShareSource);
+        titleView.setText(R.string.view_page_source);
+        copyBtn.setEnabled(false);
+        shareBtn.setEnabled(false);
+        copyBtn.setAlpha(0.4f);
+        shareBtn.setAlpha(0.4f);
+        tab.webView.evaluateJavascript(
+                "(function(){var h=document.documentElement.outerHTML;"
+                        + "return h.length>200000?h.substring(0,200000)+'\\n<!-- truncated -->':h;})();",
+                result -> host.runOnUiThread(() -> {
+                    String decoded = null;
+                    if (result != null && !result.equals("null")) {
+                        try {
+                            decoded = new org.json.JSONTokener(result).nextValue().toString();
+                        } catch (Exception ignored) {
+                            decoded = result;
+                        }
+                    }
+                    progressBar.setVisibility(View.GONE);
+                    scrollView.setVisibility(View.VISIBLE);
+                    if (decoded != null && !decoded.isEmpty()) {
+                        sourceView.setText(decoded);
+                        copyBtn.setEnabled(true);
+                        shareBtn.setEnabled(true);
+                        copyBtn.setAlpha(1f);
+                        shareBtn.setAlpha(1f);
+                    } else {
+                        sourceView.setText(R.string.page_source_unavailable);
+                    }
+                }));
+        copyBtn.setOnClickListener(v -> host.copyToClipboard(sourceView.getText().toString()));
+        shareBtn.setOnClickListener(v -> {
+            Intent shareIntent = new Intent(Intent.ACTION_SEND);
+            shareIntent.setType("text/plain");
+            shareIntent.putExtra(Intent.EXTRA_TEXT, sourceView.getText().toString());
+            try {
+                host.startActivity(Intent.createChooser(shareIntent,
+                        host.getString(R.string.view_page_source)));
+            } catch (ActivityNotFoundException e) {
+                Toast.makeText(host, R.string.no_app, Toast.LENGTH_SHORT).show();
+            }
+        });
+        dialog.setContentView(content);
+        dialog.show();
+    }
+
+    void navigateFromBar() {
+        String input = host.urlBar.getText().toString().trim();
+        if (input.isEmpty()) {
+            return;
+        }
+        String url = toUrl(input);
+        host.urlBar.clearFocus();
+        updateUrlBar(url);
+        host.startUrlBar.setText("");
+        loadInActiveTab(url);
+    }
+
+    void navigateFromStart() {
+        String input = host.startUrlBar.getText().toString().trim();
+        if (input.isEmpty()) {
+            return;
+        }
+        String url = toUrl(input);
+        host.startUrlBar.setText("");
+        updateUrlBar(url);
+        loadInActiveTab(url);
+    }
+
+    void openBookmark(@NonNull String url) {
+        String safe = normalizeBookmarkUrl(url.trim());
+        if (safe.isEmpty()) {
+            Toast.makeText(host, R.string.invalid_host, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        url = safe;
+        host.startUrlBar.setText("");
+        updateUrlBar(url);
+        loadInActiveTab(url);
+    }
+
+    void renderBookmarks() {
+        updateBookmarkButton();
+        LinearLayout bookmarksGrid = host.findViewById(R.id.bookmarksGrid);
+        if (bookmarksGrid == null || host.bookmarkStore == null) {
+            return;
+        }
+        bookmarksGrid.removeAllViews();
+
+        List<BookmarkStore.Bookmark> bookmarks = host.bookmarkStore.getAll();
+
+        // Calculate number of columns based on available width
+        int screenWidth = host.getResources().getDisplayMetrics().widthPixels;
+        float density = host.getResources().getDisplayMetrics().density;
+        int horizontalPadding = (int) (60 * density); // Screen and shortcut-card padding.
+        int maxContentWidth = (int) (560 * density);
+        int availableWidth = Math.min(screenWidth - horizontalPadding, maxContentWidth);
+        int tileWidth = (int) (64 * density);
+        int spacing = (int) (8 * density); // 8dp spacing
+        int minColumns = 3;
+        int maxColumns = 8;
+
+        // Calculate max columns that fit: (n * tileWidth) + ((n-1) * spacing) <= availableWidth
+        int columns = Math.min(maxColumns, Math.max(minColumns,
+                (availableWidth + spacing) / (tileWidth + spacing)));
+
+        // Create rows
+        LinearLayout currentRow = null;
+        int countInRow = 0;
+
+        // Add user bookmarks
+        for (int i = 0; i < bookmarks.size(); i++) {
+            if (countInRow == 0) {
+                currentRow = new LinearLayout(host);
+                currentRow.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rowParams.gravity = Gravity.CENTER_HORIZONTAL;
+                rowParams.topMargin = bookmarksGrid.getChildCount() > 0 ? host.dp(12) : 0;
+                currentRow.setLayoutParams(rowParams);
+                bookmarksGrid.addView(currentRow);
+            }
+
+            final BookmarkStore.Bookmark bookmark = bookmarks.get(i);
+            View cell = host.getLayoutInflater().inflate(R.layout.item_quick_link, currentRow, false);
+            LinearLayout.LayoutParams cellParams = new LinearLayout.LayoutParams(
+                    tileWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (countInRow > 0) {
+                cellParams.setMarginStart(spacing);
+            }
+            cell.setLayoutParams(cellParams);
+
+            FrameLayout iconContainer = cell.findViewById(R.id.quickLinkIconContainer);
+            ImageView icon = cell.findViewById(R.id.quickLinkIcon);
+            TextView title = cell.findViewById(R.id.quickLinkTitle);
+
+            // Clean the label: remove scheme, www., path; fallback to capitalized main domain
+            String displayTitle = cleanBookmarkTitle(bookmark.title, bookmark.url);
+            title.setText(displayTitle);
+
+            // Load favicon with letter-tile fallback
+            if (host.faviconLoader != null) {
+                host.faviconLoader.load(bookmark.url, icon, iconFor(bookmark.url));
+            } else {
+                icon.setImageResource(iconFor(bookmark.url));
+            }
+
+            cell.setOnClickListener(v -> openBookmark(bookmark.url));
+            cell.setOnLongClickListener(v -> {
+                showBookmarkOptions(bookmark);
+                return true;
+            });
+
+            currentRow.addView(cell);
+            countInRow++;
+
+            if (countInRow >= columns) {
+                countInRow = 0;
+            }
+        }
+
+        // Add the "+" Add tile at the end
+        if (countInRow == 0) {
+            currentRow = new LinearLayout(host);
+            currentRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowParams.gravity = Gravity.CENTER_HORIZONTAL;
+            rowParams.topMargin = host.dp(12);
+            currentRow.setLayoutParams(rowParams);
+            bookmarksGrid.addView(currentRow);
+        }
+
+        View cell = host.getLayoutInflater().inflate(R.layout.item_quick_link, currentRow, false);
+        LinearLayout.LayoutParams cellParams = new LinearLayout.LayoutParams(
+                tileWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (countInRow > 0) {
+            cellParams.setMarginStart(spacing);
+        }
+        cell.setLayoutParams(cellParams);
+
+        FrameLayout iconContainer = cell.findViewById(R.id.quickLinkIconContainer);
+        iconContainer.setBackgroundResource(R.drawable.bg_bookmark_tile_add);
+        ImageView icon = cell.findViewById(R.id.quickLinkIcon);
+        icon.setImageResource(R.drawable.ic_add);
+        icon.setColorFilter(host.resolveThemeColor(
+                com.google.android.material.R.attr.colorOnSurface));
+        icon.setPadding(0, 0, 0, 0);
+
+        TextView title = cell.findViewById(R.id.quickLinkTitle);
+        title.setText(R.string.add_bookmark);
+        cell.setContentDescription(host.getString(R.string.add_bookmark));
+
+        cell.setOnClickListener(v -> showBookmarkDialog(null));
+        cell.setOnLongClickListener(v -> false);
+
+        currentRow.addView(cell);
+    }
+
+    @NonNull
+    String cleanBookmarkTitle(@Nullable String title, @NonNull String url) {
+        // If title is empty, equals URL, or looks like a raw URL, derive from domain
+        if (title == null || title.trim().isEmpty() ||
+                title.trim().equalsIgnoreCase(url.trim()) ||
+                isLikelyRawUrl(title)) {
+            return extractDomainName(url);
+        }
+        // Clean the title: remove scheme if present
+        String cleaned = title.trim();
+        if (cleaned.matches("(?i)^https?://.*")) {
+            try {
+                Uri uri = Uri.parse(cleaned);
+                String host = uri.getHost();
+                if (host != null && !host.isEmpty()) {
+                    if (host.startsWith("www.")) host = host.substring(4);
+                    return capitalizeFirst(host);
+                }
+            } catch (Exception ignored) {}
+        }
+        return cleaned.length() > 20 ? cleaned.substring(0, 20) + "…" : cleaned;
+    }
+
+    boolean isLikelyRawUrl(@NonNull String str) {
+        return str.contains("://") || str.startsWith("www.") ||
+                (str.contains(".") && !str.contains(" "));
+    }
+
+    @NonNull
+    String extractDomainName(@NonNull String url) {
+        try {
+            Uri uri = Uri.parse(url);
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) return "?";
+            if (host.startsWith("www.")) host = host.substring(4);
+            int dotIndex = host.indexOf('.');
+            String main = dotIndex > 0 ? host.substring(0, dotIndex) : host;
+            return capitalizeFirst(main);
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    @NonNull
+    String capitalizeFirst(@NonNull String str) {
+        if (str.isEmpty()) return str;
+        return Character.toUpperCase(str.charAt(0)) + str.substring(1).toLowerCase(Locale.ROOT);
+    }
+
+    @Nullable
+    static com.google.android.material.textfield.TextInputLayout findTextInputLayout(@NonNull View child) {
+        android.view.ViewParent parent = child.getParent();
+        while (parent != null) {
+            if (parent instanceof com.google.android.material.textfield.TextInputLayout) {
+                return (com.google.android.material.textfield.TextInputLayout) parent;
+            }
+            parent = parent.getParent();
+        }
+        return null;
+    }
+
+    void showBookmarkDialog(@Nullable final BookmarkStore.Bookmark bookmark) {
+        View content = host.getLayoutInflater().inflate(R.layout.dialog_bookmark, null);
+        final com.google.android.material.textfield.TextInputEditText titleInput = content.findViewById(R.id.bookmarkTitleInput);
+        final com.google.android.material.textfield.TextInputEditText urlInput = content.findViewById(R.id.bookmarkUrlInput);
+        final com.google.android.material.textfield.TextInputLayout urlLayout = findTextInputLayout(urlInput);
+        if (bookmark != null) {
+            titleInput.setText(bookmark.title);
+            urlInput.setText(bookmark.url);
+        } else {
+            Tab active = host.getActiveTab();
+            if (active != null && !active.start && active.url != null
+                    && (active.url.startsWith("http://") || active.url.startsWith("https://"))) {
+                titleInput.setText(active.title == null ? "" : active.title);
+                urlInput.setText(active.url);
+            }
+        }
+
+        final AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle(bookmark == null ? R.string.new_bookmark : R.string.edit_bookmark)
+                .setView(content)
+                .setPositiveButton(R.string.save, null)
+                .setNegativeButton(android.R.string.cancel, null)
+                .create();
+
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    String url = normalizeBookmarkUrl(urlInput.getText() == null ? ""
+                            : urlInput.getText().toString().trim());
+                    String title = titleInput.getText() == null ? ""
+                            : titleInput.getText().toString().trim();
+                    if (url.isEmpty()) {
+                        if (urlLayout != null) urlLayout.setError(host.getString(R.string.bookmark_required)); else urlInput.setError(host.getString(R.string.bookmark_required));
+                        return;
+                    } else if (urlLayout != null) {
+                        urlLayout.setError(null);
+                    }
+                    if (title.isEmpty()) {
+                        title = url;
+                    }
+                    try {
+                        if (bookmark == null) {
+                            host.bookmarkStore.add(title, url);
+                        } else {
+                            host.bookmarkStore.update(bookmark.id, title, url);
+                        }
+                        renderBookmarks();
+                    } catch (Exception e) {
+                        android.util.Log.e("MTBrowser", "Saving bookmark failed", e);
+                        Toast.makeText(host,
+                                R.string.bookmark_save_failed, Toast.LENGTH_LONG).show();
+                    }
+                    dialog.dismiss();
+                }));
+        dialog.show();
+    }
+
+    void confirmDeleteBookmark(@NonNull final BookmarkStore.Bookmark bookmark) {
+        new AlertDialog.Builder(host)
+                .setTitle(R.string.delete_bookmark)
+                .setMessage(host.getString(R.string.delete_bookmark_confirm, bookmark.title))
+                .setPositiveButton(R.string.delete, (dialog, which) -> {
+                    host.bookmarkStore.remove(bookmark.id);
+                    renderBookmarks();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    void showBookmarkOptions(@NonNull final BookmarkStore.Bookmark bookmark) {
+        BottomSheetDialog dialog = new MTBottomSheetDialog(host);
+        View content = host.getLayoutInflater().inflate(R.layout.bottom_sheet_bookmark_options, null);
+
+        TextView title = content.findViewById(R.id.bsTitle);
+        title.setText(bookmark.title);
+
+        content.findViewById(R.id.bsEdit).setOnClickListener(v -> {
+            dialog.dismiss();
+            showBookmarkDialog(bookmark);
+        });
+
+        content.findViewById(R.id.bsDelete).setOnClickListener(v -> {
+            dialog.dismiss();
+            confirmDeleteBookmark(bookmark);
+        });
+
+        content.findViewById(R.id.bsCancel).setOnClickListener(v -> dialog.dismiss());
+
+        dialog.setContentView(content);
+        dialog.show();
+    }
+
+    @NonNull
+    static String normalizeBookmarkUrl(@NonNull String input) {
+        if (input.isEmpty()) {
+            return "";
+        }
+        String lower = input.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("https://") || lower.startsWith("http://")) {
+            return Uri.parse(input).getHost() == null ? "" : input;
+        }
+        if (input.matches("(?i)^[a-z][a-z0-9+.-]*:.*")) {
+            return ""; // javascript:, data:, file:, intent: etc. are not bookmarks
+        }
+        return "https://" + input;
+    }
+
+    int iconFor(@NonNull String url) {
+        String value = url.toLowerCase(Locale.ROOT);
+        if (value.contains("facebook.")) {
+            return R.drawable.ic_facebook;
+        }
+        if (value.contains("youtube.") || value.contains("youtu.be")) {
+            return R.drawable.ic_youtube;
+        }
+        if (value.contains("instagram.")) {
+            return R.drawable.ic_instagram;
+        }
+        return R.drawable.ic_globe;
+    }
+
+    void loadInActiveTab(@NonNull String url) {
+        Tab tab = host.getActiveTab();
+        if (tab == null) {
+            host.tabManager.addTab(url, true);
+            return;
+        }
+        // Opening from the home screen starts a fresh back-stack, so Back returns home.
+        tab.clearHistoryPending = tab.start;
+        tab.start = false;
+        tab.url = url;
+        tab.pageHost = host.extractDomain(url);
+        host.startUrlBar.clearFocus();
+        applyStartScreen(tab);
+        tab.webView.onResume();
+        if (host.browserSettings.isDnt()) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("DNT", "1");
+            tab.webView.loadUrl(url, headers);
+        } else {
+            tab.webView.loadUrl(url);
+        }
+        tab.webView.requestFocus();
+        host.urlBar.clearFocus();
+        hideKeyboard();
+    }
+
+    void showStartForActiveTab() {
+        Tab tab = host.getActiveTab();
+        if (tab == null) {
+            host.tabManager.addStartTab(true);
+            return;
+        }
+        tab.start = true;
+        tab.preview = null;
+        tab.previewUnavailable = false;
+        if (tab.webView != null) {
+            tab.webView.onPause();
+        }
+        applyStartScreen(tab);
+        host.startUrlBar.clearFocus();
+        host.startUrlBar.setText("");
+        host.urlBar.clearFocus();
+        host.urlBar.setText("");
+        hideKeyboard();
+    }
+
+    void applyStartScreen(@Nullable Tab tab) {
+        if (tab == null) {
+            host.startScreen.setVisibility(View.GONE);
+            if (host.bottomToolbar != null) {
+                host.bottomToolbar.setVisibility(View.GONE);
+            }
+            host.updateBottomNavigationVisibility(false);
+            host.updateFloatingMediaVisibility();
+            if (host.browserTopBar != null) {
+                host.browserTopBar.setVisibility(View.VISIBLE);
+            }
+            return;
+        }
+        boolean show = tab.start;
+        // Same header + footer chrome on home and browsing (same size/style).
+        if (host.bottomToolbar != null) {
+            host.bottomToolbar.setVisibility(View.VISIBLE);
+        }
+        updatePageTitle();
+        host.updateNavButtons();
+        host.startScreen.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (host.browserTopBar != null) {
+            // No top URL bar on home (home has its own search); footer stays.
+            host.browserTopBar.setVisibility(show ? View.GONE : View.VISIBLE);
+        }
+        host.updateBottomNavigationVisibility(false);
+        host.updateFloatingMediaVisibility();
+        if (show) {
+            host.setBottomNavActive(R.id.navHome);
+            host.startScreen.bringToFront();
+            tab.webView.setVisibility(View.GONE);
+            host.tabManager.rebuildTabStrip();
+        } else {
+            tab.webView.setVisibility(View.VISIBLE);
+        }
+    }
+
+    String toUrl(String input) {
+        String value = input.trim();
+        String lower = value.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("https://") || lower.startsWith("http://")) {
+            return value;
+        }
+        if (lower.startsWith("about:blank")) {
+            return "about:blank";
+        }
+        // Any other explicit scheme typed in the bar is treated as a search,
+        // never executed (javascript:/data:/file:/intent:).
+        boolean hasScheme = value.matches("(?i)^[a-z][a-z0-9+.-]*:.*");
+        if (!hasScheme && !value.contains(" ")) {
+            String hostPart = value.split("[/?#]", 2)[0];
+            String hostOnly = hostPart.contains(":")
+                    ? hostPart.substring(0, hostPart.indexOf(':')) : hostPart;
+            boolean local = hostOnly.equalsIgnoreCase("localhost")
+                    || hostOnly.matches("\\d{1,3}(\\.\\d{1,3}){3}")
+                    || hostOnly.endsWith(".local") || hostOnly.endsWith(".lan");
+            if (local) {
+                return "http://" + value;
+            }
+            if (hostOnly.contains(".") && BrowserSettings.isValidHost(hostOnly.toLowerCase(Locale.ROOT))) {
+                return "https://" + value;
+            }
+        }
+        return host.browserSettings.searchUrlFor(value);
+    }
+
+    boolean handleUri(Uri uri) {
+        String scheme = uri.getScheme();
+        if (scheme == null) {
+            return false;
+        }
+        switch (scheme.toLowerCase(Locale.ROOT)) {
+            case "http":
+            case "https":
+            case "about":
+            case "data":
+            case "blob":
+                return false; // let the WebView handle these itself
+            case "mtbrowser":
+                if ("home".equals(uri.getHost())) {
+                    showStartForActiveTab();
+                }
+                return true;
+            case "intent":
+                return openIntentUri(uri);
+            case "tel":
+            case "mailto":
+            case "sms":
+            case "smsto":
+            case "geo":
+            case "market":
+                try {
+                    Intent view = new Intent(Intent.ACTION_VIEW, uri);
+                    view.addCategory(Intent.CATEGORY_BROWSABLE);
+                    host.startActivity(view);
+                } catch (ActivityNotFoundException e) {
+                    Toast.makeText(host, R.string.no_app, Toast.LENGTH_SHORT).show();
+                }
+                return true;
+            default:
+                Toast.makeText(host, R.string.no_app, Toast.LENGTH_SHORT).show();
+                return true;
+        }
+    }
+
+    boolean openIntentUri(Uri uri) {
+        try {
+            Intent intent = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME);
+            // A web page must never choose a component, package, selector or
+            // grant flags: strip everything that targets a specific app part.
+            intent.setComponent(null);
+            intent.setPackage(null);
+            intent.setSelector(null);
+            intent.removeCategory(Intent.CATEGORY_BROWSABLE);
+            intent.addCategory(Intent.CATEGORY_BROWSABLE);
+            intent.setFlags(intent.getFlags()
+                    & ~(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION));
+            if (intent.getData() != null) {
+                String dataScheme = intent.getData().getScheme();
+                if (dataScheme != null && !dataScheme.equals("http")
+                        && !dataScheme.equals("https")
+                        && !dataScheme.equals("tel") && !dataScheme.equals("mailto")
+                        && !dataScheme.equals("geo") && !dataScheme.equals("market")) {
+                    throw new ActivityNotFoundException("blocked scheme");
+                }
+            }
+            host.startActivity(intent);
+        } catch (Exception e) {
+            String fallback = null;
+            try {
+                fallback = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                        .getStringExtra("browser_fallback_url");
+            } catch (Exception ignored) {
+            }
+            if (fallback != null && (fallback.startsWith("https://")
+                    || fallback.startsWith("http://"))) {
+                loadInActiveTab(fallback);
+            } else {
+                Toast.makeText(host, R.string.no_app, Toast.LENGTH_SHORT).show();
+            }
+        }
+        return true;
+    }
+
+    void updateUrlBar(String url) {
+        updatePageTitle();
+        host.updateNavButtons();
+        if (url == null || url.isEmpty() || host.urlBar.hasFocus()) {
+            return;
+        }
+        host.urlBar.setText(url);
+        host.urlBar.setSelection(0);
+    }
+
+    void onGoClicked() {
+        Tab tab = host.getActiveTab();
+        boolean browsing = tab != null && !tab.start && host.webView != null;
+        if (!browsing && !host.urlBar.hasFocus()) {
+            return; // refresh button on home screen
+        }
+        if (browsing && !host.urlBar.hasFocus()) {
+            int progress = host.webView.getProgress();
+            if (progress > 0 && progress < 100) {
+                host.webView.stopLoading();
+                host.hideProgress();
+                updateGoButton();
+            } else {
+                host.webView.reload();
+            }
+            return;
+        }
+        navigateFromBar();
+    }
+
+    void updateGoButton() {
+        if (host.btnGo == null) {
+            return;
+        }
+        Tab tab = host.getActiveTab();
+        boolean browsing = tab != null && !tab.start && host.webView != null;
+        int progress = host.webView == null ? 100 : host.webView.getProgress();
+        if (browsing && !host.urlBar.hasFocus() && progress > 0 && progress < 100) {
+            host.btnGo.setImageResource(R.drawable.ic_close);
+            host.btnGo.setContentDescription(host.getString(R.string.stop_loading));
+        } else if (browsing && !host.urlBar.hasFocus()) {
+            host.btnGo.setImageResource(R.drawable.ic_reload);
+            host.btnGo.setContentDescription(host.getString(R.string.reload));
+        } else {
+            host.btnGo.setImageResource(R.drawable.ic_go);
+            host.btnGo.setContentDescription(host.getString(R.string.go));
+        }
+    }
+
+    @Nullable
+    String getInitialUrl() {
+        Intent intent = host.getIntent();
+        if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction())
+                && intent.getData() != null) {
+            String scheme = intent.getData().getScheme();
+            if ("http".equals(scheme) || "https".equals(scheme)) {
+                return intent.getData().toString();
+            }
+        }
+        return null;
+    }
+
+    void showKeyboard(@NonNull View view) {
+        InputMethodManager imm = (InputMethodManager) host.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT);
+        }
+    }
+
+    void hideKeyboard() {
+        InputMethodManager imm = (InputMethodManager) host.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+        if (imm == null) {
+            return;
+        }
+        View focus = host.getCurrentFocus();
+        if (focus == null) {
+            focus = host.urlBar;
+        }
+        imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+    }
+
+}

@@ -219,9 +219,9 @@ final class TabManager {
         host.updateMediaButton(tab.sniffer == null ? 0 : tab.sniffer.size());
         host.urlBar.clearFocus();
         host.urlBar.setText(tab.start || tab.url == null ? "" : tab.url);
-        host.updateGoButton();
+        host.browserController.updateGoButton();
         host.updateIncognitoChip();
-        host.applyStartScreen(tab);
+        host.browserController.applyStartScreen(tab);
     }
 
     /** True when {@code tab} is a popup whose opener tab is still open. */
