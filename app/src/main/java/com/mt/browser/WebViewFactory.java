@@ -97,6 +97,7 @@ final class WebViewFactory {
 
     void setupWebViewClients(@NonNull final WebView wv, boolean incognito) {
         configureCookiesForNewWebView(wv, incognito);
+        wv.addJavascriptInterface(new CosmeticBridge(), "__mtbCss");
 
         wv.setWebViewClient(new WebViewClient() {
             @Override
@@ -136,14 +137,14 @@ final class WebViewFactory {
                                 request.getRequestHeaders());
                     }
                 }
-                if (host.adBlocker != null
-                        && host.adBlocker.shouldBlock(request.getUrl().toString(),
-                        tab == null ? null : tab.pageHost,
-                        request.isForMainFrame())) {
+                WebResourceResponse replaced = host.adBlocker == null ? null
+                        : host.adBlocker.intercept(request.getUrl().toString(),
+                        tab == null ? null : tab.pageHost, request.isForMainFrame());
+                if (replaced != null) {
                     if (tab != null) {
                         tab.blocked.incrementAndGet();
                     }
-                    return host.adBlocker.emptyResponse();
+                    return replaced;
                 }
                 if (tab != null && tab.sniffer != null && !request.isForMainFrame()) {
                     tab.sniffer.onRequest(request.getUrl(), request.getRequestHeaders());
@@ -503,6 +504,14 @@ final class WebViewFactory {
             @Override
             public boolean onJsPrompt(WebView view, String url, String message,
                                       String defaultValue, JsPromptResult result) {
+                Tab picking = host.tabManager.findTab(view);
+                if (picking != null && picking.picking && message != null
+                        && message.startsWith("mtb-pick:")) {
+                    picking.picking = false;
+                    host.adBlocker.hideElement(picking.pageHost, message.substring(9));
+                    result.cancel();
+                    return true;
+                }
                 if (view != host.webView || host.isFinishing()) {
                     result.cancel();
                     return true;
@@ -628,6 +637,47 @@ final class WebViewFactory {
      * Installs the scriptlet runtime as a document-start script so it runs before page
      * scripts. Falls back to an on-page injection for older WebView versions.
      */
+    private static final String PICKER_JS = "(function(){"
+            + "var o=document.createElement('div');"
+            + "o.style.cssText='position:fixed;inset:0;z-index:2147483647;background:rgba(33,150,243,.12)';"
+            + "o.addEventListener('click',function(ev){ev.preventDefault();ev.stopPropagation();o.remove();"
+            + "var e=document.elementFromPoint(ev.clientX,ev.clientY),p=[];"
+            + "while(e&&e!==document.body&&e!==document.documentElement&&p.length<5){"
+            + "if(e.id&&!/\\d{4}/.test(e.id)){p.unshift('#'+CSS.escape(e.id));break;}"
+            + "var n=1,s=e;while((s=s.previousElementSibling)){if(s.tagName===e.tagName)n++;}"
+            + "p.unshift(e.tagName.toLowerCase()+':nth-of-type('+n+')');e=e.parentElement;}"
+            + "if(p.length){if(p[0][0]!=='#'&&e===document.body)p.unshift('body');"
+            + "prompt('mtb-pick:'+p.join(' > '));}},true);"
+            + "document.documentElement.appendChild(o);})();";
+
+    /** The next tap on the page hides the tapped element on this site. */
+    void startElementPicker(@NonNull Tab tab) {
+        tab.picking = true;
+        tab.webView.evaluateJavascript(PICKER_JS, null);
+    }
+
+
+    /** Hides ads before the page first draws. The later injection reuses the same style tag. */
+    private static final String EARLY_CSS_JS = "(function(){try{"
+            + "if(window!==window.top||!window.__mtbCss){return;}"
+            + "var c=window.__mtbCss.get(location.href);if(!c){return;}"
+            + "var add=function(){var r=document.head||document.documentElement;if(!r){return false;}"
+            + "if(!document.getElementById('mtb-cosmetic')){var e=document.createElement('style');"
+            + "e.id='mtb-cosmetic';e.textContent=c;r.appendChild(e);}return true;};"
+            + "if(!add()){new MutationObserver(function(m,o){if(add()){o.disconnect();}})"
+            + ".observe(document,{childList:true});}"
+            + "}catch(e){}})();\n";
+
+    /** Read-only bridge that gives the document-start script this page's hiding rules. */
+    private final class CosmeticBridge {
+        @android.webkit.JavascriptInterface
+        public String get(String url) {
+            AdBlocker blocker = host.adBlocker;
+            return blocker == null ? "" : blocker.getCosmeticCss(url);
+        }
+    }
+
+
     /** Closes a new popup whose address matches the filter lists. */
     private boolean blockPopup(@NonNull Tab tab, @NonNull String url) {
         Tab opener = tab.opener;
@@ -681,8 +731,7 @@ final class WebViewFactory {
                     public WebResourceResponse shouldInterceptRequest(WebResourceRequest request) {
                         String origin = request.getRequestHeaders().get("Referer");
                         String pageHost = origin == null ? null : Uri.parse(origin).getHost();
-                        return blocker.shouldBlock(request.getUrl().toString(), pageHost, false)
-                                ? blocker.emptyResponse() : null;
+                        return blocker.intercept(request.getUrl().toString(), pageHost, false);
                     }
                 });
     }
@@ -696,10 +745,10 @@ final class WebViewFactory {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             return;
         }
-        String js = host.adBlocker.getScriptletJs();
-        if (js.isEmpty()) {
+        if (!host.adBlocker.isEnabled()) {
             return;
         }
+        String js = EARLY_CSS_JS + host.adBlocker.getScriptletJs();
         try {
             tab.scriptHandler = WebViewCompat.addDocumentStartJavaScript(
                     tab.webView, js, Collections.singleton("*"));

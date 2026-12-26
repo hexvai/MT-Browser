@@ -58,7 +58,7 @@ public final class AdBlocker {
     private static final String CACHE_DIR = "adblock";
     private static final String ENGINE_CACHE_NAME = "engine.bin";
     private static final int ENGINE_CACHE_MAGIC = 0x4D544245; // "MTBE"
-    private static final int ENGINE_CACHE_VERSION = 3;
+    private static final int ENGINE_CACHE_VERSION = 4;
 
     /** Minimal built-in seed used before any filter list is loaded. */
     private static final String[] BUILT_IN_HOSTS = {
@@ -401,6 +401,21 @@ public final class AdBlocker {
         return false;
     }
 
+    /** The response to serve instead of a blocked request, or null to let it load. */
+    @Nullable
+    public WebResourceResponse intercept(@NonNull String url, @Nullable String pageHost,
+                                         boolean mainFrame) {
+        if (!enabled || isSiteAllowed(pageHost)) {
+            return null;
+        }
+        String resource = engine.match(url, pageHost, mainFrame);
+        if (resource == null) {
+            return null;
+        }
+        blockedCount.incrementAndGet();
+        return RedirectResources.get(resource, url);
+    }
+
     /** CSS that hides cosmetic ad elements for the given page URL. */
     @NonNull
     public String getCosmeticCss(@Nullable String pageUrl) {
@@ -408,7 +423,12 @@ public final class AdBlocker {
             return "";
         }
         FilterEngine current = engine;
-        return current == null ? "" : current.buildCosmeticCss(pageUrl);
+        String css = current == null ? "" : current.buildCosmeticCss(pageUrl);
+        StringBuilder all = new StringBuilder(css);
+        for (String selector : hiddenElements(pageUrl == null ? null : Uri.parse(pageUrl).getHost())) {
+            all.append(selector).append("{display:none!important}\n");
+        }
+        return all.toString();
     }
 
     /** Document-start JS implementing the filter lists' scriptlets. */
@@ -435,6 +455,29 @@ public final class AdBlocker {
         return new WebResourceResponse("text/plain", "utf-8", 200, "OK",
                 Collections.singletonMap("Access-Control-Allow-Origin", "*"),
                 new ByteArrayInputStream(new byte[0]));
+    }
+
+    /** Selectors the user picked to hide on this site. */
+    @NonNull
+    public Set<String> hiddenElements(@Nullable String host) {
+        return host == null ? Collections.emptySet()
+                : prefs.getStringSet("hidden:" + normalizeHost(host), Collections.emptySet());
+    }
+
+    public void hideElement(@NonNull String host, @NonNull String selector) {
+        if (selector.isEmpty() || selector.length() > 500
+                || selector.indexOf('{') >= 0 || selector.indexOf('}') >= 0) {
+            return;
+        }
+        Set<String> all = new LinkedHashSet<>(hiddenElements(host));
+        all.add(selector);
+        prefs.edit().putStringSet("hidden:" + normalizeHost(host), all).apply();
+        notifyFiltersChanged();
+    }
+
+    public void clearHiddenElements(@NonNull String host) {
+        prefs.edit().remove("hidden:" + normalizeHost(host)).apply();
+        notifyFiltersChanged();
     }
 
     /** True when the user turned blocking off for this site. */

@@ -378,4 +378,6 @@
     <string name="incognito_mode">Incognito mode</string>
     <string name="tools">Tools</string>
     <string name="settings_short">Settings</string>
+    <string name="block_element">Block an element</string>
+    <string name="reset_hidden_elements">Reset hidden elements</string>
 </resources>

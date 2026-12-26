@@ -47,13 +47,17 @@ public final class FilterEngine {
     private static final int T_ALL = (1 << 9) - 1;
 
     /** Bump whenever the binary layout or the matching semantics change. */
-    private static final int SERIAL_VERSION = 2;
+    private static final int SERIAL_VERSION = 3;
     private static final int MAX_SERIAL_STRING = 8 * 1024 * 1024;
 
     private final Map<String, List<Rule>> hostBlock = new ConcurrentHashMap<>();
     private final RuleIndex genericBlock = new RuleIndex();
     private final Map<String, List<Rule>> hostAllow = new ConcurrentHashMap<>();
     private final RuleIndex genericAllow = new RuleIndex();
+
+    /** $redirect-rule entries: they pick a stand-in but never block by themselves. */
+    private final Map<String, List<Rule>> hostRedirect = new ConcurrentHashMap<>();
+    private final RuleIndex genericRedirect = new RuleIndex();
 
     private final Set<String> genericCosmetic = ConcurrentHashMap.newKeySet();
     private final Map<String, List<String>> domainCosmetic = new ConcurrentHashMap<>();
@@ -611,6 +615,8 @@ public final class FilterEngine {
         int notMask = 0;
         int party = 0;
         boolean important = false;
+        String redirect = null;
+        boolean redirectOnly = false;
 
         if (!options.isEmpty()) {
             for (String rawOption : options.split(",")) {
@@ -631,8 +637,10 @@ public final class FilterEngine {
                     important = true;
                 } else if (option.equals("all")) {
                     typeMask |= T_ALL;
-                } else if (option.startsWith("redirect=")) {
-                    continue; // No resource replacement: just block the request.
+                } else if (option.startsWith("redirect=")
+                        || option.startsWith("redirect-rule=")) {
+                    redirectOnly = option.startsWith("redirect-rule=");
+                    redirect = option.substring(option.indexOf('=') + 1).split(":")[0];
                 } else {
                     boolean negated = option.startsWith("~");
                     int type = typeForOption(negated ? option.substring(1) : option);
@@ -701,6 +709,11 @@ public final class FilterEngine {
 
         Rule rule = new Rule(exception, host, path, regex, includeDomains, excludeDomains,
                 typeMask, party, important);
+        rule.redirect = redirect;
+        rule.redirectOnly = redirectOnly && !exception;
+        if (redirectOnly && exception) {
+            return null;
+        }
         if (regex != null) {
             rule.token = regexRule ? null : tokenOf(lower);
             if (regexRule) {
@@ -799,6 +812,14 @@ public final class FilterEngine {
     }
 
     private void store(@NonNull Rule rule) {
+        if (rule.redirectOnly) {
+            if (rule.host != null) {
+                hostRedirect.computeIfAbsent(rule.host, k -> new CopyOnWriteArrayList<>()).add(rule);
+            } else {
+                genericRedirect.add(rule);
+            }
+            return;
+        }
         Map<String, List<Rule>> hostMap = rule.exception ? hostAllow : hostBlock;
         RuleIndex generic = rule.exception ? genericAllow : genericBlock;
         if (rule.host != null) {
@@ -875,18 +896,24 @@ public final class FilterEngine {
     public boolean isBlockedWithPageHost(@NonNull String url,
                                          @Nullable String pageHost,
                                          boolean mainFrame) {
+        return match(url, pageHost, mainFrame) != null;
+    }
+
+    /** Null when allowed; otherwise the stand-in resource name, or "" for none. */
+    @Nullable
+    public String match(@NonNull String url, @Nullable String pageHost, boolean mainFrame) {
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
-            return false;
+            return null;
         }
         Uri uri;
         try {
             uri = Uri.parse(url);
         } catch (Exception e) {
-            return false;
+            return null;
         }
         String host = uri.getHost();
         if (host == null || host.isEmpty()) {
-            return false;
+            return null;
         }
         host = host.toLowerCase(Locale.ROOT);
         String lowerUrl = url.toLowerCase(Locale.ROOT);
@@ -897,10 +924,17 @@ public final class FilterEngine {
 
         Rule block = find(hostBlock, genericBlock, host, lowerUrl, lowerPageHost, type, tokens);
         if (block == null) {
-            return false;
+            return null;
         }
-        return block.important
-                || find(hostAllow, genericAllow, host, lowerUrl, lowerPageHost, type, tokens) == null;
+        if (!block.important
+                && find(hostAllow, genericAllow, host, lowerUrl, lowerPageHost, type, tokens) != null) {
+            return null;
+        }
+        if (block.redirect != null) {
+            return block.redirect;
+        }
+        Rule stand = find(hostRedirect, genericRedirect, host, lowerUrl, lowerPageHost, type, tokens);
+        return stand == null ? "" : stand.redirect;
     }
 
     @NonNull
@@ -1148,6 +1182,8 @@ public final class FilterEngine {
         writeRuleList(out, genericBlock);
         writeRules(out, hostAllow);
         writeRuleList(out, genericAllow);
+        writeRules(out, hostRedirect);
+        writeRuleList(out, genericRedirect);
 
         writeStringSet(out, genericCosmetic);
         writeStringListMap(out, domainCosmetic);
@@ -1181,6 +1217,8 @@ public final class FilterEngine {
         readRuleList(in, genericBlock);
         readRules(in, hostAllow);
         readRuleList(in, genericAllow);
+        readRules(in, hostRedirect);
+        readRuleList(in, genericRedirect);
 
         readStringSet(in, genericCosmetic);
         readStringListMap(in, domainCosmetic);
@@ -1211,6 +1249,8 @@ public final class FilterEngine {
         genericBlock.clear();
         hostAllow.clear();
         genericAllow.clear();
+        hostRedirect.clear();
+        genericRedirect.clear();
         genericCosmetic.clear();
         domainCosmetic.clear();
         genericCosmeticExceptions.clear();
@@ -1274,6 +1314,8 @@ public final class FilterEngine {
         writeString(out, rule.regex);
         writeString(out, rule.token);
         out.writeBoolean(rule.important);
+        writeString(out, rule.redirect);
+        out.writeBoolean(rule.redirectOnly);
         writeStringSet(out, rule.includeDomains);
         writeStringSet(out, rule.excludeDomains);
         out.writeInt(rule.typeMask);
@@ -1288,6 +1330,8 @@ public final class FilterEngine {
         String regex = readString(in);
         String token = readString(in);
         boolean important = in.readBoolean();
+        String redirect = readString(in);
+        boolean redirectOnly = in.readBoolean();
         Set<String> include = new LinkedHashSet<>();
         Set<String> exclude = new LinkedHashSet<>();
         readStringSet(in, include);
@@ -1297,6 +1341,8 @@ public final class FilterEngine {
         Rule rule = new Rule(exception, host, path, regex, include, exclude, typeMask, party,
                 important);
         rule.token = token;
+        rule.redirect = redirect;
+        rule.redirectOnly = redirectOnly;
         return rule;
     }
 
@@ -1470,6 +1516,8 @@ public final class FilterEngine {
         final int party;
         final boolean important;
         String token;
+        String redirect;
+        boolean redirectOnly;
         private volatile Pattern pattern;
         private volatile boolean broken;
 

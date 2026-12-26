@@ -154,6 +154,22 @@ final class MenuController {
                 host.webView.reload();
             }));
         }
+        if (browsing && current != null && site != null && !site.isEmpty()
+                && host.adBlocker.isEnabled() && !host.adBlocker.isSiteAllowed(site)) {
+            utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
+                    host.getString(R.string.block_element), false, v -> {
+                dialog.dismiss();
+                host.webViewFactory.startElementPicker(current);
+            }));
+            if (!host.adBlocker.hiddenElements(site).isEmpty()) {
+                utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
+                        host.getString(R.string.reset_hidden_elements), false, v -> {
+                    dialog.dismiss();
+                    host.adBlocker.clearHiddenElements(site);
+                    host.webView.reload();
+                }));
+            }
+        }
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_list_filter,
                 host.getString(R.string.manage_filter_lists), false, v -> {
             dialog.dismiss(); host.browserSettings.showFilterListsDialog();

@@ -34,6 +34,8 @@ final class Tab {
     volatile boolean popupLoaded;
     /** When this tab last opened a popup, to stop one tap from spawning several. */
     long lastPopupAt;
+    /** True while the user is choosing an element to hide. */
+    boolean picking;
     /** Requests blocked on the current page. */
     final java.util.concurrent.atomic.AtomicInteger blocked =
             new java.util.concurrent.atomic.AtomicInteger();
