@@ -100,7 +100,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 public class MainActivity extends AppCompatActivity {
 
-    private static final String DESKTOP_USER_AGENT =
+    static final String DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     static final int MAX_TABS = 20;
@@ -141,11 +141,12 @@ public class MainActivity extends AppCompatActivity {
     // Runtime permission prompts, file upload chooser and notification permission.
     final PermissionManager permissionManager = new PermissionManager(this);
     final WebViewFactory webViewFactory = new WebViewFactory(this);
+    final TabManager tabManager = new TabManager(this);
     private final ActivityResultLauncher<Intent> fileChooserLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
             result -> permissionManager.onFileChooserResult(result));
 
-    private EditText urlBar;
+    EditText urlBar;
     ProgressBar progressBar;
     private ImageButton btnGo;
     private ImageButton btnBookmark;
@@ -181,20 +182,12 @@ public class MainActivity extends AppCompatActivity {
     private ImageButton btnShield;
     private EditText startUrlBar;
     private BookmarkStore bookmarkStore;
-    private FaviconLoader faviconLoader;
+    FaviconLoader faviconLoader;
     HistoryStore historyStore;
     private BottomSheetDialog bookmarksSheet;
     private BottomSheetDialog historySheet;
 
     // Modern tab overview switcher.
-    private AppCompatDialog tabSwitcherDialog;
-    private AppCompatDialog tabActionSheet;
-    private TabOverviewAdapter tabOverviewAdapter;
-    private RecyclerView tabOverviewGrid;
-    private TextView tabOverviewCount;
-    private static final int MENU_TAB_CLOSE_ALL = 1;
-    private static final int TAB_PREVIEW_WIDTH_PX = 280;
-    private static final int TAB_PREVIEW_MAX_HEIGHT_PX = 500;
 
     /** Which data set a pending export/import file picker is for. */
     private enum BackupTarget { BOOKMARKS, HISTORY }
@@ -231,7 +224,7 @@ public class MainActivity extends AppCompatActivity {
                         if (result.getResultCode() == DownloadActivity.RESULT_HOME) {
                             showStartForActiveTab();
                         } else if (result.getResultCode() == DownloadActivity.RESULT_TABS) {
-                            showTabsDialog();
+                            tabManager.showTabsDialog();
                         } else if (result.getResultCode() == DownloadActivity.RESULT_MENU) {
                             menuController.showMainMenu();
                         } else if (getActiveTab() == null || getActiveTab().start) {
@@ -332,7 +325,7 @@ public class MainActivity extends AppCompatActivity {
         setupBottomNavigation();
 
         btnGo.setOnClickListener(v -> onGoClicked());
-        btnTabs.setOnClickListener(v -> showTabsDialog());
+        btnTabs.setOnClickListener(v -> tabManager.showTabsDialog());
         btnMore.setOnClickListener(v -> menuController.showMainMenu());
         setupScreenshotChrome();
 
@@ -361,8 +354,8 @@ public class MainActivity extends AppCompatActivity {
                 // A popup tab (window.open / target=_blank popunder) returns to the
                 // tab that opened it instead of dropping the user on a home screen.
                 if (activeTab.start) {
-                    if (canReturnToOpener(activeTab)) {
-                        closePopupToOpener(activeTab);
+                    if (tabManager.canReturnToOpener(activeTab)) {
+                        tabManager.closePopupToOpener(activeTab);
                     } else {
                         confirmExit();
                     }
@@ -375,7 +368,7 @@ public class MainActivity extends AppCompatActivity {
                 }
                 // No previous page left: popup tabs close back to their opener;
                 // normal tabs fall back to the home screen.
-                if (canReturnToOpener(activeTab) && closePopupToOpener(activeTab)) {
+                if (tabManager.canReturnToOpener(activeTab) && tabManager.closePopupToOpener(activeTab)) {
                     return;
                 }
                 showStartForActiveTab();
@@ -383,13 +376,13 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        boolean restored = restoreTabs(savedInstanceState);
+        boolean restored = tabManager.restoreTabs(savedInstanceState);
         if (!restored) {
             String initial = getInitialUrl();
             if (initial != null && !initial.isEmpty()) {
-                addTab(initial, true);
+                tabManager.addTab(initial, true);
             } else {
-                addStartTab(true);
+                tabManager.addStartTab(true);
             }
         }
         updateGoButton();
@@ -452,8 +445,8 @@ public class MainActivity extends AppCompatActivity {
                 }
                 // On the first page of a popup tab, Back returns to its opener.
                 Tab active = getActiveTab();
-                if (canReturnToOpener(active)) {
-                    closePopupToOpener(active);
+                if (tabManager.canReturnToOpener(active)) {
+                    tabManager.closePopupToOpener(active);
                 }
             });
         }
@@ -480,7 +473,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void updateNavButtons() {
         boolean canGoBack = webView != null && webView.canGoBack();
-        boolean canPopupBack = !canGoBack && canReturnToOpener(getActiveTab());
+        boolean canPopupBack = !canGoBack && tabManager.canReturnToOpener(getActiveTab());
         if (btnBack != null) {
             btnBack.setAlpha((canGoBack || canPopupBack) ? 1f : 0.35f);
         }
@@ -1033,7 +1026,7 @@ public class MainActivity extends AppCompatActivity {
         });
         findViewById(R.id.navTabs).setOnClickListener(v -> {
             setBottomNavActive(R.id.navTabs);
-            showTabsDialog();
+            tabManager.showTabsDialog();
         });
         findViewById(R.id.navDownloads).setOnClickListener(v -> {
             setBottomNavActive(R.id.navDownloads);
@@ -1046,7 +1039,7 @@ public class MainActivity extends AppCompatActivity {
         setBottomNavActive(R.id.navHome);
     }
 
-    private void setBottomNavActive(int selectedId) {
+    void setBottomNavActive(int selectedId) {
         int[] itemIds = {R.id.navHome, R.id.navTabs, R.id.navDownloads, R.id.navMenu};
         int[] iconIds = {R.id.navHomeIcon, R.id.navTabsIcon,
                 R.id.navDownloadsIcon, R.id.navMenuIcon};
@@ -1929,961 +1922,6 @@ public class MainActivity extends AppCompatActivity {
     // ------------------------------------------------------------------------------------
 
 
-    @Nullable
-    Tab findTab(@NonNull WebView wv) {
-        for (Tab tab : tabs) {
-            if (tab.webView == wv) {
-                return tab;
-            }
-        }
-        return null;
-    }
-
-    @Nullable
-    private Tab addTab(@NonNull String url, boolean foreground) {
-        WebView wv = webViewFactory.createWebView(false);
-        Tab tab = addTabWithWebView(wv, url, foreground, true, false);
-        if (tab == null) {
-            discardUnusedWebView(wv);
-        }
-        return tab;
-    }
-
-    @Nullable
-    Tab addStartTab(boolean foreground) {
-        return addStartTab(foreground, false);
-    }
-
-    @Nullable
-    Tab addStartTab(boolean foreground, boolean incognito) {
-        WebView wv = webViewFactory.createWebView(incognito);
-        Tab tab = addTabWithWebView(wv, null, foreground, false, incognito);
-        if (tab == null) {
-            discardUnusedWebView(wv);
-        }
-        return tab;
-    }
-
-    /** Destroys a WebView that could not become a tab (e.g. tab limit reached). */
-    private void discardUnusedWebView(@Nullable WebView wv) {
-        if (wv == null) {
-            return;
-        }
-        try {
-            webContainer.removeView(wv);
-            wv.stopLoading();
-            wv.setWebChromeClient(null);
-            wv.setWebViewClient(null);
-            wv.removeJavascriptInterface(MediaBridge.NAME);
-            wv.destroy();
-        } catch (Throwable ignored) {
-        }
-    }
-
-    @Nullable
-    Tab addTabWithWebView(@NonNull WebView wv, @Nullable String url,
-                                  boolean foreground, boolean load, boolean incognito) {
-        if (tabs.size() >= MAX_TABS) {
-            return null;
-        }
-        Tab tab = new Tab(wv);
-        tab.incognito = incognito;
-        tab.incognitoProfile = incognito && IncognitoProfile.profileOf(wv) != null;
-        tab.url = url == null ? "" : url;
-        tab.pageHost = extractDomain(tab.url);
-        tab.start = url == null || url.isEmpty();
-        tab.title = getString(incognito ? R.string.private_tab : R.string.new_tab);
-        tab.sniffer = createSniffer(tab);
-        tabs.add(tab);
-        webViewFactory.installScriptlets(tab);
-
-        webContainer.addView(wv, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        wv.setVisibility(View.GONE);
-
-        rebuildTabStrip();
-
-        if (foreground || activeTabIndex < 0) {
-            selectTab(tabs.indexOf(tab));
-        }
-        if (load && url != null) {
-            wv.loadUrl(url);
-        }
-        return tab;
-    }
-
-    private void selectTab(int index) {
-        if (index < 0 || index >= tabs.size()) {
-            return;
-        }
-        Tab previous = getActiveTab();
-        Tab next = tabs.get(index);
-        if (previous != null && previous != next && tabs.contains(previous)) {
-            // Keep a screenshot of the page we are leaving for the tab overview.
-            captureTabPreview(previous);
-        }
-        activeTabIndex = index;
-        for (int i = 0; i < tabs.size(); i++) {
-            WebView wv = tabs.get(i).webView;
-            wv.setVisibility(i == index ? View.VISIBLE : View.GONE);
-            if (i == index) {
-                wv.onResume();
-            } else {
-                wv.onPause();
-            }
-        }
-        webView = tabs.get(index).webView;
-        Tab selected = tabs.get(index);
-        if (selected.pendingUrl != null && !selected.pendingUrl.isEmpty()) {
-            String toLoad = selected.pendingUrl;
-            selected.pendingUrl = null;
-            if (!selected.start) {
-                selected.webView.loadUrl(toLoad);
-            }
-        }
-        int progress = webView.getProgress();
-        if (progress > 0 && progress < 100) {
-            progressBar.setProgress(progress);
-            showProgress();
-        } else {
-            hideProgress();
-        }
-
-        Tab tab = tabs.get(index);
-        mediaSniffer = tab.sniffer;
-        updateMediaButton(tab.sniffer == null ? 0 : tab.sniffer.size());
-        urlBar.clearFocus();
-        urlBar.setText(tab.start || tab.url == null ? "" : tab.url);
-        updateGoButton();
-        updateIncognitoChip();
-        applyStartScreen(tab);
-    }
-
-    /** True when {@code tab} is a popup whose opener tab is still open. */
-    boolean canReturnToOpener(@Nullable Tab tab) {
-        if (tab == null || !tab.isPopup) {
-            return false;
-        }
-        Tab opener = tab.opener;
-        return opener != null && opener != tab && tabs.contains(opener);
-    }
-
-    /**
-     * Closes a popup tab and returns to the tab that opened it, instead of leaving
-     * the user on the popup's start screen. Works for both Back on an active popup
-     * and a background popup closing itself through {@code window.close()}.
-     */
-    boolean closePopupToOpener(@NonNull Tab popup) {
-        Tab opener = popup.opener;
-        if (!popup.isPopup || opener == null || opener == popup
-                || !tabs.contains(opener)) {
-            return false;
-        }
-        int popupIndex = tabs.indexOf(popup);
-        if (popupIndex < 0) {
-            return false;
-        }
-        boolean wasActive = popupIndex == activeTabIndex;
-        popup.opener = null;
-        popup.isPopup = false;
-        tabs.remove(popupIndex);
-        releaseTab(popup);
-        if (wasActive) {
-            activeTabIndex = -1;
-            rebuildTabStrip();
-            int openerIndex = tabs.indexOf(opener);
-            if (openerIndex >= 0) {
-                selectTab(openerIndex);
-            } else if (tabs.isEmpty()) {
-                addStartTab(true);
-            } else {
-                selectTab(Math.min(popupIndex, tabs.size() - 1));
-            }
-        } else {
-            if (popupIndex < activeTabIndex) {
-                activeTabIndex--;
-            }
-            rebuildTabStrip();
-        }
-        notifyTabOverviewRemoved(popupIndex);
-        return true;
-    }
-
-    /** Releases every resource owned by a permanently closed tab. */
-    private void releaseTab(@NonNull Tab tab) {
-        // Popups still open lose their opener instead of holding a dead tab reference.
-        for (Tab other : tabs) {
-            if (other != tab && other.opener == tab) {
-                other.opener = null;
-            }
-        }
-        webViewFactory.removeScriptlets(tab);
-        if (tab.sniffer != null) {
-            tab.sniffer.release();
-            tab.sniffer = null;
-        }
-        tab.preview = null;
-        tab.previewUnavailable = false;
-        WebView wv = tab.webView;
-        tab.webView = null;
-        if (wv == null) {
-            return;
-        }
-        if (tab.incognito) {
-            if (tab.incognitoProfile) {
-                // Isolated private profile: clear only this WebView's profile cache, and
-                // wipe all profile cookies/storage once the last private tab is gone.
-                // Normal browsing's default profile is never touched.
-                try {
-                    wv.clearCache(true);
-                } catch (Exception ignored) {
-                }
-                if (!hasOtherPrivateTab(tab)) {
-                    clearIncognitoProfileData();
-                }
-            } else {
-                // Legacy fallback (no MULTI_PROFILE): preserve the previous behaviour
-                // without wiping the process-wide cookie jar used by normal tabs.
-                clearSiteDataFor(tab.url);
-                try {
-                    wv.clearCache(true);
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        webContainer.removeView(wv);
-        wv.stopLoading();
-        wv.setWebChromeClient(null);
-        wv.setWebViewClient(null);
-        wv.removeJavascriptInterface(MediaBridge.NAME);
-        wv.destroy();
-    }
-
-    private boolean hasOtherPrivateTab(@NonNull Tab closing) {
-        for (Tab other : tabs) {
-            if (other != closing && other.incognito && other.webView != null) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** Grabs a small software-rendered screenshot of the tab's current viewport. */
-    private void captureTabPreview(@Nullable Tab tab) {
-        if (tab == null || tab.start || tab.previewUnavailable) {
-            return;
-        }
-        WebView wv = tab.webView;
-        if (wv == null || tab.pendingUrl != null) {
-            return;
-        }
-        int width = wv.getWidth();
-        int height = wv.getHeight();
-        if (width <= 0 || height <= 0) {
-            return;
-        }
-        try {
-            int outWidth = TAB_PREVIEW_WIDTH_PX;
-            int outHeight = Math.max(1, Math.round(outWidth * (height / (float) width)));
-            if (outHeight > TAB_PREVIEW_MAX_HEIGHT_PX) {
-                outHeight = TAB_PREVIEW_MAX_HEIGHT_PX;
-                outWidth = Math.max(1, Math.round(outHeight * (width / (float) height)));
-            }
-            Bitmap bitmap = Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888);
-            Canvas canvas = new Canvas(bitmap);
-            canvas.drawColor(0xFF0A101C);
-            canvas.scale(outWidth / (float) width, outHeight / (float) height);
-            wv.draw(canvas);
-            // Some WebView builds cannot rasterise into a software canvas and leave
-            // the backing colour untouched. Treat that as "no preview yet" instead of
-            // showing an empty dark rectangle.
-            boolean hasContent = false;
-            int stepX = Math.max(1, outWidth / 8);
-            int stepY = Math.max(1, outHeight / 12);
-            for (int y = 2; y < outHeight && !hasContent; y += stepY) {
-                for (int x = 2; x < outWidth; x += stepX) {
-                    if (bitmap.getPixel(x, y) != 0xFF0A101C) {
-                        hasContent = true;
-                        break;
-                    }
-                }
-            }
-            if (!hasContent) {
-                bitmap.recycle();
-                return;
-            }
-            tab.preview = bitmap;
-        } catch (Throwable t) {
-            tab.previewUnavailable = true;
-            android.util.Log.w("MTBrowser", "Tab preview capture failed", t);
-        }
-    }
-
-    void closeTab(int index) {
-        if (index < 0 || index >= tabs.size()) {
-            return;
-        }
-        Tab removed = tabs.remove(index);
-        releaseTab(removed);
-
-        if (tabs.isEmpty()) {
-            activeTabIndex = -1;
-            webView = null;
-            rebuildTabStrip();
-            addStartTab(true);
-            if (tabOverviewAdapter != null && tabSwitcherDialog != null
-                    && tabSwitcherDialog.isShowing()) {
-                tabOverviewAdapter.notifyDataSetChanged();
-            }
-            return;
-        }
-
-        int newActive;
-        if (index < activeTabIndex) {
-            newActive = activeTabIndex - 1;
-        } else if (index == activeTabIndex) {
-            newActive = Math.min(index, tabs.size() - 1);
-        } else {
-            newActive = activeTabIndex;
-        }
-        activeTabIndex = -1;
-        rebuildTabStrip();
-        selectTab(newActive);
-        notifyTabOverviewRemoved(index);
-    }
-
-    /** Keeps a visible overview grid in sync when a tab closes from any path. */
-    private void notifyTabOverviewRemoved(int index) {
-        if (tabOverviewAdapter == null || tabSwitcherDialog == null
-                || !tabSwitcherDialog.isShowing()) {
-            return;
-        }
-        tabOverviewAdapter.notifyItemRemoved(index);
-        if (!tabs.isEmpty()) {
-            tabOverviewAdapter.notifyItemRangeChanged(0, tabs.size());
-        }
-    }
-
-    /** Refreshes one card when its title or URL changes while the overview is open. */
-    void refreshTabCard(@Nullable Tab tab) {
-        if (tab == null || tabOverviewAdapter == null || tabSwitcherDialog == null
-                || !tabSwitcherDialog.isShowing()) {
-            return;
-        }
-        int index = tabs.indexOf(tab);
-        if (index >= 0) {
-            tabOverviewAdapter.notifyItemChanged(index);
-        }
-    }
-
-    private void rebuildTabStrip() {
-        if (btnTabs == null) {
-            return;
-        }
-        TextView tabCountText = findViewById(R.id.tabCountText);
-        if (tabCountText != null) {
-            tabCountText.setText(String.valueOf(tabs.size()));
-        }
-        btnTabs.setContentDescription(getResources().getQuantityString(
-                R.plurals.tab_count_desc, tabs.size(), tabs.size()));
-
-        TextView navTabsBadge = findViewById(R.id.navTabsBadge);
-        if (navTabsBadge != null) {
-            int count = tabs.size();
-            if (count > 1) {
-                navTabsBadge.setText(String.valueOf(count));
-                navTabsBadge.setVisibility(View.VISIBLE);
-            } else {
-                navTabsBadge.setVisibility(View.GONE);
-            }
-        }
-        if (tabOverviewCount != null && tabSwitcherDialog != null
-                && tabSwitcherDialog.isShowing()) {
-            updateTabOverviewHeader();
-        }
-    }
-
-    /** Full-screen premium tab overview: preview grid, swipe/X to close, long-press actions. */
-    void showTabsDialog() {
-        if (tabs.isEmpty()) {
-            addStartTab(true);
-            return;
-        }
-        if (tabSwitcherDialog != null && tabSwitcherDialog.isShowing()) {
-            if (tabOverviewAdapter != null) {
-                tabOverviewAdapter.notifyDataSetChanged();
-            }
-            updateTabOverviewHeader();
-            return;
-        }
-
-        // Refresh the screenshot of the page currently on screen before covering it.
-        captureTabPreview(getActiveTab());
-
-        final AppCompatDialog dialog = new AppCompatDialog(
-                this, R.style.Theme_MTBrowser_TabSwitcher);
-        tabSwitcherDialog = dialog;
-        View content = dialog.getLayoutInflater().inflate(R.layout.dialog_tabs, null);
-        View overflowBtn = content.findViewById(R.id.tabOverviewOverflow);
-        View newTabBtn = content.findViewById(R.id.tabOverviewNewTab);
-        RecyclerView grid = content.findViewById(R.id.tabOverviewGrid);
-        tabOverviewCount = content.findViewById(R.id.tabOverviewCount);
-        tabOverviewGrid = grid;
-
-        grid.setLayoutManager(new GridLayoutManager(this, calculateTabGridSpanCount()));
-        grid.setItemAnimator(new DefaultItemAnimator());
-        grid.setHasFixedSize(false);
-        grid.setClipToPadding(false);
-        grid.setClipChildren(false);
-
-        TabOverviewAdapter adapter = new TabOverviewAdapter(dialog);
-        tabOverviewAdapter = adapter;
-        grid.setAdapter(adapter);
-        new ItemTouchHelper(new TabSwipeCallback()).attachToRecyclerView(grid);
-
-        newTabBtn.setOnClickListener(v -> {
-            if (tabs.size() >= MAX_TABS) {
-                Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
-                return;
-            }
-            dialog.dismiss();
-            if (addStartTab(true) == null) {
-                Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
-            }
-        });
-        overflowBtn.setOnClickListener(v -> showTabOverviewMenu(dialog, overflowBtn));
-
-        ViewCompat.setOnApplyWindowInsetsListener(content, (v, insets) -> {
-            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-            return insets;
-        });
-
-        dialog.setContentView(content);
-        dialog.setCancelable(true);
-        dialog.setCanceledOnTouchOutside(false);
-        dialog.setOnDismissListener(d -> {
-            if (tabSwitcherDialog == dialog) {
-                tabSwitcherDialog = null;
-                tabOverviewAdapter = null;
-                tabOverviewGrid = null;
-                tabOverviewCount = null;
-            }
-            if (tabActionSheet != null && tabActionSheet.isShowing()) {
-                tabActionSheet.dismiss();
-            }
-            setBottomNavActive(R.id.navHome);
-        });
-
-        updateTabOverviewHeader();
-        setBottomNavActive(R.id.navTabs);
-
-        Window window = dialog.getWindow();
-        if (window != null) {
-            window.setBackgroundDrawable(new ColorDrawable(0xFF05070D));
-            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT);
-            WindowCompat.setDecorFitsSystemWindows(window, false);
-            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-            window.setStatusBarColor(0xFF05070D);
-            window.setNavigationBarColor(0xFF05070D);
-            WindowInsetsControllerCompat controller =
-                    WindowCompat.getInsetsController(window, window.getDecorView());
-            controller.setAppearanceLightStatusBars(false);
-            controller.setAppearanceLightNavigationBars(false);
-        }
-        dialog.show();
-    }
-
-    /** Phones always use a 2-column grid; wide tablets get 3–4 columns. */
-    private int calculateTabGridSpanCount() {
-        Configuration cfg = getResources().getConfiguration();
-        if (cfg.smallestScreenWidthDp < 600) {
-            return 2;
-        }
-        return cfg.screenWidthDp >= 900 ? 4 : 3;
-    }
-
-    private void updateTabOverviewHeader() {
-        if (tabOverviewCount == null) {
-            return;
-        }
-        int count = tabs.size();
-        tabOverviewCount.setText(String.valueOf(count));
-        tabOverviewCount.setContentDescription(getResources().getQuantityString(
-                R.plurals.tab_count_desc, count, count));
-    }
-
-    private void showTabOverviewMenu(@NonNull AppCompatDialog overview, @NonNull View anchor) {
-        PopupMenu popup = new PopupMenu(overview.getContext(), anchor);
-        MenuItem closeAll = popup.getMenu().add(Menu.NONE, MENU_TAB_CLOSE_ALL, 0,
-                R.string.tab_overview_close_all);
-        closeAll.setIcon(R.drawable.ic_lucide_trash);
-        popup.setForceShowIcon(true);
-        popup.setOnMenuItemClickListener(item -> {
-            if (item.getItemId() == MENU_TAB_CLOSE_ALL) {
-                confirmCloseAllTabs(overview);
-                return true;
-            }
-            return false;
-        });
-        popup.show();
-    }
-
-    private void confirmCloseAllTabs(@NonNull AppCompatDialog overview) {
-        if (tabs.isEmpty()) {
-            return;
-        }
-        new com.google.android.material.dialog.MaterialAlertDialogBuilder(
-                overview.getContext())
-                .setTitle(R.string.tab_close_all_title)
-                .setMessage(getString(R.string.tab_close_all_message, tabs.size()))
-                .setPositiveButton(R.string.tab_close_all_confirm,
-                        (d, which) -> closeAllTabsFromOverview())
-                .setNegativeButton(R.string.cancel, null)
-                .show();
-    }
-
-    private void closeAllTabsFromOverview() {
-        if (tabSwitcherDialog != null && tabSwitcherDialog.isShowing()) {
-            tabSwitcherDialog.dismiss();
-        }
-        List<Tab> all = new ArrayList<>(tabs);
-        tabs.clear();
-        activeTabIndex = -1;
-        webView = null;
-        mediaSniffer = null;
-        for (Tab tab : all) {
-            releaseTab(tab);
-        }
-        rebuildTabStrip();
-        addStartTab(true);
-    }
-
-    /** Closes one tab from the overview while keeping the switcher open when useful. */
-    private void closeTabFromOverview(int index) {
-        if (index < 0 || index >= tabs.size()) {
-            return;
-        }
-        closeTab(index);
-        if (tabs.size() <= 1
-                && tabSwitcherDialog != null && tabSwitcherDialog.isShowing()) {
-            tabSwitcherDialog.dismiss();
-        }
-    }
-
-    private void duplicateTabFromOverview(@NonNull Tab source) {
-        if (!tabs.contains(source)) {
-            return;
-        }
-        if (tabs.size() >= MAX_TABS) {
-            Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
-            return;
-        }
-        Tab copy = addStartTab(false, source.incognito);
-        if (copy == null) {
-            Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (source.desktopSite) {
-            copy.desktopSite = true;
-            copy.mobileUserAgent = copy.webView.getSettings().getUserAgentString();
-            copy.webView.getSettings().setUserAgentString(DESKTOP_USER_AGENT);
-        }
-        String sourceTitle = source.title == null ? "" : source.title;
-        if (!source.start && source.url != null && !source.url.trim().isEmpty()) {
-            copy.start = false;
-            copy.url = source.url;
-            copy.pageHost = extractDomain(copy.url);
-            copy.title = sourceTitle.isEmpty() ? copy.url : sourceTitle;
-            copy.webView.loadUrl(copy.url);
-        } else {
-            copy.title = sourceTitle.isEmpty() ? getString(R.string.new_tab) : sourceTitle;
-        }
-        if (tabOverviewAdapter != null) {
-            int pos = tabs.indexOf(copy);
-            if (pos >= 0) {
-                tabOverviewAdapter.notifyItemInserted(pos);
-                updateTabOverviewHeader();
-                if (tabOverviewGrid != null) {
-                    tabOverviewGrid.smoothScrollToPosition(pos);
-                }
-            }
-        }
-    }
-
-    /** Closes every tab except the chosen one and switches to it. */
-    private void closeOtherTabsFromOverview(@NonNull Tab keep) {
-        if (!tabs.contains(keep)) {
-            return;
-        }
-        if (tabSwitcherDialog != null && tabSwitcherDialog.isShowing()) {
-            tabSwitcherDialog.dismiss();
-        }
-        List<Tab> closing = new ArrayList<>();
-        for (Tab tab : tabs) {
-            if (tab != keep) {
-                closing.add(tab);
-            }
-        }
-        for (Tab tab : closing) {
-            tabs.remove(tab);
-            releaseTab(tab);
-        }
-        activeTabIndex = -1;
-        webView = null;
-        mediaSniffer = null;
-        rebuildTabStrip();
-        int keepIndex = tabs.indexOf(keep);
-        if (keepIndex >= 0) {
-            selectTab(keepIndex);
-        } else {
-            addStartTab(true);
-        }
-    }
-
-    /** Dark bottom action sheet shown when a tab card is long-pressed. */
-    private void showTabActions(@NonNull final Tab tab) {
-        if (tabSwitcherDialog == null || !tabSwitcherDialog.isShowing()) {
-            return;
-        }
-        if (!tabs.contains(tab)) {
-            return;
-        }
-        if (tabActionSheet != null && tabActionSheet.isShowing()) {
-            tabActionSheet.dismiss();
-        }
-        final AppCompatDialog sheet = new AppCompatDialog(
-                this, R.style.Theme_MTBrowser_TabActionSheet);
-        tabActionSheet = sheet;
-        View content = sheet.getLayoutInflater().inflate(R.layout.dialog_tab_actions, null);
-        ImageView favicon = content.findViewById(R.id.tabActionFavicon);
-        TextView titleView = content.findViewById(R.id.tabActionTitle);
-        TextView domainView = content.findViewById(R.id.tabActionDomain);
-        LinearLayout actionList = content.findViewById(R.id.tabActionList);
-
-        bindTabFavicon(favicon, tab);
-        titleView.setText(tabOverviewTitle(tab));
-        domainView.setText(tabOverviewDomain(tab));
-        final boolean hasUrl = !tab.start && tab.url != null && !tab.url.trim().isEmpty();
-
-        addTabAction(sheet, actionList, R.drawable.ic_lucide_duplicate,
-                R.string.tab_action_duplicate, false, v -> {
-                    sheet.dismiss();
-                    duplicateTabFromOverview(tab);
-                });
-        addTabAction(sheet, actionList, R.drawable.ic_lucide_share,
-                R.string.tab_action_share, false, v -> {
-                    sheet.dismiss();
-                    if (hasUrl) {
-                        shareText(tab.url);
-                    } else {
-                        Toast.makeText(this, R.string.tab_no_link, Toast.LENGTH_SHORT).show();
-                    }
-                });
-        addTabAction(sheet, actionList, R.drawable.ic_lucide_copy,
-                R.string.tab_action_copy_url, false, v -> {
-                    sheet.dismiss();
-                    if (hasUrl) {
-                        copyToClipboard(tab.url);
-                    } else {
-                        Toast.makeText(this, R.string.tab_no_link, Toast.LENGTH_SHORT).show();
-                    }
-                });
-        addTabAction(sheet, actionList, R.drawable.ic_lucide_close_others,
-                R.string.tab_action_close_others, true, v -> {
-                    sheet.dismiss();
-                    closeOtherTabsFromOverview(tab);
-                });
-
-        sheet.setContentView(content);
-        sheet.setCancelable(true);
-        sheet.setCanceledOnTouchOutside(true);
-        final int baseTop = content.getPaddingTop();
-        final int baseBottom = content.getPaddingBottom();
-        ViewCompat.setOnApplyWindowInsetsListener(content, (v, insets) -> {
-            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
-            // Keep the sheet card colour behind the navigation bar, rows above it.
-            v.setPadding(bars.left, baseTop, bars.right, baseBottom + bars.bottom);
-            return insets;
-        });
-        sheet.setOnDismissListener(d -> {
-            if (tabActionSheet == sheet) {
-                tabActionSheet = null;
-            }
-        });
-
-        Window window = sheet.getWindow();
-        if (window != null) {
-            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT);
-            window.setGravity(Gravity.BOTTOM);
-            WindowCompat.setDecorFitsSystemWindows(window, false);
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            WindowManager.LayoutParams lp = window.getAttributes();
-            lp.dimAmount = 0.6f;
-            window.setAttributes(lp);
-        }
-        sheet.show();
-    }
-
-    private void addTabAction(@NonNull AppCompatDialog sheet, @NonNull LinearLayout list,
-                              int iconRes, int labelRes, boolean danger,
-                              @NonNull View.OnClickListener click) {
-        View row = sheet.getLayoutInflater().inflate(R.layout.item_tab_action, list, false);
-        ImageView icon = row.findViewById(R.id.tabActionIcon);
-        TextView label = row.findViewById(R.id.tabActionLabel);
-        icon.setImageResource(iconRes);
-        icon.setColorFilter(getColor(danger
-                ? R.color.tab_switcher_danger : R.color.tab_switcher_icon));
-        label.setText(labelRes);
-        if (danger) {
-            label.setTextColor(getColor(R.color.tab_switcher_danger_text));
-        }
-        row.setOnClickListener(click);
-        list.addView(row);
-    }
-
-    private void bindTabFavicon(@NonNull ImageView target, @NonNull Tab tab) {
-        String url = tab.url == null ? "" : tab.url;
-        if (tab.start || url.isEmpty()) {
-            target.setTag(R.id.favicon_tag, null);
-            target.setImageResource(R.drawable.ic_tab_fallback_globe);
-            return;
-        }
-        if (faviconLoader != null) {
-            faviconLoader.load(url, target, R.drawable.ic_tab_fallback_globe);
-        } else {
-            target.setTag(R.id.favicon_tag, null);
-            target.setImageResource(R.drawable.ic_tab_fallback_globe);
-        }
-    }
-
-    @NonNull
-    private String tabOverviewTitle(@NonNull Tab tab) {
-        String title = tab.title == null ? "" : tab.title.trim();
-        if (title.isEmpty() || title.startsWith("http://") || title.startsWith("https://")) {
-            String host = extractDomain(tab.url);
-            if (!host.isEmpty()) {
-                title = host;
-            }
-        }
-        if (title.isEmpty()) {
-            title = tab.start ? getString(R.string.new_tab) : getString(R.string.tab_start_page);
-        }
-        return title;
-    }
-
-    @NonNull
-    private String tabOverviewDomain(@NonNull Tab tab) {
-        if (tab.start || tab.url == null || tab.url.trim().isEmpty()) {
-            return getString(R.string.tab_start_page);
-        }
-        String host = extractDomain(tab.url);
-        return host.isEmpty() ? tab.url.trim() : host;
-    }
-
-    /** Two-column card grid bound live to the existing {@link #tabs} list. */
-    private final class TabOverviewAdapter extends RecyclerView.Adapter<TabOverviewAdapter.TabCardHolder> {
-
-        private final AppCompatDialog dialog;
-
-        TabOverviewAdapter(@NonNull AppCompatDialog dialog) {
-            this.dialog = dialog;
-        }
-
-        @NonNull
-        @Override
-        public TabCardHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
-            View card = dialog.getLayoutInflater().inflate(R.layout.item_tab, parent, false);
-            return new TabCardHolder(card);
-        }
-
-        @Override
-        public void onBindViewHolder(@NonNull TabCardHolder holder, int position) {
-            if (position < 0 || position >= tabs.size()) {
-                return;
-            }
-            holder.bind(tabs.get(position), position == activeTabIndex);
-        }
-
-        @Override
-        public int getItemCount() {
-            return tabs.size();
-        }
-
-        final class TabCardHolder extends RecyclerView.ViewHolder {
-            final TextView title;
-            final TextView domain;
-            final ImageView preview;
-            final ImageView placeholder;
-            final ImageView favicon;
-            final View activeDot;
-            final View privateIcon;
-            final ImageButton close;
-            Tab boundTab;
-
-            TabCardHolder(@NonNull View itemView) {
-                super(itemView);
-                title = itemView.findViewById(R.id.tabTitle);
-                domain = itemView.findViewById(R.id.tabDomain);
-                preview = itemView.findViewById(R.id.tabPreviewImage);
-                placeholder = itemView.findViewById(R.id.tabPreviewPlaceholder);
-                favicon = itemView.findViewById(R.id.tabFavicon);
-                activeDot = itemView.findViewById(R.id.tabActiveDot);
-                privateIcon = itemView.findViewById(R.id.tabPrivateIcon);
-                close = itemView.findViewById(R.id.btnCloseTab);
-
-                itemView.setOnClickListener(v -> {
-                    Tab target = boundTab;
-                    if (target == null) {
-                        return;
-                    }
-                    int index = tabs.indexOf(target);
-                    if (index < 0) {
-                        return;
-                    }
-                    // Switching must reuse the existing WebView so page state and scroll survive.
-                    dialog.dismiss();
-                    selectTab(index);
-                });
-                itemView.setOnLongClickListener(v -> {
-                    Tab target = boundTab;
-                    if (target == null || !tabs.contains(target)) {
-                        return true;
-                    }
-                    showTabActions(target);
-                    return true;
-                });
-                close.setOnClickListener(v -> {
-                    Tab target = boundTab;
-                    if (target == null) {
-                        return;
-                    }
-                    int index = tabs.indexOf(target);
-                    if (index >= 0) {
-                        closeTabFromOverview(index);
-                    }
-                });
-            }
-
-            void bind(@NonNull Tab tab, boolean selected) {
-                boundTab = tab;
-                String titleText = tabOverviewTitle(tab);
-                String domainText = tabOverviewDomain(tab);
-                title.setText(titleText);
-                domain.setText(domainText);
-                activeDot.setVisibility(selected ? View.VISIBLE : View.INVISIBLE);
-                privateIcon.setVisibility(tab.incognito ? View.VISIBLE : View.GONE);
-                bindTabFavicon(favicon, tab);
-
-                itemView.setBackgroundResource(selected
-                        ? R.drawable.bg_tab_card_active : R.drawable.bg_tab_card);
-                itemView.setElevation(dp(selected ? 4 : 2));
-
-                String desc = titleText + ", " + domainText;
-                if (selected) {
-                    desc += ", " + getString(R.string.tab_overview_current);
-                }
-                itemView.setContentDescription(desc);
-
-                if (tab.preview != null) {
-                    preview.setImageBitmap(tab.preview);
-                    preview.setVisibility(View.VISIBLE);
-                    placeholder.setVisibility(View.GONE);
-                } else {
-                    preview.setImageDrawable(null);
-                    preview.setVisibility(View.GONE);
-                    placeholder.setVisibility(View.VISIBLE);
-                    if (!tab.start && !tab.previewUnavailable && tab.pendingUrl == null
-                            && tab.webView != null) {
-                        final Tab target = tab;
-                        itemView.post(() -> {
-                            if (target.webView == null || target.preview != null
-                                    || target.start
-                                    || target.webView.getProgress() < 100) {
-                                return;
-                            }
-                            if (tabSwitcherDialog == null || !tabSwitcherDialog.isShowing()) {
-                                return;
-                            }
-                            if (!tabs.contains(target)) {
-                                return;
-                            }
-                            captureTabPreview(target);
-                            if (target.preview != null && tabOverviewAdapter != null) {
-                                int index = tabs.indexOf(target);
-                                if (index >= 0) {
-                                    tabOverviewAdapter.notifyItemChanged(index);
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    /** Horizontal swipe-to-dismiss with a subtle red reveal and X cue. */
-    private final class TabSwipeCallback extends ItemTouchHelper.SimpleCallback {
-        private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint xPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final float radius = dp(18);
-        private final float inset = dp(1);
-        private final float xInset = dp(28);
-        private final float xHalf = dp(7);
-
-        TabSwipeCallback() {
-            super(0, ItemTouchHelper.LEFT | ItemTouchHelper.RIGHT);
-            xPaint.setStyle(Paint.Style.STROKE);
-            xPaint.setStrokeWidth(dp(2));
-            xPaint.setStrokeCap(Paint.Cap.ROUND);
-            xPaint.setColor(0xFFFF7A82);
-        }
-
-        @Override
-        public boolean onMove(@NonNull RecyclerView recyclerView,
-                              @NonNull RecyclerView.ViewHolder viewHolder,
-                              @NonNull RecyclerView.ViewHolder target) {
-            return false;
-        }
-
-        @Override
-        public void onSwiped(@NonNull RecyclerView.ViewHolder viewHolder, int direction) {
-            int position = viewHolder.getBindingAdapterPosition();
-            if (position == RecyclerView.NO_POSITION) {
-                return;
-            }
-            closeTabFromOverview(position);
-        }
-
-        @Override
-        public void onChildDraw(@NonNull Canvas c, @NonNull RecyclerView recyclerView,
-                                @NonNull RecyclerView.ViewHolder viewHolder,
-                                float dX, float dY, int actionState,
-                                boolean isCurrentlyActive) {
-            View item = viewHolder.itemView;
-            if (actionState == ItemTouchHelper.ACTION_STATE_SWIPE && dX != 0f) {
-                float progress = Math.min(1f,
-                        Math.abs(dX) / Math.max(1f, item.getWidth() * 0.45f));
-                float left = item.getLeft() + inset;
-                float top = item.getTop() + inset;
-                float right = item.getRight() - inset;
-                float bottom = item.getBottom() - inset;
-                bgPaint.setColor(Color.argb(Math.round(52 * progress), 255, 90, 99));
-                c.drawRoundRect(left, top, right, bottom, radius, radius, bgPaint);
-                xPaint.setAlpha(Math.round(235 * progress));
-                float cx = dX > 0 ? left + xInset : right - xInset;
-                float cy = (top + bottom) / 2f;
-                c.drawLine(cx - xHalf, cy - xHalf, cx + xHalf, cy + xHalf, xPaint);
-                c.drawLine(cx + xHalf, cy - xHalf, cx - xHalf, cy + xHalf, xPaint);
-            }
-            super.onChildDraw(c, recyclerView, viewHolder, dX, dY, actionState,
-                    isCurrentlyActive);
-        }
-    }
-
     /** Extracts domain from URL for display. */
     @NonNull
     String extractDomain(@Nullable String url) {
@@ -3457,7 +2495,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void copyToClipboard(@NonNull String text) {
+    void copyToClipboard(@NonNull String text) {
         ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (clipboard != null) {
             ClipData clip = ClipData.newPlainText("url", text);
@@ -3844,7 +2882,7 @@ public class MainActivity extends AppCompatActivity {
     private void loadInActiveTab(@NonNull String url) {
         Tab tab = getActiveTab();
         if (tab == null) {
-            addTab(url, true);
+            tabManager.addTab(url, true);
             return;
         }
         // Opening from the home screen starts a fresh back-stack, so Back returns home.
@@ -3871,7 +2909,7 @@ public class MainActivity extends AppCompatActivity {
     private void showStartForActiveTab() {
         Tab tab = getActiveTab();
         if (tab == null) {
-            addStartTab(true);
+            tabManager.addStartTab(true);
             return;
         }
         tab.start = true;
@@ -3923,7 +2961,7 @@ public class MainActivity extends AppCompatActivity {
             setBottomNavActive(R.id.navHome);
             startScreen.bringToFront();
             tab.webView.setVisibility(View.GONE);
-            rebuildTabStrip();
+            tabManager.rebuildTabStrip();
         } else {
             tab.webView.setVisibility(View.VISIBLE);
         }
@@ -4521,7 +3559,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void clearSiteDataFor(@Nullable String url) {
+    void clearSiteDataFor(@Nullable String url) {
         // CookieManager is process-global: wiping cookies here would log the
         // same site out in normal tabs too, so only origin storage is cleared.
         if (url == null || url.isEmpty()) {
@@ -4537,29 +3575,13 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void updateIncognitoChip() {
+    void updateIncognitoChip() {
         if (incognitoChip == null) {
             return;
         }
         Tab tab = getActiveTab();
         incognitoChip.setVisibility(tab != null && tab.incognito
                 ? View.VISIBLE : View.GONE);
-    }
-
-    void addPrivateTab() {
-        if (tabs.size() >= MAX_TABS) {
-            Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
-            return;
-        }
-        // Creates the WebView directly on the isolated private profile (when supported)
-        // before any settings/client/setup calls.
-        Tab tab = addStartTab(true, true);
-        if (tab == null) {
-            return;
-        }
-        selectTab(tabs.indexOf(tab));
-        updateIncognitoChip();
-        Toast.makeText(this, R.string.private_tab_created, Toast.LENGTH_LONG).show();
     }
 
     private void setupFloatingMediaButton() {
@@ -4775,7 +3797,7 @@ public class MainActivity extends AppCompatActivity {
                 .setItems(options.toArray(new String[0]), (dialog, which) -> {
                     switch (which) {
                         case 0:
-                            if (addTab(url, true) == null) {
+                            if (tabManager.addTab(url, true) == null) {
                                 Toast.makeText(this, R.string.tab_limit,
                                         Toast.LENGTH_SHORT).show();
                             }
@@ -4800,7 +3822,7 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
-    private void shareText(@NonNull String text) {
+    void shareText(@NonNull String text) {
         Intent share = new Intent(Intent.ACTION_SEND);
         share.setType("text/plain");
         share.putExtra(Intent.EXTRA_TEXT, text);
@@ -4869,6 +3891,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        tabManager.saveState(outState);
+        super.onSaveInstanceState(outState);
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
@@ -4878,87 +3906,10 @@ public class MainActivity extends AppCompatActivity {
             if (!"http".equals(scheme) && !"https".equals(scheme)) {
                 return;
             }
-            if (addTab(intent.getData().toString(), true) == null) {
+            if (tabManager.addTab(intent.getData().toString(), true) == null) {
                 loadInActiveTab(intent.getData().toString());
             }
         }
-    }
-
-    @Override
-    protected void onSaveInstanceState(@NonNull Bundle outState) {
-        // Private tabs are never persisted. WebView state bundles are large,
-        // so only the active tab keeps one; others restore by URL lazily.
-        java.util.List<Tab> savable = new ArrayList<>();
-        for (Tab tab : tabs) {
-            if (!tab.incognito) {
-                savable.add(tab);
-            }
-        }
-        Tab active = getActiveTab();
-        outState.putInt("tabCount", savable.size());
-        outState.putInt("activeTab", Math.max(0, savable.indexOf(active)));
-        for (int i = 0; i < savable.size(); i++) {
-            Tab tab = savable.get(i);
-            if (tab == active && !tab.start) {
-                Bundle webState = new Bundle();
-                tab.webView.saveState(webState);
-                outState.putBundle("tabState" + i, webState);
-            }
-            outState.putString("tabUrl" + i, tab.start ? "" : tab.url);
-            outState.putString("tabTitle" + i, tab.title);
-            outState.putBoolean("tabStart" + i, tab.start);
-            outState.putBoolean("tabDesktop" + i, tab.desktopSite);
-        }
-        super.onSaveInstanceState(outState);
-    }
-
-    private boolean restoreTabs(@Nullable Bundle state) {
-        if (state == null) {
-            return false;
-        }
-        int count = Math.min(state.getInt("tabCount", 0), MAX_TABS);
-        if (count <= 0) {
-            return false;
-        }
-        int active = Math.max(0, Math.min(state.getInt("activeTab", 0), count - 1));
-        for (int i = 0; i < count; i++) {
-            String url = state.getString("tabUrl" + i, "");
-            String title = state.getString("tabTitle" + i, getString(R.string.new_tab));
-            boolean start = state.getBoolean("tabStart" + i, url == null || url.isEmpty());
-            boolean desktop = state.getBoolean("tabDesktop" + i, false);
-            Bundle webState = state.getBundle("tabState" + i);
-
-            WebView wv = webViewFactory.createWebView(false);
-            Tab tab = new Tab(wv);
-            tab.url = url == null ? "" : url;
-            tab.pageHost = extractDomain(tab.url);
-            tab.title = title;
-            tab.start = start;
-            tab.sniffer = createSniffer(tab);
-            tabs.add(tab);
-            webViewFactory.installScriptlets(tab);
-            webContainer.addView(wv, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            wv.setVisibility(View.GONE);
-            if (desktop) {
-                tab.desktopSite = true;
-                tab.mobileUserAgent = wv.getSettings().getUserAgentString();
-                wv.getSettings().setUserAgentString(DESKTOP_USER_AGENT);
-            }
-            if (!start && !tab.url.isEmpty()) {
-                if (i == active) {
-                    boolean restored = webState != null && wv.restoreState(webState) != null;
-                    if (!restored) {
-                        wv.loadUrl(tab.url);
-                    }
-                } else {
-                    tab.pendingUrl = tab.url; // lazy: loads on first select
-                }
-            }
-        }
-        rebuildTabStrip();
-        selectTab(active);
-        return true;
     }
 
     @Override
@@ -5063,13 +4014,7 @@ public class MainActivity extends AppCompatActivity {
         if (activeTab != null && activeTab.start) {
             renderBookmarks();
         }
-        if (tabOverviewGrid != null && tabSwitcherDialog != null
-                && tabSwitcherDialog.isShowing()) {
-            if (tabOverviewGrid.getLayoutManager() instanceof GridLayoutManager) {
-                ((GridLayoutManager) tabOverviewGrid.getLayoutManager())
-                        .setSpanCount(calculateTabGridSpanCount());
-            }
-        }
+        tabManager.updateOverviewSpanCount();
     }
 
     @Override
@@ -5078,14 +4023,7 @@ public class MainActivity extends AppCompatActivity {
             exitFullscreen();
         }
         permissionManager.onDestroy();
-        if (tabActionSheet != null) {
-            tabActionSheet.dismiss();
-            tabActionSheet = null;
-        }
-        if (tabSwitcherDialog != null) {
-            tabSwitcherDialog.dismiss();
-            tabSwitcherDialog = null;
-        }
+        tabManager.dismissDialogs();
         if (browserSettings.isClearCookiesOnExit() && isFinishing()) {
             CookieManager.getInstance().removeAllCookies(null);
             CookieManager.getInstance().flush();
@@ -5103,13 +4041,7 @@ public class MainActivity extends AppCompatActivity {
         }
         FastDownloadManager.get(this).removeListener(mediaDownloadListener);
         mediaDownloadRows.clear();
-        for (Tab tab : new ArrayList<>(tabs)) {
-            releaseTab(tab);
-        }
-        tabs.clear();
-        activeTabIndex = -1;
-        webView = null;
-        mediaSniffer = null;
+        tabManager.releaseAllTabs();
         super.onDestroy();
     }
 }

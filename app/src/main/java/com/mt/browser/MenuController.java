@@ -89,18 +89,18 @@ final class MenuController {
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_ghost,
                 host.getString(R.string.incognito_mode),
                 activeMenuTab != null && activeMenuTab.incognito, v -> {
-            dialog.dismiss(); host.addPrivateTab();
+            dialog.dismiss(); host.tabManager.addPrivateTab();
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_square_plus,
                 host.getString(R.string.new_tab), false, v -> {
             dialog.dismiss();
-            if (host.addStartTab(true) == null) {
+            if (host.tabManager.addStartTab(true) == null) {
                 Toast.makeText(host, R.string.tab_limit, Toast.LENGTH_SHORT).show();
             }
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_layers,
                 host.getString(R.string.tabs), false, v -> {
-            dialog.dismiss(); host.showTabsDialog();
+            dialog.dismiss(); host.tabManager.showTabsDialog();
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_share,
                 host.getString(R.string.share), false, v -> {
@@ -405,14 +405,14 @@ final class MenuController {
 
         addQuickAction(row, R.drawable.ic_new_tab, host.getString(R.string.new_tab), v -> {
             dialog.dismiss();
-            if (host.addStartTab(true) == null) {
+            if (host.tabManager.addStartTab(true) == null) {
                 Toast.makeText(host, R.string.tab_limit, Toast.LENGTH_SHORT).show();
             }
         });
         addQuickAction(row, R.drawable.ic_switch_incognito,
                 host.getString(R.string.private_tab_short), v -> {
             dialog.dismiss();
-            host.addPrivateTab();
+            host.tabManager.addPrivateTab();
         });
         addQuickAction(row, R.drawable.ic_history, host.getString(R.string.history), v -> {
             dialog.dismiss();

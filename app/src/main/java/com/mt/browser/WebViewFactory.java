@@ -114,7 +114,7 @@ final class WebViewFactory {
             public WebResourceResponse shouldInterceptRequest(WebView view,
                                                                 WebResourceRequest request) {
                 if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "shouldInterceptRequest: " + request.getUrl() + " mainFrame=" + request.isForMainFrame());
-                Tab tab = host.findTab(view);
+                Tab tab = host.tabManager.findTab(view);
                 if (tab != null && request.isForMainFrame()) {
                     // Cache the host once per navigation instead of parsing tab.url for
                     // every subresource request on host page.
@@ -145,7 +145,7 @@ final class WebViewFactory {
                     view.evaluateJavascript(MediaBridge.script(), null);
                     if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "Fallback script injection");
                 }
-                Tab tab = host.findTab(view);
+                Tab tab = host.tabManager.findTab(view);
                 if (tab != null && !tab.cosmeticInjected) {
                     tab.cosmeticInjected = true;
                     injectCosmeticCss(view);
@@ -155,7 +155,7 @@ final class WebViewFactory {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onPageStarted: " + url);
-                Tab tab = host.findTab(view);
+                Tab tab = host.tabManager.findTab(view);
                 if (tab != null) {
                     tab.url = url;
                     tab.title = "";
@@ -163,7 +163,7 @@ final class WebViewFactory {
                     tab.pageHost = host.extractDomain(url);
                     tab.preview = null;
                     tab.previewUnavailable = false;
-                    host.refreshTabCard(tab);
+                    host.tabManager.refreshTabCard(tab);
                 }
                 if (view == host.webView) {
                     host.showProgress();
@@ -175,7 +175,7 @@ final class WebViewFactory {
             @Override
             public void onPageFinished(WebView view, String url) {
                 if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onPageFinished: " + url);
-                Tab tab = host.findTab(view);
+                Tab tab = host.tabManager.findTab(view);
                 if (tab != null) {
                     tab.url = url;
                     tab.pageHost = host.extractDomain(url);
@@ -183,7 +183,7 @@ final class WebViewFactory {
                         tab.clearHistoryPending = false;
                         view.clearHistory();
                     }
-                    host.refreshTabCard(tab);
+                    host.tabManager.refreshTabCard(tab);
                 }
                 if (view == host.webView) {
                     host.hideProgress();
@@ -210,7 +210,7 @@ final class WebViewFactory {
 
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
-                Tab tab = host.findTab(view);
+                Tab tab = host.tabManager.findTab(view);
                 if (tab != null) {
                     tab.url = url;
                     tab.pageHost = host.extractDomain(url);
@@ -219,7 +219,7 @@ final class WebViewFactory {
                         String title = tab.title != null && !tab.title.isEmpty() ? tab.title : url;
                         host.historyStore.addVisit(title, url, false);
                     }
-                    host.refreshTabCard(tab);
+                    host.tabManager.refreshTabCard(tab);
                 }
                 if (view == host.webView) {
                     host.updateUrlBar(url);
@@ -231,7 +231,7 @@ final class WebViewFactory {
             @Override
             public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
                 if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onRenderProcessGone: didCrash=" + detail.didCrash() + " rendererPriorityAtExit=" + detail.rendererPriorityAtExit());
-                Tab tab = host.findTab(view);
+                Tab tab = host.tabManager.findTab(view);
                 if (tab == null) {
                     host.webContainer.removeView(view);
                     view.setWebChromeClient(null);
@@ -365,13 +365,13 @@ final class WebViewFactory {
 
             @Override
             public void onReceivedTitle(WebView view, String title) {
-                Tab tab = host.findTab(view);
+                Tab tab = host.tabManager.findTab(view);
                 if (tab == null) {
                     return;
                 }
                 String cleaned = title == null ? "" : title.trim();
                 tab.title = cleaned.isEmpty() ? tab.url : cleaned;
-                host.refreshTabCard(tab);
+                host.tabManager.refreshTabCard(tab);
                 if (view == host.webView) {
                     host.updatePageTitle();
                 }
@@ -392,12 +392,12 @@ final class WebViewFactory {
                 }
                 // Ad popups fire without a user gesture: keep them in the background so they
                 // never steal focus from the page the user is reading.
-                Tab opener = host.findTab(view);
+                Tab opener = host.tabManager.findTab(view);
                 // Popups opened from a private tab inherit its isolated profile and
                 // stay out of history / saved tab state just like their opener.
                 boolean privatePopup = opener != null && opener.incognito;
                 WebView popup = createWebView(privatePopup);
-                Tab tab = host.addTabWithWebView(popup, null, isUserGesture, false, privatePopup);
+                Tab tab = host.tabManager.addTabWithWebView(popup, null, isUserGesture, false, privatePopup);
                 if (tab == null) {
                     popup.destroy();
                     return false;
@@ -422,17 +422,17 @@ final class WebViewFactory {
             @Override
             public void onCloseWindow(WebView window) {
                 window.post(() -> {
-                    Tab tab = host.findTab(window);
+                    Tab tab = host.tabManager.findTab(window);
                     if (tab == null) {
                         return;
                     }
                     // A popup closing itself returns to the tab that opened it.
-                    if (host.canReturnToOpener(tab) && host.closePopupToOpener(tab)) {
+                    if (host.tabManager.canReturnToOpener(tab) && host.tabManager.closePopupToOpener(tab)) {
                         return;
                     }
                     int index = host.tabs.indexOf(tab);
                     if (index >= 0) {
-                        host.closeTab(index);
+                        host.tabManager.closeTab(index);
                     }
                 });
             }
@@ -542,7 +542,7 @@ final class WebViewFactory {
         });
 
         wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
-                host.enqueueDownload(url, userAgent, contentDisposition, mimeType, host.findTab(wv)));
+                host.enqueueDownload(url, userAgent, contentDisposition, mimeType, host.tabManager.findTab(wv)));
 
         wv.setOnLongClickListener(v -> host.handleLongPress(wv));
     }
