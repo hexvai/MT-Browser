@@ -85,7 +85,7 @@ public class PlayerActivity extends AppCompatActivity {
     public static final String EXTRA_TYPE = "com.mt.browser.extra.MEDIA_TYPE";
 
     private static final String STATE_POSITION = "state_position";
-    private static final String RESUME_PREFS = "player_resume";
+    static final String RESUME_PREFS = "player_resume";
     private boolean swiping;
     private boolean swipeBrightness;
     private float swipeLevel;
@@ -142,6 +142,8 @@ public class PlayerActivity extends AppCompatActivity {
 
     @Nullable
     private ExoPlayer player;
+    private final PlayerErrorListener playerErrorListener = new PlayerErrorListener();
+    private boolean activityStarted = false;
     private PlayerView playerView;
     private OkHttpDataSource.Factory httpFactory;
     private FrameLayout errorOverlay;
@@ -192,7 +194,6 @@ public class PlayerActivity extends AppCompatActivity {
     private int headerIndex = 0;
     /** Live-edge recoveries are capped so a broken stream can't loop forever. */
     private int liveRecoveryCount = 0;
-    private boolean wasPlayingBeforeStop = false;
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -257,6 +258,16 @@ public class PlayerActivity extends AppCompatActivity {
             playerTitle.setVisibility(View.VISIBLE);
         }
 
+        errorRetryBtn.setOnClickListener(v -> {
+            hideErrorOverlay();
+            // Start the fallback chain from the top again: a manual retry after every
+            // candidate failed should not be stuck on the last (also failing) guess.
+            mimeIndex = 0;
+            headerIndex = 0;
+            liveRecoveryCount = 0;
+            reload();
+        });
+
         buildMimeCandidates();
         buildHeaderProfiles();
 
@@ -276,6 +287,35 @@ public class PlayerActivity extends AppCompatActivity {
                     .getLong(resumeKey(currentUrl), 0);
         }
 
+        // Background playback: if this media is already playing in PlaybackService
+        // (activity was reclaimed, or return via the notification), reuse that exact
+        // player/session instead of creating a duplicate. A different media is an
+        // explicit replacement, so the old session is stopped first.
+        ExoPlayer shared = PlaybackService.getSharedPlayer();
+        if (shared != null && currentUrl.equals(PlaybackService.getSharedUrl())) {
+            player = shared;
+            httpFactory = new OkHttpDataSource.Factory(PLAYER_HTTP_CLIENT);
+            applyHeaderProfile(headerProfiles.get(headerIndex));
+            bindPlayerView();
+            PlaybackService.setActivityListener(player, playerErrorListener);
+            PlaybackService.attachAndStart(this, player, currentUrl, getIntent());
+            requestNotificationPermissionIfNeeded();
+            updateKeepScreenOn();
+            return;
+        }
+        if (shared != null) {
+            PlaybackService.shutdownPlayback(this, shared);
+        }
+        initializePlayer(startPosition, playWhenReady);
+        requestNotificationPermissionIfNeeded();
+    }
+
+    /**
+     * Creates the player and hands it to {@link PlaybackService}, which owns it (and
+     * the single media session) from here on: backgrounding, screen-off and activity
+     * reclaim keep audio playing; only explicit close releases it.
+     */
+    private void initializePlayer(long startPosition, boolean playWhenReady) {
         httpFactory = new OkHttpDataSource.Factory(PLAYER_HTTP_CLIENT);
         applyHeaderProfile(headerProfiles.get(headerIndex));
 
@@ -299,12 +339,22 @@ public class PlayerActivity extends AppCompatActivity {
                 .setLoadControl(loadControl)
                 .setHandleAudioBecomingNoisy(true)
                 .build();
-        player.addListener(new PlayerErrorListener());
+        // handleAudioFocus=true: calls/other apps duck or pause us, and playback
+        // resumes after transient focus loss. Headphone unplug pauses via
+        // setHandleAudioBecomingNoisy above; media buttons go through the session.
         player.setAudioAttributes(new AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                 .build(), true);
 
+        bindPlayerView();
+        PlaybackService.setActivityListener(player, playerErrorListener);
+        player.setPlayWhenReady(playWhenReady);
+        loadMedia(startPosition);
+        PlaybackService.attachAndStart(this, player, currentUrl, getIntent());
+    }
+
+    private void bindPlayerView() {
         playerView.setPlayer(player);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
         playerView.setControllerShowTimeoutMs(3000);
@@ -317,19 +367,37 @@ public class PlayerActivity extends AppCompatActivity {
                     playerTitle.setVisibility(
                             hasTitle && visibility == View.VISIBLE ? View.VISIBLE : View.GONE);
                 });
+    }
 
-        errorRetryBtn.setOnClickListener(v -> {
-            hideErrorOverlay();
-            // Start the fallback chain from the top again: a manual retry after every
-            // candidate failed should not be stuck on the last (also failing) guess.
-            mimeIndex = 0;
-            headerIndex = 0;
-            liveRecoveryCount = 0;
-            reload();
-        });
+    /**
+     * Notification/lock-screen controls need POST_NOTIFICATIONS on Android 13+.
+     * Playback itself works without it; the system may just hide the notification.
+     */
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                    new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 4102);
+        }
+    }
 
-        player.setPlayWhenReady(playWhenReady);
-        loadMedia(startPosition);
+    @Override
+    protected void onNewIntent(@NonNull android.content.Intent intent) {
+        super.onNewIntent(intent);
+        String url = intent.getStringExtra(EXTRA_URL);
+        if (url == null || url.equals(currentUrl)) {
+            // Return via the media notification: same player, nothing to reload.
+            setIntent(intent);
+            return;
+        }
+        // A different media while this player is on top: start fresh; the new
+        // activity stops the old session, and this one's destroy is guarded so it
+        // cannot release the new player.
+        android.content.Intent restart = new android.content.Intent(this, PlayerActivity.class);
+        restart.putExtras(intent);
+        startActivity(restart);
+        finish();
     }
 
     // ---------------------------------------------------------------------------------
@@ -340,10 +408,17 @@ public class PlayerActivity extends AppCompatActivity {
         if (player == null) {
             return;
         }
+        String title = currentTitle != null && !currentTitle.trim().isEmpty()
+                ? currentTitle.trim() : redactUrl(currentUrl);
         androidx.media3.common.MediaItem.Builder builder =
                 new androidx.media3.common.MediaItem.Builder()
                         .setUri(Uri.parse(currentUrl))
-                        .setMediaId(currentUrl);
+                        .setMediaId(currentUrl)
+                        .setMediaMetadata(new androidx.media3.common.MediaMetadata.Builder()
+                                .setTitle(title)
+                                .setDisplayTitle(title)
+                                .setArtist(getString(R.string.app_name))
+                                .build());
         String mime = mimeCandidates.get(mimeIndex);
         if (!MIME_AUTO.equals(mime)) {
             builder.setMimeType(mime);
@@ -762,7 +837,7 @@ public class PlayerActivity extends AppCompatActivity {
 
     /** Resume positions are keyed by a hash so signed media URLs are never stored. */
     @NonNull
-    private static String resumeKey(@NonNull String url) {
+    static String resumeKey(@NonNull String url) {
         try {
             byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
                     .digest(url.getBytes(StandardCharsets.UTF_8));
@@ -994,17 +1069,37 @@ public class PlayerActivity extends AppCompatActivity {
     @Override
     protected void onStart() {
         super.onStart();
-        if (wasPlayingBeforeStop && player != null) {
-            player.play();
+        activityStarted = true;
+        if (player == null) {
+            return;
         }
-        wasPlayingBeforeStop = false;
+        ExoPlayer shared = PlaybackService.getSharedPlayer();
+        if (shared == player) {
+            // Normal return from background/PiP: same player, reattach the video
+            // surface and make sure the service/session are running. Playback state
+            // is whatever the user left it as (playing, or paused via notification).
+            bindPlayerView();
+            PlaybackService.setActivityListener(player, playerErrorListener);
+            PlaybackService.attachAndStart(this, player, currentUrl, getIntent());
+        } else if (shared == null) {
+            // Playback was explicitly stopped from the notification while we were
+            // away. Recreate paused at the saved resume position; do not auto-play.
+            long resume = currentUrl == null ? 0
+                    : getSharedPreferences(RESUME_PREFS, MODE_PRIVATE)
+                            .getLong(resumeKey(currentUrl), 0);
+            initializePlayer(resume, false);
+        } else {
+            // A newer media replaced ours; this instance is stale.
+            finish();
+            return;
+        }
         updateKeepScreenOn();
     }
 
     /** Keeps the display awake while playing or buffering, not while paused/ended. */
     private void updateKeepScreenOn() {
         boolean keepOn = false;
-        if (player != null) {
+        if (activityStarted && player != null) {
             int state = player.getPlaybackState();
             keepOn = player.getPlayWhenReady()
                     && (state == Player.STATE_BUFFERING || state == Player.STATE_READY);
@@ -1031,11 +1126,14 @@ public class PlayerActivity extends AppCompatActivity {
     @Override
     protected void onStop() {
         super.onStop();
+        activityStarted = false;
         saveResumePosition();
-        if (player != null) {
-            wasPlayingBeforeStop = player.getPlayWhenReady()
-                    && player.getPlaybackState() != Player.STATE_ENDED;
-            player.pause();
+        // Background/screen-off: do NOT pause. PlaybackService keeps audio playing
+        // with notification and lock-screen controls. Detaching the PlayerView
+        // releases the video surface so only audio is decoded while away; onStart
+        // reattaches it. (PiP does not reach onStop, so PiP video is unaffected.)
+        if (playerView != null) {
+            playerView.setPlayer(null);
         }
         if (seekFeedback != null) {
             seekFeedback.removeCallbacks(hideSeekFeedbackRunnable);
@@ -1052,7 +1150,13 @@ public class PlayerActivity extends AppCompatActivity {
             seekFeedback.animate().cancel();
         }
         if (player != null) {
-            player.release();
+            PlaybackService.clearActivityListener(player, playerErrorListener);
+            if (isFinishing()) {
+                // Explicit close (Back/finish): stop playback and the service.
+                // Guarded inside, so a stale instance cannot kill a newer player.
+                PlaybackService.shutdownPlayback(this, player);
+            }
+            // Not finishing (system reclaim): PlaybackService keeps playing.
             player = null;
         }
         super.onDestroy();
@@ -1221,6 +1325,16 @@ public class PlayerActivity extends AppCompatActivity {
 
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
+            updateKeepScreenOn();
+        }
+
+        @Override
+        public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+            if (playWhenReady && player != null
+                    && PlaybackService.getSharedPlayer() == player) {
+                PlaybackService.attachAndStart(
+                        PlayerActivity.this, player, currentUrl, getIntent());
+            }
             updateKeepScreenOn();
         }
     }

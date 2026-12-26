@@ -7,6 +7,7 @@
         android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Requested at runtime only when a web page asks for camera/mic/location. -->
     <uses-permission android:name="android.permission.CAMERA" />
@@ -81,6 +82,7 @@
 
         <activity
             android:name=".PlayerActivity"
+            android:launchMode="singleTop"
             android:supportsPictureInPicture="true"
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
             android:exported="false"
@@ -91,6 +93,17 @@
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
             android:exported="false"
             android:theme="@style/Theme.MTBrowser" />
+
+        <!-- Background audio for the built-in player: one MediaSessionService,
+             notification + lock-screen + media-button controls. -->
+        <service
+            android:name=".PlaybackService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback">
+            <intent-filter>
+                <action android:name="androidx.media.session.MediaSessionService" />
+            </intent-filter>
+        </service>
 
         <service
             android:name=".DownloadService"
