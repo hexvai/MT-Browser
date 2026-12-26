@@ -380,4 +380,8 @@
     <string name="settings_short">Settings</string>
     <string name="block_element">Block an element</string>
     <string name="reset_hidden_elements">Reset hidden elements</string>
+    <string name="block_log">Block log</string>
+    <string name="block_log_empty">Nothing has been blocked on this page.</string>
+    <string name="clear_allowed">Clear allowed</string>
+    <string name="allow_host_question">Allow this address on all sites and reload?</string>
 </resources>

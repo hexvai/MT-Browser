@@ -129,7 +129,7 @@ final class WebViewFactory {
                     // Cache the host once per navigation instead of parsing tab.url for
                     // every subresource request on host page.
                     tab.pageHost = host.extractDomain(request.getUrl().toString());
-                    tab.blocked.set(0);
+                    tab.clearBlocked();
                     if (tab.sniffer != null) {
                         // New top-level navigation: reset here, in request order, so the new
                         // page's early requests can never be wiped by a late onPageStarted.
@@ -142,7 +142,7 @@ final class WebViewFactory {
                         tab == null ? null : tab.pageHost, request.isForMainFrame());
                 if (replaced != null) {
                     if (tab != null) {
-                        tab.blocked.incrementAndGet();
+                        tab.logBlocked(request.getUrl().toString());
                     }
                     return replaced;
                 }

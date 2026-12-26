@@ -170,6 +170,13 @@ final class MenuController {
                 }));
             }
         }
+        if (browsing && current != null) {
+            utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
+                    host.getString(R.string.block_log), false, v -> {
+                dialog.dismiss();
+                showBlockLog(current);
+            }));
+        }
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_list_filter,
                 host.getString(R.string.manage_filter_lists), false, v -> {
             dialog.dismiss(); host.browserSettings.showFilterListsDialog();
@@ -470,5 +477,37 @@ final class MenuController {
         Tab tab = host.tabManager.findTab(host.webView);
         int count = tab == null ? 0 : tab.blocked.get();
         return host.adBlocker.isEnabled() && count > 0 ? label + " (" + count + ")" : label;
+    }
+
+    /** Lists what was blocked on the page. Tapping an entry offers to allow its host. */
+    private void showBlockLog(Tab tab) {
+        String[] urls = tab.blockedUrls();
+        com.google.android.material.dialog.MaterialAlertDialogBuilder log =
+                new com.google.android.material.dialog.MaterialAlertDialogBuilder(host)
+                        .setTitle(R.string.block_log)
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setNeutralButton(R.string.clear_allowed,
+                                (d, which) -> host.adBlocker.clearAllowedHosts());
+        if (urls.length == 0) {
+            log.setMessage(R.string.block_log_empty);
+        } else {
+            log.setItems(urls, (d, which) -> {
+                String blockedHost = android.net.Uri.parse(urls[which]).getHost();
+                if (blockedHost == null) {
+                    return;
+                }
+                new com.google.android.material.dialog.MaterialAlertDialogBuilder(host)
+                        .setTitle(blockedHost)
+                        .setMessage(R.string.allow_host_question)
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(android.R.string.ok, (confirm, button) -> {
+                            host.adBlocker.allowHost(blockedHost);
+                            // Give the background rebuild a moment before reloading.
+                            host.webView.postDelayed(() -> host.webView.reload(), 1500);
+                        })
+                        .show();
+            });
+        }
+        log.show();
     }
 }

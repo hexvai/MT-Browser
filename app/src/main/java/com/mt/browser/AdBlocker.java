@@ -54,6 +54,7 @@ public final class AdBlocker {
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_CUSTOM_HOSTS = "custom_hosts";
     private static final String KEY_ALLOWED_SITES = "allowed_sites";
+    private static final String KEY_ALLOWED_HOSTS = "allowed_hosts";
 
     private static final String CACHE_DIR = "adblock";
     private static final String ENGINE_CACHE_NAME = "engine.bin";
@@ -114,7 +115,7 @@ public final class AdBlocker {
         // The built-in seed is tiny and gives instant protection while the real lists
         // are read from disk and parsed in the background.
         FilterEngine seedEngine = new FilterEngine();
-        seedEngine.addFilterList(buildSeed(getCustomHosts()));
+        seedEngine.addFilterList(buildSeed(getCustomHosts()) + allowRules());
         engine = seedEngine;
         scheduleRebuild();
 
@@ -178,7 +179,7 @@ public final class AdBlocker {
         }
         List<String> texts = filterTexts;
         List<String> customHosts = getCustomHosts();
-        String fingerprint = fingerprint(texts, customHosts);
+        String fingerprint = fingerprint(texts, customHosts) + allowRules().hashCode();
 
         FilterEngine cached = loadEngineCache(fingerprint);
         if (cached != null) {
@@ -188,7 +189,7 @@ public final class AdBlocker {
         }
 
         FilterEngine fresh = new FilterEngine();
-        fresh.addFilterList(buildSeed(customHosts));
+        fresh.addFilterList(buildSeed(customHosts) + allowRules());
         for (String text : texts) {
             if (text != null && !text.isEmpty()) {
                 fresh.addFilterList(text);
@@ -478,6 +479,29 @@ public final class AdBlocker {
     public void clearHiddenElements(@NonNull String host) {
         prefs.edit().remove("hidden:" + normalizeHost(host)).apply();
         notifyFiltersChanged();
+    }
+
+    /** Lets requests to one host load everywhere. */
+    public void allowHost(@NonNull String host) {
+        Set<String> hosts = new LinkedHashSet<>(
+                prefs.getStringSet(KEY_ALLOWED_HOSTS, Collections.emptySet()));
+        hosts.add(normalizeHost(host));
+        prefs.edit().putStringSet(KEY_ALLOWED_HOSTS, hosts).apply();
+        scheduleRebuild();
+    }
+
+    public void clearAllowedHosts() {
+        prefs.edit().remove(KEY_ALLOWED_HOSTS).apply();
+        scheduleRebuild();
+    }
+
+    private String allowRules() {
+        StringBuilder rules = new StringBuilder();
+        for (String host : new java.util.TreeSet<>(
+                prefs.getStringSet(KEY_ALLOWED_HOSTS, Collections.emptySet()))) {
+            rules.append("@@||").append(host).append("^\n");
+        }
+        return rules.toString();
     }
 
     /** True when the user turned blocking off for this site. */

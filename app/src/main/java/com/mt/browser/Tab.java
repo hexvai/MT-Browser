@@ -40,6 +40,28 @@ final class Tab {
     final java.util.concurrent.atomic.AtomicInteger blocked =
             new java.util.concurrent.atomic.AtomicInteger();
 
+    /** Latest blocked addresses on this page, newest first. */
+    private final java.util.ArrayDeque<String> blockLog = new java.util.ArrayDeque<>();
+
+    synchronized void logBlocked(@NonNull String url) {
+        blocked.incrementAndGet();
+        blockLog.remove(url);
+        blockLog.addFirst(url);
+        if (blockLog.size() > 100) {
+            blockLog.removeLast();
+        }
+    }
+
+    synchronized void clearBlocked() {
+        blocked.set(0);
+        blockLog.clear();
+    }
+
+    @NonNull
+    synchronized String[] blockedUrls() {
+        return blockLog.toArray(new String[0]);
+    }
+
     Tab(@NonNull WebView webView) {
         this.webView = webView;
     }
