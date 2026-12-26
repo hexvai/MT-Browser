@@ -2129,7 +2129,7 @@ final class BrowserController {
         if (addBtn != null) {
             addBtn.setOnClickListener(v -> {
                 dialog.dismiss();
-                host.showBookmarkDialog(null);
+                showBookmarkDialog(null);
             });
         }
         View importBtn = content.findViewById(R.id.bookmarksImportBtn);
@@ -2174,17 +2174,17 @@ final class BrowserController {
             String hostName = host.extractDomain(bookmark.url);
             domain.setText(hostName.isEmpty() ? bookmark.url : hostName);
             if (host.faviconLoader != null) {
-                host.faviconLoader.load(bookmark.url, favicon, host.iconFor(bookmark.url));
+                host.faviconLoader.load(bookmark.url, favicon, iconFor(bookmark.url));
             } else {
-                favicon.setImageResource(host.iconFor(bookmark.url));
+                favicon.setImageResource(iconFor(bookmark.url));
             }
             row.setOnClickListener(v -> {
                 dialog.dismiss();
-                host.openBookmark(bookmark.url);
+                openBookmark(bookmark.url);
             });
             row.setOnLongClickListener(v -> {
                 dialog.dismiss();
-                host.showBookmarkOptions(bookmark);
+                showBookmarkOptions(bookmark);
                 return true;
             });
             list.addView(row);
@@ -2399,14 +2399,14 @@ final class BrowserController {
 
         // Load favicon
         if (host.faviconLoader != null) {
-            host.faviconLoader.load(item.url, favicon, host.iconFor(item.url));
+            host.faviconLoader.load(item.url, favicon, iconFor(item.url));
         } else {
-            favicon.setImageResource(host.iconFor(item.url));
+            favicon.setImageResource(iconFor(item.url));
         }
 
         // Click to open
         itemView.setOnClickListener(v -> {
-            host.openBookmark(item.url);
+            openBookmark(item.url);
             if (dialog != null) dialog.dismiss();
         });
 

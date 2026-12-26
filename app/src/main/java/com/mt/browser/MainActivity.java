@@ -404,14 +404,6 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    // ------------------------------------------------------------------------------------
-    // Address bar suggestions (Chrome-style local completions)
-    // ------------------------------------------------------------------------------------
-
-    // ------------------------------------------------------------------------------------
-    // Bookmark current page
-    // ------------------------------------------------------------------------------------
-
     private void setupBottomNavigation() {
         findViewById(R.id.navHome).setOnClickListener(v -> {
             setBottomNavActive(R.id.navHome);
@@ -757,12 +749,6 @@ public class MainActivity extends AppCompatActivity {
 
 
 
-    /** Shows history bottom sheet. */
-    /**
-     * Loads one page of history. When {@code append} is false the list is reset
-     * first. Day headers are de-duplicated so a page boundary inside one day does
-     * not create a second "Today" header.
-     */
     /** Creates the per-tab sniffer and keeps the footer button in sync for the active tab. */
     @NonNull
     MediaSniffer createSniffer(@NonNull final Tab tab) {
@@ -805,7 +791,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // ------------------------------------------------------------------------------------
-    // Tabs
+    // Shared helpers and media state
     // ------------------------------------------------------------------------------------
 
 
@@ -828,25 +814,7 @@ public class MainActivity extends AppCompatActivity {
         return Math.round(getResources().getDisplayMetrics().density * value);
     }
 
-    // ------------------------------------------------------------------------------------
-    // Page source
-    // ------------------------------------------------------------------------------------
-
-    // ------------------------------------------------------------------------------------
-    // Media list
-    // ------------------------------------------------------------------------------------
-
-    // ------------------------------------------------------------------------------------
-    // Media downloads
-    // ------------------------------------------------------------------------------------
-
-    /** Same header set browserController.playMedia() sends to the player, reused for the original URL fetch. */
-    /**
-     * Builds a file name from the original media URL, keeping its path segment and
-     * media extension. URLs whose path has no media extension (common for signed CDN
-     * links) get the extension implied by the detected media type.
-     */
-    /** Fallback when the in-app engine refuses the link (for example an invalid URL). */
+    /** Copies text to the clipboard, marking it sensitive on Android 13+. */
     void copyToClipboard(@NonNull String text) {
         ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (clipboard != null) {
@@ -861,23 +829,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** Compact form of a 32-char hex string, matching the extension's popup style. */
-    // ------------------------------------------------------------------------------------
-    // Navigation / URL handling
-    // ------------------------------------------------------------------------------------
-
-    /** Rebuilds the start screen's bookmarks grid. */
-    /** Cleans a bookmark title for display: removes scheme, www, path. */
-    /** Walks up from a child view to its enclosing TextInputLayout (null if none). */
-    /** Shows the add (bookmark == null) or edit dialog. */
-    /** Long-press menu for a bookmark tile. Shows a Material bottom sheet. */
-    /** Adds a scheme to bare hosts so "example.com" becomes a usable URL. */
-    /** Loads a URL in the active tab, leaving the start screen if it is visible. */
-    /** Shows the centered start screen for the current tab. */
-    /**
-     * Shows or hides the start screen and the active tab's WebView together.
-     * The bottom navigation stays available on the start screen.
-     */
+    /** Returns the active tab, or null when no tab is selected. */
     @Nullable
     Tab getActiveTab() {
         if (activeTabIndex < 0 || activeTabIndex >= tabs.size()) {
@@ -886,18 +838,6 @@ public class MainActivity extends AppCompatActivity {
         return tabs.get(activeTabIndex);
     }
 
-    /**
-     * Turns address-bar input into a URL, falling back to a search query.
-     */
-    /**
-     * @return true when the URL was handled outside the WebView.
-     */
-    /**
-     * Entry point for every download trigger (WebView download listener, link menu, image
-     * save). On Android 9 and older the storage permission is requested first so the file
-     * can land in the public Downloads folder.
-     */
-    /** Engine failures fall back to the platform downloader. */
     @Override
     public void onRequestPermissionsResult(int requestCode,
                                            @NonNull String[] permissions,
@@ -906,7 +846,6 @@ public class MainActivity extends AppCompatActivity {
         permissionManager.onRequestPermissionsResult(requestCode, grantResults);
     }
 
-    /** Continues downloads/media requests after the legacy storage permission prompt. */
     /** Short, readable site name for dialog titles. */
     @NonNull
     String hostLabel(@Nullable String url) {
