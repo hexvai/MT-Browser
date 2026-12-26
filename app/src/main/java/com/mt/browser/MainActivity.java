@@ -136,7 +136,7 @@ public class MainActivity extends AppCompatActivity {
 
     private static final String ROW_TYPE_KEY = "KEY";
 
-    private WebView webView; // Currently active tab's WebView.
+    WebView webView; // Currently active tab's WebView.
 
     // Runtime permission prompts, file upload chooser and notification permission.
     private final PermissionManager permissionManager = new PermissionManager(this);
@@ -162,6 +162,7 @@ public class MainActivity extends AppCompatActivity {
     private int floatingRestoreRetries;
     private int lastMediaBadgeCount;
     final BrowserSettings browserSettings = new BrowserSettings(this);
+    final MenuController menuController = new MenuController(this);
     AdBlocker adBlocker;
     private MediaSniffer mediaSniffer;
     /** Cached private WebKit profile once the provider has created it in this process. */
@@ -231,7 +232,7 @@ public class MainActivity extends AppCompatActivity {
                         } else if (result.getResultCode() == DownloadActivity.RESULT_TABS) {
                             showTabsDialog();
                         } else if (result.getResultCode() == DownloadActivity.RESULT_MENU) {
-                            showMainMenu();
+                            menuController.showMainMenu();
                         } else if (getActiveTab() == null || getActiveTab().start) {
                             setBottomNavActive(R.id.navHome);
                         }
@@ -331,7 +332,7 @@ public class MainActivity extends AppCompatActivity {
 
         btnGo.setOnClickListener(v -> onGoClicked());
         btnTabs.setOnClickListener(v -> showTabsDialog());
-        btnMore.setOnClickListener(v -> showMainMenu());
+        btnMore.setOnClickListener(v -> menuController.showMainMenu());
         setupScreenshotChrome();
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
@@ -396,7 +397,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** Asks before closing the app so a stray back press never drops the user out. */
-    private void confirmExit() {
+    void confirmExit() {
         if (isFinishing()) {
             return;
         }
@@ -967,7 +968,7 @@ public class MainActivity extends AppCompatActivity {
         updateNavButtons();
     }
 
-    private void updateShieldIcon() {
+    void updateShieldIcon() {
         if (btnShield != null) {
             btnShield.setAlpha(adBlocker != null && adBlocker.isEnabled() ? 1f : 0.35f);
         }
@@ -1536,7 +1537,7 @@ public class MainActivity extends AppCompatActivity {
         });
         findViewById(R.id.navMenu).setOnClickListener(v -> {
             setBottomNavActive(R.id.navMenu);
-            showMainMenu();
+            menuController.showMainMenu();
         });
         setBottomNavActive(R.id.navHome);
     }
@@ -1618,208 +1619,11 @@ public class MainActivity extends AppCompatActivity {
 
 
 
-    /** Premium dark glass menu: 4-column cards grouped into primary and utility sections. */
-    private void showMainMenu() {
-        if (adBlocker == null) {
-            return;
-        }
-        Tab activeMenuTab = getActiveTab();
-        boolean browsing = activeMenuTab != null && !activeMenuTab.start && webView != null;
-        boolean night = browserSettings.isNightModeActive();
-        boolean snifferOn = activeMenuTab != null && activeMenuTab.sniffer != null
-                && activeMenuTab.sniffer.isEnabled();
-
-        BottomSheetDialog dialog = new MTBottomSheetDialog(this);
-        View content = getLayoutInflater().inflate(R.layout.dialog_main_menu, null);
-        TextView subtitle = content.findViewById(R.id.menuSubtitle);
-        if (subtitle != null) {
-            String host = browsing ? extractDomain(activeMenuTab.url) : "";
-            subtitle.setText(host == null || host.isEmpty()
-                    ? getString(R.string.menu_subtitle)
-                    : getString(R.string.menu_subtitle_host, host));
-        }
-        View closeBtn = content.findViewById(R.id.menuClose);
-        if (closeBtn != null) {
-            closeBtn.setOnClickListener(v -> dialog.dismiss());
-        }
-
-        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
-        float widthDp = metrics.widthPixels / metrics.density;
-        boolean compact = widthDp < 360f;
-        boolean wide = widthDp >= 480f;
-
-        android.widget.ScrollView scroll = content.findViewById(R.id.menuScroll);
-        LinearLayout container = content.findViewById(R.id.menuContainer);
-
-        // Primary browser actions.
-        java.util.List<MenuGlassSpec> primary = new java.util.ArrayList<>();
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_moon,
-                getString(R.string.night_mode), night, v -> {
-            browserSettings.setThemeMode(night ? 1 : 2);
-            dialog.dismiss();
-            browserSettings.applyThemeMode();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_bookmark,
-                getString(R.string.bookmarks), false, v -> {
-            dialog.dismiss(); showBookmarksDialog();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_bookmark_plus,
-                getString(R.string.add_bookmark), false, v -> {
-            dialog.dismiss(); if (browsing) showBookmarkDialog(null);
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_history,
-                getString(R.string.history), false, v -> {
-            dialog.dismiss(); showHistoryDialog();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_download,
-                getString(R.string.downloads), false, v -> {
-            dialog.dismiss(); openDownloads();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_ghost,
-                getString(R.string.incognito_mode),
-                activeMenuTab != null && activeMenuTab.incognito, v -> {
-            dialog.dismiss(); addPrivateTab();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_square_plus,
-                getString(R.string.new_tab), false, v -> {
-            dialog.dismiss();
-            if (addStartTab(true) == null) {
-                Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
-            }
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_layers,
-                getString(R.string.tabs), false, v -> {
-            dialog.dismiss(); showTabsDialog();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_share,
-                getString(R.string.share), false, v -> {
-            dialog.dismiss(); if (browsing) shareCurrentPage();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_text_search,
-                getString(R.string.find_in_page), false, v -> {
-            dialog.dismiss(); if (browsing) showFindInPageDialog();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_languages,
-                getString(R.string.translate_page), false, v -> {
-            dialog.dismiss(); if (browsing) translateCurrentPage();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_monitor,
-                getString(R.string.desktop_site),
-                activeMenuTab != null && activeMenuTab.desktopSite, v -> {
-            dialog.dismiss(); if (browsing) toggleDesktopSite();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_cast,
-                getString(R.string.capture_media), snifferOn, v -> {
-            Tab tab = getActiveTab();
-            if (tab != null && tab.sniffer != null) {
-                tab.sniffer.setEnabled(!tab.sniffer.isEnabled());
-                updateMediaButton(tab.sniffer.size());
-            }
-            dialog.dismiss();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
-                getString(R.string.view_page_source), false, v -> {
-            dialog.dismiss(); if (browsing) showPageSourceDialog();
-        }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_film,
-                getString(R.string.view_page_resources), false, v -> {
-            dialog.dismiss(); showMediaListDialog();
-        }));
-
-        // Utility and settings actions.
-        java.util.List<MenuGlassSpec> utility = new java.util.ArrayList<>();
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
-                getString(R.string.adblock), adBlocker.isEnabled(), v -> {
-            adBlocker.toggle(); updateShieldIcon(); dialog.dismiss();
-        }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_list_filter,
-                getString(R.string.manage_filter_lists), false, v -> {
-            dialog.dismiss(); browserSettings.showFilterListsDialog();
-        }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_wrench,
-                getString(R.string.tools), false, v -> {
-            dialog.dismiss(); browserSettings.showSettingsDialog();
-        }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_settings,
-                getString(R.string.settings_short), false, v -> {
-            dialog.dismiss(); browserSettings.showSettingsDialog();
-        }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_search,
-                getString(R.string.search_engine), false, v -> {
-            dialog.dismiss(); browserSettings.showSearchEngineDialog();
-        }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_palette,
-                getString(R.string.appearance), false, v -> {
-            dialog.dismiss(); browserSettings.showAppearanceDialog();
-        }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_cookie,
-                getString(R.string.clear_cookies), false, v -> {
-            dialog.dismiss(); browserSettings.confirmClearCookies();
-        }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_trash,
-                getString(R.string.clear_browsing_data), false, v -> {
-            dialog.dismiss(); browserSettings.showClearBrowsingDataDialog();
-        }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_info,
-                getString(R.string.about_browser), false, v -> {
-            dialog.dismiss(); browserSettings.showAboutDialog();
-        }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_power,
-                getString(R.string.exit_browser), false, v -> {
-            dialog.dismiss(); confirmExit();
-        }));
-
-        addGlassMenuSection(container, getString(R.string.menu_section_primary),
-                primary, compact, wide);
-        addGlassMenuSection(container, getString(R.string.menu_section_utility),
-                utility, compact, wide);
-
-        dialog.setContentView(content);
-        dialog.show();
-        View sheet = dialog.findViewById(com.google.android.material.R.id.design_bottom_sheet);
-        if (sheet != null) {
-            sheet.setBackgroundColor(android.graphics.Color.TRANSPARENT);
-        }
-        com.google.android.material.bottomsheet.BottomSheetBehavior<FrameLayout> behavior =
-                dialog.getBehavior();
-        behavior.setSkipCollapsed(true);
-        behavior.setState(
-                com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED);
-        if (scroll != null) {
-            scroll.post(() -> {
-                if (!dialog.isShowing()) {
-                    return;
-                }
-                View sheetView = dialog.findViewById(
-                        com.google.android.material.R.id.design_bottom_sheet);
-                if (sheetView == null || !(sheetView.getParent() instanceof View)) {
-                    return;
-                }
-                View parent = (View) sheetView.getParent();
-                fitSheetScrollHeight(dialog, content, scroll);
-                final int[] lastSize = {parent.getWidth(), parent.getHeight()};
-                parent.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-                    int newWidth = r - l;
-                    int newHeight = b - t;
-                    if (newWidth == lastSize[0] && newHeight == lastSize[1]) {
-                        return;
-                    }
-                    lastSize[0] = newWidth;
-                    lastSize[1] = newHeight;
-                    if (!dialog.isShowing()) {
-                        return;
-                    }
-                    scroll.post(() -> fitSheetScrollHeight(dialog, content, scroll));
-                });
-            });
-        }
-    }
-
     /**
      * Sizes a sheet's scroll viewport to its content, capped by the real space inside the
      * bottom sheet. Keeps the panel within the screen so nothing is cut off.
      */
-    private void fitSheetScrollHeight(@NonNull BottomSheetDialog dialog, @NonNull View content,
+    void fitSheetScrollHeight(@NonNull BottomSheetDialog dialog, @NonNull View content,
                                       @Nullable View scroll) {
         if (scroll == null || !dialog.isShowing() || !(content instanceof ViewGroup)) {
             return;
@@ -1882,209 +1686,8 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private static final class MenuGlassSpec {
-        final int iconRes;
-        final String label;
-        final boolean active;
-        final View.OnClickListener click;
 
-        MenuGlassSpec(int iconRes, String label, boolean active, View.OnClickListener click) {
-            this.iconRes = iconRes;
-            this.label = label;
-            this.active = active;
-            this.click = click;
-        }
-    }
-
-    private void addGlassMenuSection(@NonNull LinearLayout container, @NonNull String title,
-                                     @NonNull java.util.List<MenuGlassSpec> specs,
-                                     boolean compact, boolean wide) {
-        View header = getLayoutInflater().inflate(R.layout.item_menu_section, container, false);
-        TextView titleView = header.findViewById(R.id.menuSectionTitle);
-        titleView.setText(title);
-        container.addView(header);
-
-        LinearLayout grid = new LinearLayout(this);
-        grid.setOrientation(LinearLayout.VERTICAL);
-        int hPad = dp(compact ? 8 : 16);
-        grid.setPadding(hPad, 0, hPad, dp(4));
-        container.addView(grid, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        int cardMinHeight = dp(wide ? 96 : compact ? 82 : 88);
-        int margin = dp(compact ? 2 : 4);
-        for (int i = 0; i < specs.size(); i += 4) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setBaselineAligned(false);
-            row.setMinimumHeight(cardMinHeight + margin * 2);
-            for (int j = 0; j < 4; j++) {
-                int idx = i + j;
-                LinearLayout.LayoutParams cellParams = new LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-                cellParams.setMargins(margin, margin, margin, margin);
-                if (idx < specs.size()) {
-                    View cell = getLayoutInflater().inflate(
-                            R.layout.item_menu_glass_card, row, false);
-                    cell.setMinimumHeight(cardMinHeight);
-                    bindGlassMenuCell(cell, specs.get(idx), idx % 2 == 1, compact, wide);
-                    row.addView(cell, cellParams);
-                } else {
-                    row.addView(new View(this), cellParams);
-                }
-            }
-            // Wrap content so taller labels (large fonts / narrow screens) are never clipped.
-            grid.addView(row, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        }
-    }
-
-    private void bindGlassMenuCell(@NonNull View cell, @NonNull MenuGlassSpec spec,
-                                   boolean purpleAccent, boolean compact, boolean wide) {
-        FrameLayout iconWrap = cell.findViewById(R.id.menuCardIconWrap);
-        ImageView icon = cell.findViewById(R.id.menuCardIcon);
-        TextView label = cell.findViewById(R.id.menuCardLabel);
-        icon.setImageResource(spec.iconRes);
-        label.setText(spec.label);
-        cell.setContentDescription(spec.label);
-
-        if (spec.active) {
-            cell.setBackgroundResource(R.drawable.bg_menu_card_active);
-            iconWrap.setBackgroundResource(R.drawable.bg_menu_icon_active);
-            icon.setColorFilter(0xFFFFFFFF);
-            label.setTextColor(0xFFF5F8FF);
-        } else {
-            cell.setBackgroundResource(R.drawable.bg_menu_card);
-            iconWrap.setBackgroundResource(purpleAccent
-                    ? R.drawable.bg_menu_icon_purple : R.drawable.bg_menu_icon);
-            icon.setColorFilter(purpleAccent ? 0xFFC7B7FF : 0xFFAFC6FF);
-            label.setTextColor(0xFFDDE5F7);
-        }
-
-        if (compact) {
-            label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10f);
-            label.setPadding(dp(1), 0, dp(1), 0);
-            FrameLayout.LayoutParams iconParams =
-                    (FrameLayout.LayoutParams) icon.getLayoutParams();
-            iconParams.width = dp(18);
-            iconParams.height = dp(18);
-            icon.setLayoutParams(iconParams);
-            ViewGroup.LayoutParams wrapParams = iconWrap.getLayoutParams();
-            wrapParams.width = dp(36);
-            wrapParams.height = dp(36);
-            iconWrap.setLayoutParams(wrapParams);
-            LinearLayout.LayoutParams labelParams =
-                    (LinearLayout.LayoutParams) label.getLayoutParams();
-            labelParams.topMargin = dp(6);
-            label.setLayoutParams(labelParams);
-        } else if (wide) {
-            label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        }
-
-        cell.setOnClickListener(spec.click);
-    }
-
-
-
-    private void showMenuPage(LinearLayout[] pages, TextView[] dotViews, int index) {
-        int active = resolveThemeColor(com.google.android.material.R.attr.colorOnSurface);
-        int inactive = resolveThemeColor(
-                com.google.android.material.R.attr.colorOnSurfaceVariant);
-        for (int i = 0; i < pages.length; i++) {
-            pages[i].setVisibility(i == index ? View.VISIBLE : View.GONE);
-            dotViews[i].setTextColor(i == index ? active : inactive);
-            dotViews[i].setAlpha(i == index ? 1f : 0.4f);
-        }
-    }
-
-    private void addMenuGridRow(LinearLayout page, View... cells) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        for (View cell : cells) {
-            row.addView(cell, new LinearLayout.LayoutParams(
-                    0, dp(74), 1f));
-        }
-        page.addView(row);
-    }
-
-    private View menuCell(int iconRes, String label, boolean active,
-                          View.OnClickListener click) {
-        int color = resolveThemeColor(active
-                ? com.google.android.material.R.attr.colorPrimary
-                : com.google.android.material.R.attr.colorOnSurface);
-        LinearLayout cell = new LinearLayout(this);
-        cell.setOrientation(LinearLayout.VERTICAL);
-        cell.setGravity(android.view.Gravity.CENTER);
-        cell.setPadding(dp(2), dp(8), dp(2), dp(8));
-        cell.setBackgroundResource(android.R.drawable.list_selector_background);
-        cell.setClickable(true);
-        cell.setFocusable(true);
-        cell.setContentDescription(label);
-        ImageView icon = new ImageView(this);
-        icon.setImageResource(iconRes);
-        icon.setColorFilter(color);
-        cell.addView(icon, new LinearLayout.LayoutParams(dp(24), dp(24)));
-        TextView text = new TextView(this);
-        text.setText(label);
-        text.setTextSize(12);
-        text.setTextColor(color);
-        text.setGravity(android.view.Gravity.CENTER);
-        text.setMaxLines(2);
-        text.setPadding(0, dp(6), 0, 0);
-        cell.addView(text);
-        cell.setOnClickListener(click);
-        return cell;
-    }
-
-    private void addMenuSection(@NonNull LinearLayout container, int titleRes) {
-        View section = getLayoutInflater().inflate(R.layout.menu_section, container, false);
-        TextView title = section.findViewById(R.id.menuSectionTitle);
-        title.setText(titleRes);
-        container.addView(section);
-    }
-
-    /** Four primary actions pinned to the top of the menu. */
-    private void addQuickActions(@NonNull LinearLayout container,
-                                 @NonNull BottomSheetDialog dialog) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(dp(8), dp(8), dp(8), dp(4));
-        container.addView(row, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        addQuickAction(row, R.drawable.ic_new_tab, getString(R.string.new_tab), v -> {
-            dialog.dismiss();
-            if (addStartTab(true) == null) {
-                Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
-            }
-        });
-        addQuickAction(row, R.drawable.ic_switch_incognito,
-                getString(R.string.private_tab_short), v -> {
-            dialog.dismiss();
-            addPrivateTab();
-        });
-        addQuickAction(row, R.drawable.ic_history, getString(R.string.history), v -> {
-            dialog.dismiss();
-            showHistoryDialog();
-        });
-        addQuickAction(row, R.drawable.ic_download, getString(R.string.downloads), v -> {
-            dialog.dismiss();
-            openDownloads();
-        });
-    }
-
-    private void addQuickAction(@NonNull LinearLayout row, int iconRes, @NonNull String label,
-                                @NonNull View.OnClickListener click) {
-        View tile = getLayoutInflater().inflate(R.layout.menu_quick_action, row, false);
-        ImageView icon = tile.findViewById(R.id.quickActionIcon);
-        icon.setImageResource(iconRes);
-        TextView text = tile.findViewById(R.id.quickActionLabel);
-        text.setText(label);
-        tile.setOnClickListener(click);
-        row.addView(tile);
-    }
-
-    private void showBookmarksDialog() {
+    void showBookmarksDialog() {
         BottomSheetDialog dialog = new MTBottomSheetDialog(this);
         bookmarksSheet = dialog;
         View content = getLayoutInflater().inflate(R.layout.dialog_bookmarks, null);
@@ -2290,7 +1893,7 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
-    private void shareCurrentPage() {
+    void shareCurrentPage() {
         String url = webView == null ? null : webView.getUrl();
         Tab tab = getActiveTab();
         if (url == null || url.isEmpty() || (tab != null && tab.start)
@@ -2308,7 +1911,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void showFindInPageDialog() {
+    void showFindInPageDialog() {
         if (webView == null) {
             return;
         }
@@ -2357,7 +1960,7 @@ public class MainActivity extends AppCompatActivity {
         dialog.show();
     }
 
-    private void translateCurrentPage() {
+    void translateCurrentPage() {
         String url = webView == null ? null : webView.getUrl();
         Tab tab = getActiveTab();
         if (url == null || url.isEmpty() || (tab != null && (tab.start || tab.incognito))) {
@@ -2374,7 +1977,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void toggleDesktopSite() {
+    void toggleDesktopSite() {
         Tab tab = getActiveTab();
         if (tab == null || tab.start || tab.webView.getUrl() == null) {
             Toast.makeText(this, R.string.desktop_site_desc, Toast.LENGTH_SHORT).show();
@@ -2832,7 +2435,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void updateMediaButton(int count) {
+    void updateMediaButton(int count) {
         updateFloatingMediaVisibility();
         if (floatingMedia != null) {
             floatingMedia.setContentDescription(count > 0
@@ -2948,12 +2551,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Nullable
-    private Tab addStartTab(boolean foreground) {
+    Tab addStartTab(boolean foreground) {
         return addStartTab(foreground, false);
     }
 
     @Nullable
-    private Tab addStartTab(boolean foreground, boolean incognito) {
+    Tab addStartTab(boolean foreground, boolean incognito) {
         WebView wv = createWebView(incognito);
         Tab tab = addTabWithWebView(wv, null, foreground, false, incognito);
         if (tab == null) {
@@ -3302,7 +2905,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** Full-screen premium tab overview: preview grid, swipe/X to close, long-press actions. */
-    private void showTabsDialog() {
+    void showTabsDialog() {
         if (tabs.isEmpty()) {
             addStartTab(true);
             return;
@@ -3905,7 +3508,7 @@ public class MainActivity extends AppCompatActivity {
     // Page source
     // ------------------------------------------------------------------------------------
 
-    private void showPageSourceDialog() {
+    void showPageSourceDialog() {
         Tab tab = getActiveTab();
         if (tab == null || tab.webView == null || tab.start) {
             Toast.makeText(this, R.string.no_page_loaded, Toast.LENGTH_SHORT).show();
@@ -3968,7 +3571,7 @@ public class MainActivity extends AppCompatActivity {
     // Media list
     // ------------------------------------------------------------------------------------
 
-    private void showMediaListDialog() {
+    void showMediaListDialog() {
         Tab tab = getActiveTab();
         if (tab == null || tab.sniffer == null) {
             return;
@@ -4716,7 +4319,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** Shows the add (bookmark == null) or edit dialog. */
-    private void showBookmarkDialog(@Nullable final BookmarkStore.Bookmark bookmark) {
+    void showBookmarkDialog(@Nullable final BookmarkStore.Bookmark bookmark) {
         View content = getLayoutInflater().inflate(R.layout.dialog_bookmark, null);
         final com.google.android.material.textfield.TextInputEditText titleInput = content.findViewById(R.id.bookmarkTitleInput);
         final com.google.android.material.textfield.TextInputEditText urlInput = content.findViewById(R.id.bookmarkUrlInput);
@@ -5574,7 +5177,7 @@ public class MainActivity extends AppCompatActivity {
                 ? View.VISIBLE : View.GONE);
     }
 
-    private void addPrivateTab() {
+    void addPrivateTab() {
         if (tabs.size() >= MAX_TABS) {
             Toast.makeText(this, R.string.tab_limit, Toast.LENGTH_SHORT).show();
             return;
