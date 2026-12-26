@@ -442,14 +442,14 @@ final class TabManager {
     }
 
     void rebuildTabStrip() {
-        if (btnTabs == null) {
+        if (host.btnTabs == null) {
             return;
         }
         TextView tabCountText = host.findViewById(R.id.tabCountText);
         if (tabCountText != null) {
             tabCountText.setText(String.valueOf(host.tabs.size()));
         }
-        btnTabs.setContentDescription(host.getResources().getQuantityString(
+        host.btnTabs.setContentDescription(host.getResources().getQuantityString(
                 R.plurals.tab_count_desc, host.tabs.size(), host.tabs.size()));
 
         TextView navTabsBadge = host.findViewById(R.id.navTabsBadge);
@@ -800,11 +800,11 @@ final class TabManager {
         ImageView icon = row.findViewById(R.id.tabActionIcon);
         TextView label = row.findViewById(R.id.tabActionLabel);
         icon.setImageResource(iconRes);
-        icon.setColorFilter(getColor(danger
+        icon.setColorFilter(host.getColor(danger
                 ? R.color.tab_switcher_danger : R.color.tab_switcher_icon));
         label.setText(labelRes);
         if (danger) {
-            label.setTextColor(getColor(R.color.tab_switcher_danger_text));
+            label.setTextColor(host.getColor(R.color.tab_switcher_danger_text));
         }
         row.setOnClickListener(click);
         list.addView(row);

@@ -172,7 +172,7 @@ public class MainActivity extends AppCompatActivity {
 
     FrameLayout webContainer;
     private View browserTopBar;
-    private LinearLayout btnTabs;
+    LinearLayout btnTabs;
     private View startScreen;
     private View bottomNavigation;
     private View bottomToolbar;
