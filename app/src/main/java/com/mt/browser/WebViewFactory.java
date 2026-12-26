@@ -281,7 +281,7 @@ final class WebViewFactory {
                     host.browserController.setDesktopSite(tab, true);
                 }
                 newWebView.setDownloadListener((dlUrl, ua, cd, mime, len) ->
-                        host.enqueueDownload(dlUrl, ua, cd, mime, tab));
+                        host.browserController.enqueueDownload(dlUrl, ua, cd, mime, tab));
 
                 // Re-add to container
                 host.webContainer.addView(newWebView, new FrameLayout.LayoutParams(
@@ -543,7 +543,7 @@ final class WebViewFactory {
         });
 
         wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
-                host.enqueueDownload(url, userAgent, contentDisposition, mimeType, host.tabManager.findTab(wv)));
+                host.browserController.enqueueDownload(url, userAgent, contentDisposition, mimeType, host.tabManager.findTab(wv)));
 
         wv.setOnLongClickListener(v -> host.handleLongPress(wv));
     }

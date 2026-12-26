@@ -269,7 +269,7 @@ final class PermissionManager {
             return;
         }
         if (requestCode == REQUEST_WRITE_STORAGE) {
-            host.onStoragePermissionResult(grantResults);
+            host.browserController.onStoragePermissionResult(grantResults);
         }
     }
 

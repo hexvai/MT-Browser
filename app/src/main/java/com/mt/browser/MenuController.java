@@ -134,7 +134,7 @@ final class MenuController {
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_film,
                 host.getString(R.string.view_page_resources), false, v -> {
-            dialog.dismiss(); host.showMediaListDialog();
+            dialog.dismiss(); host.browserController.showMediaListDialog();
         }));
 
         // Utility and settings actions.
