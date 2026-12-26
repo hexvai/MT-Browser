@@ -103,7 +103,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    private static final int MAX_TABS = 20;
+    static final int MAX_TABS = 20;
 
     /** Built-in completions for address-bar typing (e.g. "goo" -> google.com). */
     private static final String[][] POPULAR_SITES = {
@@ -139,13 +139,14 @@ public class MainActivity extends AppCompatActivity {
     WebView webView; // Currently active tab's WebView.
 
     // Runtime permission prompts, file upload chooser and notification permission.
-    private final PermissionManager permissionManager = new PermissionManager(this);
+    final PermissionManager permissionManager = new PermissionManager(this);
+    final WebViewFactory webViewFactory = new WebViewFactory(this);
     private final ActivityResultLauncher<Intent> fileChooserLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
             result -> permissionManager.onFileChooserResult(result));
 
     private EditText urlBar;
-    private ProgressBar progressBar;
+    ProgressBar progressBar;
     private ImageButton btnGo;
     private ImageButton btnBookmark;
     private ListPopupWindow suggestionPopup;
@@ -154,7 +155,7 @@ public class MainActivity extends AppCompatActivity {
     private View suggestionAnchor;
     private int suggestionGeneration;
     private boolean suppressSuggestionUpdates;
-    private View floatingMedia;
+    View floatingMedia;
     private TextView floatingMediaBadge;
     private View incognitoChip;
     private float floatingDownRawX, floatingDownRawY, floatingStartX, floatingStartY;
@@ -164,11 +165,11 @@ public class MainActivity extends AppCompatActivity {
     final BrowserSettings browserSettings = new BrowserSettings(this);
     final MenuController menuController = new MenuController(this);
     AdBlocker adBlocker;
-    private MediaSniffer mediaSniffer;
+    MediaSniffer mediaSniffer;
     /** Cached private WebKit profile once the provider has created it in this process. */
-    private Profile incognitoProfile;
+    Profile incognitoProfile;
 
-    private FrameLayout webContainer;
+    FrameLayout webContainer;
     private View browserTopBar;
     private LinearLayout btnTabs;
     private View startScreen;
@@ -240,13 +241,13 @@ public class MainActivity extends AppCompatActivity {
 
     // Read from the WebView network thread (findTab), so it must be thread-safe.
     final List<Tab> tabs = new CopyOnWriteArrayList<>();
-    private int activeTabIndex = -1;
+    int activeTabIndex = -1;
 
-    private View browserRoot;
-    private FrameLayout fullscreenContainer;
+    View browserRoot;
+    FrameLayout fullscreenContainer;
 
-    private View fullscreenView;
-    private WebChromeClient.CustomViewCallback fullscreenCallback;
+    View fullscreenView;
+    WebChromeClient.CustomViewCallback fullscreenCallback;
 
     // Pending download while the storage permission is being requested (API <= 28).
     private String pendingUrl;
@@ -418,503 +419,6 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
-    private void setupWebViewSettings(@NonNull WebView wv) {
-        WebSettings settings = wv.getSettings();
-        settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(true);
-        // Database storage is always on in modern WebView; no deprecated toggle.
-        settings.setUseWideViewPort(true);
-        settings.setLoadWithOverviewMode(true);
-        settings.setSupportZoom(true);
-        settings.setBuiltInZoomControls(true);
-        settings.setDisplayZoomControls(false);
-        settings.setMediaPlaybackRequiresUserGesture(true);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
-        settings.setDefaultTextEncodingName("utf-8");
-        settings.setSaveFormData(false); // never persist form/autofill data
-
-        // Popups (window.open) are routed to background tabs by onCreateWindow below.
-        settings.setSupportMultipleWindows(true);
-        settings.setJavaScriptCanOpenWindowsAutomatically(true);
-
-        // A browser should not read local files or content providers.
-        settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(false);
-    }
-
-    @NonNull
-    private WebView createWebView(boolean incognito) {
-        WebView wv = new WebView(this);
-        if (incognito) {
-            // Must be the very first WebView call: before settings, clients, script
-            // interfaces or navigation (AndroidX WebKit's Profile contract).
-            Profile profile = IncognitoProfile.bind(wv);
-            if (profile != null) {
-                incognitoProfile = profile;
-            }
-        }
-        wv.setLayoutParams(new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        setupWebViewSettings(wv);
-        setupWebViewClients(wv, incognito);
-        installMediaBridge(wv);
-        return wv;
-    }
-
-    private void setupWebViewClients(@NonNull final WebView wv, boolean incognito) {
-        configureCookiesForNewWebView(wv, incognito);
-
-        wv.setWebViewClient(new WebViewClient() {
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return handleUri(request.getUrl());
-            }
-
-            @SuppressWarnings("deprecation")
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                return handleUri(Uri.parse(url));
-            }
-
-@Nullable
-            @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view,
-                                                                WebResourceRequest request) {
-                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "shouldInterceptRequest: " + request.getUrl() + " mainFrame=" + request.isForMainFrame());
-                Tab tab = findTab(view);
-                if (tab != null && request.isForMainFrame()) {
-                    // Cache the host once per navigation instead of parsing tab.url for
-                    // every subresource request on this page.
-                    tab.pageHost = extractDomain(request.getUrl().toString());
-                    if (tab.sniffer != null) {
-                        // New top-level navigation: reset here, in request order, so the new
-                        // page's early requests can never be wiped by a late onPageStarted.
-                        tab.sniffer.onMainFrameRequest(request.getUrl(),
-                                request.getRequestHeaders());
-                    }
-                }
-                if (adBlocker != null
-                        && adBlocker.shouldBlock(request.getUrl().toString(),
-                        tab == null ? null : tab.pageHost,
-                        request.isForMainFrame())) {
-                    return adBlocker.emptyResponse();
-                }
-                if (tab != null && tab.sniffer != null && !request.isForMainFrame()) {
-                    tab.sniffer.onRequest(request.getUrl(), request.getRequestHeaders());
-                }
-                return super.shouldInterceptRequest(view, request);
-            }
-
-            @Override
-            public void onPageCommitVisible(WebView view, String url) {
-                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onPageCommitVisible: " + url);
-                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                    view.evaluateJavascript(MediaBridge.script(), null);
-                    if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "Fallback script injection");
-                }
-                Tab tab = findTab(view);
-                if (tab != null && !tab.cosmeticInjected) {
-                    tab.cosmeticInjected = true;
-                    injectCosmeticCss(view);
-                }
-            }
-
-            @Override
-            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onPageStarted: " + url);
-                Tab tab = findTab(view);
-                if (tab != null) {
-                    tab.url = url;
-                    tab.title = "";
-                    tab.cosmeticInjected = false;
-                    tab.pageHost = extractDomain(url);
-                    tab.preview = null;
-                    tab.previewUnavailable = false;
-                    refreshTabCard(tab);
-                }
-                if (view == webView) {
-                    showProgress();
-                    updateUrlBar(url);
-                    updateGoButton();
-                }
-            }
-
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onPageFinished: " + url);
-                Tab tab = findTab(view);
-                if (tab != null) {
-                    tab.url = url;
-                    tab.pageHost = extractDomain(url);
-                    if (tab.clearHistoryPending) {
-                        tab.clearHistoryPending = false;
-                        view.clearHistory();
-                    }
-                    refreshTabCard(tab);
-                }
-                if (view == webView) {
-                    hideProgress();
-                    if (tab == null || !tab.start) {
-                        updateUrlBar(url);
-                    }
-                    updateGoButton();
-
-                    // Save to history (skip start screen, failed loads, private tabs)
-                    if (tab != null && !tab.start && !tab.incognito
-                            && url != null && !url.isEmpty()
-                            && !url.startsWith("about:") && !url.startsWith("data:")
-                            && !url.startsWith("javascript:")) {
-                        String title = tab.title != null && !tab.title.isEmpty() ? tab.title : url;
-                        historyStore.addVisit(title, url, false);
-                    }
-                }
-                view.evaluateJavascript("window.__mtmScan&&window.__mtmScan()", null);
-                if (tab == null || !tab.cosmeticInjected) {
-                    injectCosmeticCss(view);
-                }
-                injectScriptletsFallback(view);
-            }
-
-            @Override
-            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
-                Tab tab = findTab(view);
-                if (tab != null) {
-                    tab.url = url;
-                    tab.pageHost = extractDomain(url);
-                    if (!isReload && !tab.start && !tab.incognito && url != null
-                            && (url.startsWith("http://") || url.startsWith("https://"))) {
-                        String title = tab.title != null && !tab.title.isEmpty() ? tab.title : url;
-                        historyStore.addVisit(title, url, false);
-                    }
-                    refreshTabCard(tab);
-                }
-                if (view == webView) {
-                    updateUrlBar(url);
-                    updateGoButton();
-                }
-            }
-
-            @android.annotation.TargetApi(26)
-            @Override
-            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
-                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onRenderProcessGone: didCrash=" + detail.didCrash() + " rendererPriorityAtExit=" + detail.rendererPriorityAtExit());
-                Tab tab = findTab(view);
-                if (tab == null) {
-                    webContainer.removeView(view);
-                    view.setWebChromeClient(null);
-                    view.setWebViewClient(null);
-                    view.removeJavascriptInterface(MediaBridge.NAME);
-                    view.destroy();
-                    return true;
-                }
-                final String url = tab.url;
-                final int index = tabs.indexOf(tab);
-                if (index < 0) {
-                    webContainer.removeView(view);
-                    view.destroy();
-                    return true;
-                }
-
-                // Clean up the dead WebView
-                webContainer.removeView(view);
-                view.stopLoading();
-                view.setWebChromeClient(null);
-                view.setWebViewClient(null);
-                view.removeJavascriptInterface(MediaBridge.NAME);
-                view.destroy();
-
-                // Remove script handler reference
-                removeScriptlets(tab);
-
-                // Create a new WebView for this tab and restore its full setup:
-                // sniffer/bridge binding, scriptlets, desktop UA, private-tab flags.
-                // Private tabs must be recreated directly on the private profile.
-                final WebView newWebView = createWebView(tab.incognito);
-                tab.webView = newWebView;
-                tab.incognitoProfile = tab.incognito
-                        && IncognitoProfile.profileOf(newWebView) != null;
-                if (tab.sniffer != null) {
-                    tab.sniffer.reset();
-                    Object bridge = newWebView.getTag();
-                    if (bridge instanceof MediaBridge) {
-                        ((MediaBridge) bridge).setSniffer(tab.sniffer);
-                    }
-                } else {
-                    tab.sniffer = createSniffer(tab);
-                }
-                installScriptlets(tab);
-                if (tab.desktopSite) {
-                    setDesktopSite(tab, true);
-                }
-                newWebView.setDownloadListener((dlUrl, ua, cd, mime, len) ->
-                        enqueueDownload(dlUrl, ua, cd, mime, tab));
-
-                // Re-add to container
-                webContainer.addView(newWebView, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                newWebView.setVisibility(index == activeTabIndex ? View.VISIBLE : View.GONE);
-
-                // If this was the active tab, update references
-                if (index == activeTabIndex) {
-                    webView = newWebView;
-                    mediaSniffer = tab.sniffer;
-                    updateMediaButton(tab.sniffer == null ? 0 : tab.sniffer.size());
-                    applyStartScreen(tab);
-                }
-
-                // Reload the URL if it was a real page (not start screen)
-                if (url != null && !url.isEmpty() && !url.startsWith("about:") && !tab.start) {
-                    newWebView.post(() -> newWebView.loadUrl(url));
-                }
-
-                // Show a brief message
-                runOnUiThread(() -> Toast.makeText(MainActivity.this,
-                        getString(R.string.renderer_crashed), Toast.LENGTH_SHORT).show());
-
-                return true; // We handled it, don't crash the app
-            }
-
-            @Override
-            public void onReceivedError(WebView view, android.webkit.WebResourceRequest request,
-                                        android.webkit.WebResourceError error) {
-                // Only handle main-frame errors
-                if (!request.isForMainFrame()) {
-                    return;
-                }
-                String errorUrl = request.getUrl().toString();
-                // Don't show error for blocked ad requests (they return 204/empty)
-                if (errorUrl.startsWith("about:") || errorUrl.startsWith("data:") || errorUrl.startsWith("javascript:")) {
-                    return;
-                }
-                showErrorPage(view, errorUrl, getErrorMessage(error.getErrorCode()));
-            }
-
-            @Override
-            public void onReceivedHttpError(WebView view, android.webkit.WebResourceRequest request,
-                                            android.webkit.WebResourceResponse errorResponse) {
-                // Only handle main-frame HTTP errors
-                if (!request.isForMainFrame()) {
-                    return;
-                }
-                // Keep the server's own error page (404/403/login walls carry real
-                // content and actions); only network failures get our error page.
-            }
-
-            @Override
-            public void onReceivedSslError(WebView view, android.webkit.SslErrorHandler handler,
-                                           android.net.http.SslError error) {
-                // Only handle main-frame SSL errors
-                if (view != webView) {
-                    handler.cancel();
-                    return;
-                }
-                // Cancel first (never proceed), then show our error page.
-                String errorUrl = view.getUrl();
-                handler.cancel();
-                showErrorPage(view, errorUrl, getString(R.string.error_ssl));
-            }
-        });
-
-        wv.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public void onProgressChanged(WebView view, int newProgress) {
-                if (view != webView) {
-                    return;
-                }
-                progressBar.setProgress(newProgress);
-                if (newProgress >= 100) {
-                    hideProgress();
-                } else {
-                    showProgress();
-                }
-                updateGoButton();
-            }
-
-            @Override
-            public void onReceivedTitle(WebView view, String title) {
-                Tab tab = findTab(view);
-                if (tab == null) {
-                    return;
-                }
-                String cleaned = title == null ? "" : title.trim();
-                tab.title = cleaned.isEmpty() ? tab.url : cleaned;
-                refreshTabCard(tab);
-                if (view == webView) {
-                    updatePageTitle();
-                }
-            }
-
-            @Override
-            public boolean onCreateWindow(WebView view, boolean isDialog,
-                                          boolean isUserGesture, Message resultMsg) {
-                if (!isUserGesture) {
-                    Toast.makeText(MainActivity.this,
-                            R.string.popup_blocked, Toast.LENGTH_SHORT).show();
-                    return false;
-                }
-                if (tabs.size() >= MAX_TABS) {
-                    Toast.makeText(MainActivity.this,
-                            R.string.tab_limit, Toast.LENGTH_SHORT).show();
-                    return false;
-                }
-                // Ad popups fire without a user gesture: keep them in the background so they
-                // never steal focus from the page the user is reading.
-                Tab opener = findTab(view);
-                // Popups opened from a private tab inherit its isolated profile and
-                // stay out of history / saved tab state just like their opener.
-                boolean privatePopup = opener != null && opener.incognito;
-                WebView popup = createWebView(privatePopup);
-                Tab tab = addTabWithWebView(popup, null, isUserGesture, false, privatePopup);
-                if (tab == null) {
-                    popup.destroy();
-                    return false;
-                }
-                // Remember which tab opened this popup so Back/window.close can return
-                // there instead of showing the popup's start screen.
-                tab.isPopup = true;
-                tab.opener = opener;
-                // The popup's URL arrives through the WebView transport, so never park it
-                // on the start screen.
-                tab.start = false;
-                if (popup == webView) {
-                    applyStartScreen(tab);
-                }
-                WebView.WebViewTransport transport =
-                        (WebView.WebViewTransport) resultMsg.obj;
-                transport.setWebView(popup);
-                resultMsg.sendToTarget();
-                return true;
-            }
-
-            @Override
-            public void onCloseWindow(WebView window) {
-                window.post(() -> {
-                    Tab tab = findTab(window);
-                    if (tab == null) {
-                        return;
-                    }
-                    // A popup closing itself returns to the tab that opened it.
-                    if (canReturnToOpener(tab) && closePopupToOpener(tab)) {
-                        return;
-                    }
-                    int index = tabs.indexOf(tab);
-                    if (index >= 0) {
-                        closeTab(index);
-                    }
-                });
-            }
-
-            @Override
-            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
-                                             FileChooserParams params) {
-                permissionManager.openFileChooser(callback, params);
-                return true;
-            }
-
-            @Override
-            public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
-                if (view != webView || isFinishing()) {
-                    result.cancel();
-                    return true;
-                }
-                new AlertDialog.Builder(MainActivity.this)
-                        .setTitle(hostLabel(url))
-                        .setMessage(message)
-                        .setPositiveButton(android.R.string.ok, (d, w) -> result.confirm())
-                        .setOnCancelListener(d -> result.cancel())
-                        .show();
-                return true;
-            }
-
-            @Override
-            public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
-                if (view != webView || isFinishing()) {
-                    result.cancel();
-                    return true;
-                }
-                new AlertDialog.Builder(MainActivity.this)
-                        .setTitle(hostLabel(url))
-                        .setMessage(message)
-                        .setPositiveButton(android.R.string.ok, (d, w) -> result.confirm())
-                        .setNegativeButton(android.R.string.cancel, (d, w) -> result.cancel())
-                        .setOnCancelListener(d -> result.cancel())
-                        .show();
-                return true;
-            }
-
-            @Override
-            public boolean onJsPrompt(WebView view, String url, String message,
-                                      String defaultValue, JsPromptResult result) {
-                if (view != webView || isFinishing()) {
-                    result.cancel();
-                    return true;
-                }
-                final EditText input = new EditText(MainActivity.this);
-                input.setSingleLine(true);
-                input.setText(defaultValue);
-                new AlertDialog.Builder(MainActivity.this)
-                        .setTitle(hostLabel(url))
-                        .setMessage(message)
-                        .setView(input)
-                        .setPositiveButton(android.R.string.ok,
-                                (d, w) -> result.confirm(input.getText().toString()))
-                        .setNegativeButton(android.R.string.cancel, (d, w) -> result.cancel())
-                        .setOnCancelListener(d -> result.cancel())
-                        .show();
-                return true;
-            }
-
-            @Override
-            public void onPermissionRequest(final PermissionRequest request) {
-                runOnUiThread(() -> permissionManager.handleWebPermission(request));
-            }
-
-            @Override
-            public void onGeolocationPermissionsShowPrompt(String origin,
-                                                           GeolocationPermissions.Callback callback) {
-                runOnUiThread(() -> permissionManager.handleGeolocationPrompt(origin, callback));
-            }
-
-            @Override
-            public void onShowCustomView(View view, CustomViewCallback callback) {
-                if (fullscreenView != null) {
-                    callback.onCustomViewHidden();
-                    return;
-                }
-                fullscreenView = view;
-                fullscreenCallback = callback;
-                fullscreenContainer.addView(view, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
-                fullscreenContainer.setVisibility(View.VISIBLE);
-                browserRoot.setVisibility(View.GONE);
-                // Keep the media-sniffer button visible over fullscreen video.
-                updateFloatingMediaVisibility();
-                if (floatingMedia != null) {
-                    floatingMedia.bringToFront();
-                }
-                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-
-                WindowInsetsControllerCompat controller =
-                        WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
-                controller.hide(WindowInsetsCompat.Type.systemBars());
-                controller.setSystemBarsBehavior(
-                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-            }
-
-            @Override
-            public void onHideCustomView() {
-                exitFullscreen();
-            }
-        });
-
-        wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
-                enqueueDownload(url, userAgent, contentDisposition, mimeType, findTab(wv)));
-
-        wv.setOnLongClickListener(v -> handleLongPress(wv));
-    }
-
     /** Screenshot-style chrome: shield/title/refresh on top,
      *  back/forward/home/tabs/menu at the bottom while browsing. */
     private void setupScreenshotChrome() {
@@ -986,7 +490,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void updatePageTitle() {
+    void updatePageTitle() {
         updateBookmarkButton();
         if (pageTitle == null) {
             return;
@@ -1614,7 +1118,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void setupAdBlocker() {
         adBlocker = new AdBlocker(this);
-        adBlocker.setListener(this::onAdblockChanged);
+        adBlocker.setListener(webViewFactory::onAdblockChanged);
     }
 
 
@@ -1986,7 +1490,7 @@ public class MainActivity extends AppCompatActivity {
         setDesktopSite(tab, !tab.desktopSite);
     }
 
-    private void setDesktopSite(@NonNull Tab tab, boolean enabled) {
+    void setDesktopSite(@NonNull Tab tab, boolean enabled) {
         android.webkit.WebSettings settings = tab.webView.getSettings();
         String url = tab.webView.getUrl();
         if (enabled) {
@@ -2381,7 +1885,7 @@ public class MainActivity extends AppCompatActivity {
 
     /** Creates the per-tab sniffer and keeps the footer button in sync for the active tab. */
     @NonNull
-    private MediaSniffer createSniffer(@NonNull final Tab tab) {
+    MediaSniffer createSniffer(@NonNull final Tab tab) {
         MediaSniffer.CookieProvider cookieProvider = null;
         if (tab.incognito && tab.incognitoProfile) {
             // Probe requests for a private tab must read the private profile's cookie
@@ -2410,31 +1914,6 @@ public class MainActivity extends AppCompatActivity {
         return sniffer;
     }
 
-    /**
-     * Exposes the JS bridge and installs the media hook at document start in every frame, so
-     * extension-less HLS/MP4 (detected by Content-Type) and video src are captured as well.
-     * The same hook also captures DASH (MPD) URLs and, silently, the ClearKey KID/key pair
-     * from the page's EME calls so DASH streams can be decrypted in {@link PlayerActivity}.
-     */
-    @SuppressLint("JavascriptInterface")
-    private void installMediaBridge(@NonNull WebView wv) {
-        MediaBridge bridge = new MediaBridge();
-        wv.addJavascriptInterface(bridge, MediaBridge.NAME);
-        wv.setTag(bridge);
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            try {
-                WebViewCompat.addDocumentStartJavaScript(
-                        wv, MediaBridge.script(), Collections.singleton("*"));
-                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "Document-start script injected");
-            } catch (Exception e) {
-                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "Document-start script failed: " + e);
-                // Falls back to onPageCommitVisible injection on the next page.
-            }
-        } else {
-            if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "DOCUMENT_START_SCRIPT not supported");
-        }
-    }
-
     void updateMediaButton(int count) {
         updateFloatingMediaVisibility();
         if (floatingMedia != null) {
@@ -2445,93 +1924,13 @@ public class MainActivity extends AppCompatActivity {
         updateFloatingMediaBadge(count);
     }
 
-    /** Injects the filter list's cosmetic (element-hiding) CSS into the page. */
-    private void injectCosmeticCss(@Nullable WebView view) {
-        if (adBlocker == null || view == null) {
-            return;
-        }
-        String url = view.getUrl();
-        if (url == null || url.isEmpty()) {
-            return;
-        }
-        String css = adBlocker.getCosmeticCss(url);
-        String js;
-        if (css.isEmpty()) {
-            // Remove a previously injected stylesheet when blocking is disabled.
-            js = "(function(){var e=document.getElementById('mtb-cosmetic');"
-                    + "if(e&&e.parentNode){e.parentNode.removeChild(e);}})();";
-        } else {
-            js = "(function(){var id='mtb-cosmetic';var e=document.getElementById(id);"
-                    + "if(!e){e=document.createElement('style');e.id=id;"
-                    + "(document.head||document.documentElement).appendChild(e);}"
-                    + "e.textContent=" + org.json.JSONObject.quote(css) + ";})();";
-        }
-        view.evaluateJavascript(js, null);
-    }
-
-    /**
-     * Installs the scriptlet runtime as a document-start script so it runs before page
-     * scripts. Falls back to an on-page injection for older WebView versions.
-     */
-    private void installScriptlets(@NonNull Tab tab) {
-        if (adBlocker == null) {
-            return;
-        }
-        removeScriptlets(tab);
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            return;
-        }
-        String js = adBlocker.getScriptletJs();
-        if (js.isEmpty()) {
-            return;
-        }
-        try {
-            tab.scriptHandler = WebViewCompat.addDocumentStartJavaScript(
-                    tab.webView, js, Collections.singleton("*"));
-        } catch (Exception ignored) {
-            tab.scriptHandler = null;
-        }
-    }
-
-    private void removeScriptlets(@NonNull Tab tab) {
-        if (tab.scriptHandler == null) {
-            return;
-        }
-        try {
-            tab.scriptHandler.remove();
-        } catch (Exception ignored) {
-            // The WebView may already be gone.
-        }
-        tab.scriptHandler = null;
-    }
-
-    /** Re-applies scriptlets and cosmetic rules after filters are reloaded or toggled. */
-    private void onAdblockChanged() {
-        for (Tab tab : new ArrayList<>(tabs)) {
-            installScriptlets(tab);
-            injectCosmeticCss(tab.webView);
-        }
-    }
-
-    /** Last-resort scriptlet injection when document-start scripts are unavailable. */
-    private void injectScriptletsFallback(@Nullable WebView view) {
-        if (adBlocker == null || view == null
-                || WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            return;
-        }
-        String js = adBlocker.getScriptletJs();
-        if (!js.isEmpty()) {
-            view.evaluateJavascript(js, null);
-        }
-    }
-
     // ------------------------------------------------------------------------------------
     // Tabs
     // ------------------------------------------------------------------------------------
 
 
     @Nullable
-    private Tab findTab(@NonNull WebView wv) {
+    Tab findTab(@NonNull WebView wv) {
         for (Tab tab : tabs) {
             if (tab.webView == wv) {
                 return tab;
@@ -2542,7 +1941,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Nullable
     private Tab addTab(@NonNull String url, boolean foreground) {
-        WebView wv = createWebView(false);
+        WebView wv = webViewFactory.createWebView(false);
         Tab tab = addTabWithWebView(wv, url, foreground, true, false);
         if (tab == null) {
             discardUnusedWebView(wv);
@@ -2557,7 +1956,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Nullable
     Tab addStartTab(boolean foreground, boolean incognito) {
-        WebView wv = createWebView(incognito);
+        WebView wv = webViewFactory.createWebView(incognito);
         Tab tab = addTabWithWebView(wv, null, foreground, false, incognito);
         if (tab == null) {
             discardUnusedWebView(wv);
@@ -2582,7 +1981,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Nullable
-    private Tab addTabWithWebView(@NonNull WebView wv, @Nullable String url,
+    Tab addTabWithWebView(@NonNull WebView wv, @Nullable String url,
                                   boolean foreground, boolean load, boolean incognito) {
         if (tabs.size() >= MAX_TABS) {
             return null;
@@ -2596,7 +1995,7 @@ public class MainActivity extends AppCompatActivity {
         tab.title = getString(incognito ? R.string.private_tab : R.string.new_tab);
         tab.sniffer = createSniffer(tab);
         tabs.add(tab);
-        installScriptlets(tab);
+        webViewFactory.installScriptlets(tab);
 
         webContainer.addView(wv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -2661,7 +2060,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** True when {@code tab} is a popup whose opener tab is still open. */
-    private boolean canReturnToOpener(@Nullable Tab tab) {
+    boolean canReturnToOpener(@Nullable Tab tab) {
         if (tab == null || !tab.isPopup) {
             return false;
         }
@@ -2674,7 +2073,7 @@ public class MainActivity extends AppCompatActivity {
      * the user on the popup's start screen. Works for both Back on an active popup
      * and a background popup closing itself through {@code window.close()}.
      */
-    private boolean closePopupToOpener(@NonNull Tab popup) {
+    boolean closePopupToOpener(@NonNull Tab popup) {
         Tab opener = popup.opener;
         if (!popup.isPopup || opener == null || opener == popup
                 || !tabs.contains(opener)) {
@@ -2718,7 +2117,7 @@ public class MainActivity extends AppCompatActivity {
                 other.opener = null;
             }
         }
-        removeScriptlets(tab);
+        webViewFactory.removeScriptlets(tab);
         if (tab.sniffer != null) {
             tab.sniffer.release();
             tab.sniffer = null;
@@ -2820,7 +2219,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void closeTab(int index) {
+    void closeTab(int index) {
         if (index < 0 || index >= tabs.size()) {
             return;
         }
@@ -2866,7 +2265,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** Refreshes one card when its title or URL changes while the overview is open. */
-    private void refreshTabCard(@Nullable Tab tab) {
+    void refreshTabCard(@Nullable Tab tab) {
         if (tab == null || tabOverviewAdapter == null || tabSwitcherDialog == null
                 || !tabSwitcherDialog.isShowing()) {
             return;
@@ -4493,7 +3892,7 @@ public class MainActivity extends AppCompatActivity {
      * Shows or hides the start screen and the active tab's WebView together.
      * The bottom navigation stays available on the start screen.
      */
-    private void applyStartScreen(@Nullable Tab tab) {
+    void applyStartScreen(@Nullable Tab tab) {
         if (tab == null) {
             startScreen.setVisibility(View.GONE);
             if (bottomToolbar != null) {
@@ -4573,7 +3972,7 @@ public class MainActivity extends AppCompatActivity {
     /**
      * @return true when the URL was handled outside the WebView.
      */
-    private boolean handleUri(Uri uri) {
+    boolean handleUri(Uri uri) {
         String scheme = uri.getScheme();
         if (scheme == null) {
             return false;
@@ -4659,12 +4058,12 @@ public class MainActivity extends AppCompatActivity {
      * save). On Android 9 and older the storage permission is requested first so the file
      * can land in the public Downloads folder.
      */
-    private void enqueueDownload(String url, String userAgent,
+    void enqueueDownload(String url, String userAgent,
                                  String contentDisposition, String mimeType) {
         enqueueDownload(url, userAgent, contentDisposition, mimeType, getActiveTab());
     }
 
-    private void enqueueDownload(String url, String userAgent,
+    void enqueueDownload(String url, String userAgent,
                                  String contentDisposition, String mimeType,
                                  @Nullable Tab originTab) {
         if (url == null || url.isEmpty()) {
@@ -4827,16 +4226,16 @@ public class MainActivity extends AppCompatActivity {
         return getString(R.string.app_name);
     }
 
-    private void showProgress() {
+    void showProgress() {
         progressBar.setVisibility(View.VISIBLE);
     }
 
-    private void hideProgress() {
+    void hideProgress() {
         progressBar.setVisibility(View.GONE);
         progressBar.setProgress(0);
     }
 
-    private void showErrorPage(@NonNull WebView view, @NonNull String url, @NonNull String message) {
+    void showErrorPage(@NonNull WebView view, @NonNull String url, @NonNull String message) {
         if (view != webView || url == null) return;
         String errorHtml = buildErrorPage(url, message);
         // Null base: the error page must not run in the failing site's origin
@@ -4875,7 +4274,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @NonNull
-    private String getErrorMessage(int errorCode) {
+    String getErrorMessage(int errorCode) {
         switch (errorCode) {
             case WebViewClient.ERROR_HOST_LOOKUP:
             case WebViewClient.ERROR_CONNECT:
@@ -4894,7 +4293,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void updateUrlBar(String url) {
+    void updateUrlBar(String url) {
         updatePageTitle();
         updateNavButtons();
         if (url == null || url.isEmpty() || urlBar.hasFocus()) {
@@ -4924,7 +4323,7 @@ public class MainActivity extends AppCompatActivity {
         navigateFromBar();
     }
 
-    private void updateGoButton() {
+    void updateGoButton() {
         if (btnGo == null) {
             return;
         }
@@ -4940,36 +4339,6 @@ public class MainActivity extends AppCompatActivity {
         } else {
             btnGo.setImageResource(R.drawable.ic_go);
             btnGo.setContentDescription(getString(R.string.go));
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Cookies, private tabs, and floating media button
-    // ------------------------------------------------------------------
-
-
-
-
-
-
-    /**
-     * Applies cookie settings for a freshly created WebView. Private WebViews that are
-     * bound to the isolated profile use that profile's own CookieManager; normal
-     * WebViews (and the legacy non-profile fallback) use the default manager.
-     */
-    private void configureCookiesForNewWebView(@NonNull WebView wv, boolean incognito) {
-        try {
-            CookieManager manager = CookieManager.getInstance();
-            if (incognito) {
-                Profile profile = IncognitoProfile.profileOf(wv);
-                if (profile != null) {
-                    incognitoProfile = profile;
-                    manager = profile.getCookieManager();
-                }
-            }
-            manager.setAcceptCookie(browserSettings.isAcceptCookies());
-            manager.setAcceptThirdPartyCookies(wv, !incognito && browserSettings.isThirdPartyCookies());
-        } catch (Exception ignored) {
         }
     }
 
@@ -5369,7 +4738,7 @@ public class MainActivity extends AppCompatActivity {
 
 
 
-    private boolean handleLongPress(@NonNull WebView view) {
+    boolean handleLongPress(@NonNull WebView view) {
         WebView.HitTestResult result = view.getHitTestResult();
         if (result == null) {
             return false;
@@ -5461,7 +4830,7 @@ public class MainActivity extends AppCompatActivity {
         imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
     }
 
-    private void exitFullscreen() {
+    void exitFullscreen() {
         if (fullscreenView == null) {
             return;
         }
@@ -5559,7 +4928,7 @@ public class MainActivity extends AppCompatActivity {
             boolean desktop = state.getBoolean("tabDesktop" + i, false);
             Bundle webState = state.getBundle("tabState" + i);
 
-            WebView wv = createWebView(false);
+            WebView wv = webViewFactory.createWebView(false);
             Tab tab = new Tab(wv);
             tab.url = url == null ? "" : url;
             tab.pageHost = extractDomain(tab.url);
@@ -5567,7 +4936,7 @@ public class MainActivity extends AppCompatActivity {
             tab.start = start;
             tab.sniffer = createSniffer(tab);
             tabs.add(tab);
-            installScriptlets(tab);
+            webViewFactory.installScriptlets(tab);
             webContainer.addView(wv, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             wv.setVisibility(View.GONE);

@@ -1,0 +1,693 @@
+package com.mt.browser;
+
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Message;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.webkit.CookieManager;
+import android.webkit.GeolocationPermissions;
+import android.webkit.JsPromptResult;
+import android.webkit.JsResult;
+import android.webkit.PermissionRequest;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.appcompat.app.AlertDialog;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.webkit.Profile;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+
+import java.util.ArrayList;
+import java.util.Collections;
+
+/**
+ * Creates configured WebViews and attaches browser clients, the media bridge,
+ * download/long-press hooks, permission prompts, adblock injections and
+ * per-profile cookie settings.
+ */
+final class WebViewFactory {
+
+    private final MainActivity host;
+
+    WebViewFactory(@NonNull MainActivity host) {
+        this.host = host;
+    }
+
+    void setupWebViewSettings(@NonNull WebView wv) {
+        WebSettings settings = wv.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        // Database storage is always on in modern WebView; no deprecated toggle.
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setSupportZoom(true);
+        settings.setBuiltInZoomControls(true);
+        settings.setDisplayZoomControls(false);
+        settings.setMediaPlaybackRequiresUserGesture(true);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        settings.setDefaultTextEncodingName("utf-8");
+        settings.setSaveFormData(false); // never persist form/autofill data
+
+        // Popups (window.open) are routed to background tabs by onCreateWindow below.
+        settings.setSupportMultipleWindows(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
+
+        // A browser should not read local files or content providers.
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+    }
+
+
+    @NonNull
+    WebView createWebView(boolean incognito) {
+        WebView wv = new WebView(host);
+        if (incognito) {
+            // Must be the very first WebView call: before settings, clients, script
+            // interfaces or navigation (AndroidX WebKit's Profile contract).
+            Profile profile = IncognitoProfile.bind(wv);
+            if (profile != null) {
+                host.incognitoProfile = profile;
+            }
+        }
+        wv.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        setupWebViewSettings(wv);
+        setupWebViewClients(wv, incognito);
+        installMediaBridge(wv);
+        return wv;
+    }
+
+
+    void setupWebViewClients(@NonNull final WebView wv, boolean incognito) {
+        configureCookiesForNewWebView(wv, incognito);
+
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return host.handleUri(request.getUrl());
+            }
+
+            @SuppressWarnings("deprecation")
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return host.handleUri(Uri.parse(url));
+            }
+
+@Nullable
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view,
+                                                                WebResourceRequest request) {
+                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "shouldInterceptRequest: " + request.getUrl() + " mainFrame=" + request.isForMainFrame());
+                Tab tab = host.findTab(view);
+                if (tab != null && request.isForMainFrame()) {
+                    // Cache the host once per navigation instead of parsing tab.url for
+                    // every subresource request on host page.
+                    tab.pageHost = host.extractDomain(request.getUrl().toString());
+                    if (tab.sniffer != null) {
+                        // New top-level navigation: reset here, in request order, so the new
+                        // page's early requests can never be wiped by a late onPageStarted.
+                        tab.sniffer.onMainFrameRequest(request.getUrl(),
+                                request.getRequestHeaders());
+                    }
+                }
+                if (host.adBlocker != null
+                        && host.adBlocker.shouldBlock(request.getUrl().toString(),
+                        tab == null ? null : tab.pageHost,
+                        request.isForMainFrame())) {
+                    return host.adBlocker.emptyResponse();
+                }
+                if (tab != null && tab.sniffer != null && !request.isForMainFrame()) {
+                    tab.sniffer.onRequest(request.getUrl(), request.getRequestHeaders());
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
+            @Override
+            public void onPageCommitVisible(WebView view, String url) {
+                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onPageCommitVisible: " + url);
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    view.evaluateJavascript(MediaBridge.script(), null);
+                    if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "Fallback script injection");
+                }
+                Tab tab = host.findTab(view);
+                if (tab != null && !tab.cosmeticInjected) {
+                    tab.cosmeticInjected = true;
+                    injectCosmeticCss(view);
+                }
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onPageStarted: " + url);
+                Tab tab = host.findTab(view);
+                if (tab != null) {
+                    tab.url = url;
+                    tab.title = "";
+                    tab.cosmeticInjected = false;
+                    tab.pageHost = host.extractDomain(url);
+                    tab.preview = null;
+                    tab.previewUnavailable = false;
+                    host.refreshTabCard(tab);
+                }
+                if (view == host.webView) {
+                    host.showProgress();
+                    host.updateUrlBar(url);
+                    host.updateGoButton();
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onPageFinished: " + url);
+                Tab tab = host.findTab(view);
+                if (tab != null) {
+                    tab.url = url;
+                    tab.pageHost = host.extractDomain(url);
+                    if (tab.clearHistoryPending) {
+                        tab.clearHistoryPending = false;
+                        view.clearHistory();
+                    }
+                    host.refreshTabCard(tab);
+                }
+                if (view == host.webView) {
+                    host.hideProgress();
+                    if (tab == null || !tab.start) {
+                        host.updateUrlBar(url);
+                    }
+                    host.updateGoButton();
+
+                    // Save to history (skip start screen, failed loads, private tabs)
+                    if (tab != null && !tab.start && !tab.incognito
+                            && url != null && !url.isEmpty()
+                            && !url.startsWith("about:") && !url.startsWith("data:")
+                            && !url.startsWith("javascript:")) {
+                        String title = tab.title != null && !tab.title.isEmpty() ? tab.title : url;
+                        host.historyStore.addVisit(title, url, false);
+                    }
+                }
+                view.evaluateJavascript("window.__mtmScan&&window.__mtmScan()", null);
+                if (tab == null || !tab.cosmeticInjected) {
+                    injectCosmeticCss(view);
+                }
+                injectScriptletsFallback(view);
+            }
+
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                Tab tab = host.findTab(view);
+                if (tab != null) {
+                    tab.url = url;
+                    tab.pageHost = host.extractDomain(url);
+                    if (!isReload && !tab.start && !tab.incognito && url != null
+                            && (url.startsWith("http://") || url.startsWith("https://"))) {
+                        String title = tab.title != null && !tab.title.isEmpty() ? tab.title : url;
+                        host.historyStore.addVisit(title, url, false);
+                    }
+                    host.refreshTabCard(tab);
+                }
+                if (view == host.webView) {
+                    host.updateUrlBar(url);
+                    host.updateGoButton();
+                }
+            }
+
+            @android.annotation.TargetApi(26)
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onRenderProcessGone: didCrash=" + detail.didCrash() + " rendererPriorityAtExit=" + detail.rendererPriorityAtExit());
+                Tab tab = host.findTab(view);
+                if (tab == null) {
+                    host.webContainer.removeView(view);
+                    view.setWebChromeClient(null);
+                    view.setWebViewClient(null);
+                    view.removeJavascriptInterface(MediaBridge.NAME);
+                    view.destroy();
+                    return true;
+                }
+                final String url = tab.url;
+                final int index = host.tabs.indexOf(tab);
+                if (index < 0) {
+                    host.webContainer.removeView(view);
+                    view.destroy();
+                    return true;
+                }
+
+                // Clean up the dead WebView
+                host.webContainer.removeView(view);
+                view.stopLoading();
+                view.setWebChromeClient(null);
+                view.setWebViewClient(null);
+                view.removeJavascriptInterface(MediaBridge.NAME);
+                view.destroy();
+
+                // Remove script handler reference
+                removeScriptlets(tab);
+
+                // Create a new WebView for host tab and restore its full setup:
+                // sniffer/bridge binding, scriptlets, desktop UA, private-tab flags.
+                // Private host.tabs must be recreated directly on the private profile.
+                final WebView newWebView = createWebView(tab.incognito);
+                tab.webView = newWebView;
+                tab.incognitoProfile = tab.incognito
+                        && IncognitoProfile.profileOf(newWebView) != null;
+                if (tab.sniffer != null) {
+                    tab.sniffer.reset();
+                    Object bridge = newWebView.getTag();
+                    if (bridge instanceof MediaBridge) {
+                        ((MediaBridge) bridge).setSniffer(tab.sniffer);
+                    }
+                } else {
+                    tab.sniffer = host.createSniffer(tab);
+                }
+                installScriptlets(tab);
+                if (tab.desktopSite) {
+                    host.setDesktopSite(tab, true);
+                }
+                newWebView.setDownloadListener((dlUrl, ua, cd, mime, len) ->
+                        host.enqueueDownload(dlUrl, ua, cd, mime, tab));
+
+                // Re-add to container
+                host.webContainer.addView(newWebView, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                newWebView.setVisibility(index == host.activeTabIndex ? View.VISIBLE : View.GONE);
+
+                // If host was the active tab, update references
+                if (index == host.activeTabIndex) {
+                    host.webView = newWebView;
+                    host.mediaSniffer = tab.sniffer;
+                    host.updateMediaButton(tab.sniffer == null ? 0 : tab.sniffer.size());
+                    host.applyStartScreen(tab);
+                }
+
+                // Reload the URL if it was a real page (not start screen)
+                if (url != null && !url.isEmpty() && !url.startsWith("about:") && !tab.start) {
+                    newWebView.post(() -> newWebView.loadUrl(url));
+                }
+
+                // Show a brief message
+                host.runOnUiThread(() -> Toast.makeText(host,
+                        host.getString(R.string.renderer_crashed), Toast.LENGTH_SHORT).show());
+
+                return true; // We handled it, don't crash the app
+            }
+
+            @Override
+            public void onReceivedError(WebView view, android.webkit.WebResourceRequest request,
+                                        android.webkit.WebResourceError error) {
+                // Only handle main-frame errors
+                if (!request.isForMainFrame()) {
+                    return;
+                }
+                String errorUrl = request.getUrl().toString();
+                // Don't show error for blocked ad requests (they return 204/empty)
+                if (errorUrl.startsWith("about:") || errorUrl.startsWith("data:") || errorUrl.startsWith("javascript:")) {
+                    return;
+                }
+                host.showErrorPage(view, errorUrl, host.getErrorMessage(error.getErrorCode()));
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, android.webkit.WebResourceRequest request,
+                                            android.webkit.WebResourceResponse errorResponse) {
+                // Only handle main-frame HTTP errors
+                if (!request.isForMainFrame()) {
+                    return;
+                }
+                // Keep the server's own error page (404/403/login walls carry real
+                // content and actions); only network failures get our error page.
+            }
+
+            @Override
+            public void onReceivedSslError(WebView view, android.webkit.SslErrorHandler handler,
+                                           android.net.http.SslError error) {
+                // Only handle main-frame SSL errors
+                if (view != host.webView) {
+                    handler.cancel();
+                    return;
+                }
+                // Cancel first (never proceed), then show our error page.
+                String errorUrl = view.getUrl();
+                handler.cancel();
+                host.showErrorPage(view, errorUrl, host.getString(R.string.error_ssl));
+            }
+        });
+
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                if (view != host.webView) {
+                    return;
+                }
+                host.progressBar.setProgress(newProgress);
+                if (newProgress >= 100) {
+                    host.hideProgress();
+                } else {
+                    host.showProgress();
+                }
+                host.updateGoButton();
+            }
+
+            @Override
+            public void onReceivedTitle(WebView view, String title) {
+                Tab tab = host.findTab(view);
+                if (tab == null) {
+                    return;
+                }
+                String cleaned = title == null ? "" : title.trim();
+                tab.title = cleaned.isEmpty() ? tab.url : cleaned;
+                host.refreshTabCard(tab);
+                if (view == host.webView) {
+                    host.updatePageTitle();
+                }
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog,
+                                          boolean isUserGesture, Message resultMsg) {
+                if (!isUserGesture) {
+                    Toast.makeText(host,
+                            R.string.popup_blocked, Toast.LENGTH_SHORT).show();
+                    return false;
+                }
+                if (host.tabs.size() >= MainActivity.MAX_TABS) {
+                    Toast.makeText(host,
+                            R.string.tab_limit, Toast.LENGTH_SHORT).show();
+                    return false;
+                }
+                // Ad popups fire without a user gesture: keep them in the background so they
+                // never steal focus from the page the user is reading.
+                Tab opener = host.findTab(view);
+                // Popups opened from a private tab inherit its isolated profile and
+                // stay out of history / saved tab state just like their opener.
+                boolean privatePopup = opener != null && opener.incognito;
+                WebView popup = createWebView(privatePopup);
+                Tab tab = host.addTabWithWebView(popup, null, isUserGesture, false, privatePopup);
+                if (tab == null) {
+                    popup.destroy();
+                    return false;
+                }
+                // Remember which tab opened host popup so Back/window.close can return
+                // there instead of showing the popup's start screen.
+                tab.isPopup = true;
+                tab.opener = opener;
+                // The popup's URL arrives through the WebView transport, so never park it
+                // on the start screen.
+                tab.start = false;
+                if (popup == host.webView) {
+                    host.applyStartScreen(tab);
+                }
+                WebView.WebViewTransport transport =
+                        (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(popup);
+                resultMsg.sendToTarget();
+                return true;
+            }
+
+            @Override
+            public void onCloseWindow(WebView window) {
+                window.post(() -> {
+                    Tab tab = host.findTab(window);
+                    if (tab == null) {
+                        return;
+                    }
+                    // A popup closing itself returns to the tab that opened it.
+                    if (host.canReturnToOpener(tab) && host.closePopupToOpener(tab)) {
+                        return;
+                    }
+                    int index = host.tabs.indexOf(tab);
+                    if (index >= 0) {
+                        host.closeTab(index);
+                    }
+                });
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                                             FileChooserParams params) {
+                host.permissionManager.openFileChooser(callback, params);
+                return true;
+            }
+
+            @Override
+            public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
+                if (view != host.webView || host.isFinishing()) {
+                    result.cancel();
+                    return true;
+                }
+                new AlertDialog.Builder(host)
+                        .setTitle(host.hostLabel(url))
+                        .setMessage(message)
+                        .setPositiveButton(android.R.string.ok, (d, w) -> result.confirm())
+                        .setOnCancelListener(d -> result.cancel())
+                        .show();
+                return true;
+            }
+
+            @Override
+            public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
+                if (view != host.webView || host.isFinishing()) {
+                    result.cancel();
+                    return true;
+                }
+                new AlertDialog.Builder(host)
+                        .setTitle(host.hostLabel(url))
+                        .setMessage(message)
+                        .setPositiveButton(android.R.string.ok, (d, w) -> result.confirm())
+                        .setNegativeButton(android.R.string.cancel, (d, w) -> result.cancel())
+                        .setOnCancelListener(d -> result.cancel())
+                        .show();
+                return true;
+            }
+
+            @Override
+            public boolean onJsPrompt(WebView view, String url, String message,
+                                      String defaultValue, JsPromptResult result) {
+                if (view != host.webView || host.isFinishing()) {
+                    result.cancel();
+                    return true;
+                }
+                final EditText input = new EditText(host);
+                input.setSingleLine(true);
+                input.setText(defaultValue);
+                new AlertDialog.Builder(host)
+                        .setTitle(host.hostLabel(url))
+                        .setMessage(message)
+                        .setView(input)
+                        .setPositiveButton(android.R.string.ok,
+                                (d, w) -> result.confirm(input.getText().toString()))
+                        .setNegativeButton(android.R.string.cancel, (d, w) -> result.cancel())
+                        .setOnCancelListener(d -> result.cancel())
+                        .show();
+                return true;
+            }
+
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                host.runOnUiThread(() -> host.permissionManager.handleWebPermission(request));
+            }
+
+            @Override
+            public void onGeolocationPermissionsShowPrompt(String origin,
+                                                           GeolocationPermissions.Callback callback) {
+                host.runOnUiThread(() -> host.permissionManager.handleGeolocationPrompt(origin, callback));
+            }
+
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                if (host.fullscreenView != null) {
+                    callback.onCustomViewHidden();
+                    return;
+                }
+                host.fullscreenView = view;
+                host.fullscreenCallback = callback;
+                host.fullscreenContainer.addView(view, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+                host.fullscreenContainer.setVisibility(View.VISIBLE);
+                host.browserRoot.setVisibility(View.GONE);
+                // Keep the media-sniffer button visible over fullscreen video.
+                host.updateFloatingMediaVisibility();
+                if (host.floatingMedia != null) {
+                    host.floatingMedia.bringToFront();
+                }
+                host.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+                WindowInsetsControllerCompat controller =
+                        WindowCompat.getInsetsController(host.getWindow(), host.getWindow().getDecorView());
+                controller.hide(WindowInsetsCompat.Type.systemBars());
+                controller.setSystemBarsBehavior(
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+
+            @Override
+            public void onHideCustomView() {
+                host.exitFullscreen();
+            }
+        });
+
+        wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
+                host.enqueueDownload(url, userAgent, contentDisposition, mimeType, host.findTab(wv)));
+
+        wv.setOnLongClickListener(v -> host.handleLongPress(wv));
+    }
+
+
+    /**
+     * Exposes the JS bridge and installs the media hook at document start in every frame, so
+     * extension-less HLS/MP4 (detected by Content-Type) and video src are captured as well.
+     * The same hook also captures DASH (MPD) URLs and, silently, the ClearKey KID/key pair
+     * from the page's EME calls so DASH streams can be decrypted in {@link PlayerActivity}.
+     */
+    @SuppressLint("JavascriptInterface")
+    void installMediaBridge(@NonNull WebView wv) {
+        MediaBridge bridge = new MediaBridge();
+        wv.addJavascriptInterface(bridge, MediaBridge.NAME);
+        wv.setTag(bridge);
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            try {
+                WebViewCompat.addDocumentStartJavaScript(
+                        wv, MediaBridge.script(), Collections.singleton("*"));
+                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "Document-start script injected");
+            } catch (Exception e) {
+                if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "Document-start script failed: " + e);
+                // Falls back to onPageCommitVisible injection on the next page.
+            }
+        } else {
+            if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "DOCUMENT_START_SCRIPT not supported");
+        }
+    }
+
+
+    /** Injects the filter list's cosmetic (element-hiding) CSS into the page. */
+    void injectCosmeticCss(@Nullable WebView view) {
+        if (host.adBlocker == null || view == null) {
+            return;
+        }
+        String url = view.getUrl();
+        if (url == null || url.isEmpty()) {
+            return;
+        }
+        String css = host.adBlocker.getCosmeticCss(url);
+        String js;
+        if (css.isEmpty()) {
+            // Remove a previously injected stylesheet when blocking is disabled.
+            js = "(function(){var e=document.getElementById('mtb-cosmetic');"
+                    + "if(e&&e.parentNode){e.parentNode.removeChild(e);}})();";
+        } else {
+            js = "(function(){var id='mtb-cosmetic';var e=document.getElementById(id);"
+                    + "if(!e){e=document.createElement('style');e.id=id;"
+                    + "(document.head||document.documentElement).appendChild(e);}"
+                    + "e.textContent=" + org.json.JSONObject.quote(css) + ";})();";
+        }
+        view.evaluateJavascript(js, null);
+    }
+
+
+    /**
+     * Installs the scriptlet runtime as a document-start script so it runs before page
+     * scripts. Falls back to an on-page injection for older WebView versions.
+     */
+    void installScriptlets(@NonNull Tab tab) {
+        if (host.adBlocker == null) {
+            return;
+        }
+        removeScriptlets(tab);
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            return;
+        }
+        String js = host.adBlocker.getScriptletJs();
+        if (js.isEmpty()) {
+            return;
+        }
+        try {
+            tab.scriptHandler = WebViewCompat.addDocumentStartJavaScript(
+                    tab.webView, js, Collections.singleton("*"));
+        } catch (Exception ignored) {
+            tab.scriptHandler = null;
+        }
+    }
+
+
+    void removeScriptlets(@NonNull Tab tab) {
+        if (tab.scriptHandler == null) {
+            return;
+        }
+        try {
+            tab.scriptHandler.remove();
+        } catch (Exception ignored) {
+            // The WebView may already be gone.
+        }
+        tab.scriptHandler = null;
+    }
+
+
+    /** Re-applies scriptlets and cosmetic rules after filters are reloaded or toggled. */
+    void onAdblockChanged() {
+        for (Tab tab : new ArrayList<>(host.tabs)) {
+            installScriptlets(tab);
+            injectCosmeticCss(tab.webView);
+        }
+    }
+
+
+    /** Last-resort scriptlet injection when document-start scripts are unavailable. */
+    void injectScriptletsFallback(@Nullable WebView view) {
+        if (host.adBlocker == null || view == null
+                || WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            return;
+        }
+        String js = host.adBlocker.getScriptletJs();
+        if (!js.isEmpty()) {
+            view.evaluateJavascript(js, null);
+        }
+    }
+
+
+    // ------------------------------------------------------------------
+    // Cookies, private tabs, and floating media button
+    // ------------------------------------------------------------------
+
+
+
+
+
+
+    /**
+     * Applies cookie settings for a freshly created WebView. Private WebViews that are
+     * bound to the isolated profile use that profile's own CookieManager; normal
+     * WebViews (and the legacy non-profile fallback) use the default manager.
+     */
+    void configureCookiesForNewWebView(@NonNull WebView wv, boolean incognito) {
+        try {
+            CookieManager manager = CookieManager.getInstance();
+            if (incognito) {
+                Profile profile = IncognitoProfile.profileOf(wv);
+                if (profile != null) {
+                    host.incognitoProfile = profile;
+                    manager = profile.getCookieManager();
+                }
+            }
+            manager.setAcceptCookie(host.browserSettings.isAcceptCookies());
+            manager.setAcceptThirdPartyCookies(wv, !incognito && host.browserSettings.isThirdPartyCookies());
+        } catch (Exception ignored) {
+        }
+    }
+
+
+}
