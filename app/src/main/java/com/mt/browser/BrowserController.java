@@ -1136,6 +1136,12 @@ final class BrowserController {
 
     void loadInActiveTab(@NonNull String url) {
         Tab tab = host.getActiveTab();
+        if (host.adBlocker != null) {
+            // Address bar, bookmarks and history all land here: strip tracking
+            // parameters ($removeparam) before the page ever loads.
+            url = host.adBlocker.cleanUrl(url,
+                    tab == null || tab.start ? null : tab.pageHost);
+        }
         if (tab == null) {
             host.tabManager.addTab(url, true);
             return;

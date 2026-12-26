@@ -106,12 +106,18 @@ final class WebViewFactory {
                 if (request.isForMainFrame() && blockRedirect(view, request)) {
                     return true;
                 }
+                if (request.isForMainFrame() && cleanNavigation(view, target.toString())) {
+                    return true;
+                }
                 return host.browserController.handleUri(target);
             }
 
             @SuppressWarnings("deprecation")
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                if (cleanNavigation(view, url)) {
+                    return true;
+                }
                 return host.browserController.handleUri(Uri.parse(url));
             }
 
@@ -677,6 +683,25 @@ final class WebViewFactory {
         }
     }
 
+
+    /**
+     * Loads the $removeparam-cleaned form of a main-frame navigation instead of the
+     * tracked original. The cleaned URL has those parameters gone, so the reload
+     * does not loop.
+     */
+    private boolean cleanNavigation(@NonNull WebView view, @NonNull String url) {
+        if (host.adBlocker == null
+                || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            return false;
+        }
+        Tab tab = host.tabManager.findTab(view);
+        String cleaned = host.adBlocker.cleanUrl(url, tab == null ? null : tab.pageHost);
+        if (cleaned.equals(url)) {
+            return false;
+        }
+        view.loadUrl(cleaned);
+        return true;
+    }
 
     /** Closes a new popup whose address matches the filter lists. */
     private boolean blockPopup(@NonNull Tab tab, @NonNull String url) {

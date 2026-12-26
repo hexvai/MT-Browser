@@ -1,7 +1,5 @@
 package com.mt.browser;
 
-import android.net.Uri;
-
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
@@ -10,6 +8,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -24,11 +23,12 @@ import java.util.regex.PatternSyntaxException;
  * Small Adblock/uBlock-compatible engine.
  *
  * <p>Supported: host rules ({@code ||host^}), bare host rules, host/path rules, regex rules,
- * {@code @@} exceptions, {@code $domain=}, third/first-party, common resource-type modifiers,
- * cosmetic hiding ({@code ##selector}), and a small subset of scriptlets ({@code ##+js}):
- * {@code set}/{@code set-constant}, {@code ra}/{@code remove-attr}, and
- * {@code no-window-open-if}/{@code nowoif}. Procedural rules ({@code :style}, {@code #?#},
- * {@code #$#}, {@code #%#}) are ignored.
+ * {@code @@} exceptions, {@code $domain=}, third/first-party (Public Suffix List based,
+ * see {@link PublicSuffix}), common resource-type modifiers, {@code $important},
+ * {@code $badfilter}, {@code $removeparam} for main-frame navigations, cosmetic hiding
+ * ({@code ##selector}), {@code :has-text()}, and a subset of scriptlets ({@code ##+js}).
+ * Procedural rules ({@code :style}, {@code #?#}, {@code #$#}, {@code #%#}) are ignored.
+ * This class has no Android dependencies, so it is unit-testable on the JVM.
  *
  * <p>The parsed engine can be written to and read from a compact binary stream so a cold
  * start can skip re-parsing every filter list (see {@link AdBlocker}).
@@ -47,7 +47,7 @@ public final class FilterEngine {
     private static final int T_ALL = (1 << 9) - 1;
 
     /** Bump whenever the binary layout or the matching semantics change. */
-    private static final int SERIAL_VERSION = 3;
+    private static final int SERIAL_VERSION = 4;
     private static final int MAX_SERIAL_STRING = 8 * 1024 * 1024;
 
     private final Map<String, List<Rule>> hostBlock = new ConcurrentHashMap<>();
@@ -58,6 +58,15 @@ public final class FilterEngine {
     /** $redirect-rule entries: they pick a stand-in but never block by themselves. */
     private final Map<String, List<Rule>> hostRedirect = new ConcurrentHashMap<>();
     private final RuleIndex genericRedirect = new RuleIndex();
+
+    /** $removeparam entries: they clean navigation URLs but never block by themselves. */
+    private final Map<String, List<Rule>> hostRemove = new ConcurrentHashMap<>();
+    private final RuleIndex genericRemove = new RuleIndex();
+    private final Map<String, List<Rule>> hostRemoveAllow = new ConcurrentHashMap<>();
+    private final RuleIndex genericRemoveAllow = new RuleIndex();
+
+    /** Canonical keys of rules disabled by a $badfilter rule, in any list order. */
+    private final Set<String> badfilterKeys = ConcurrentHashMap.newKeySet();
 
     private final Set<String> genericCosmetic = ConcurrentHashMap.newKeySet();
     private final Map<String, List<String>> domainCosmetic = new ConcurrentHashMap<>();
@@ -596,8 +605,12 @@ public final class FilterEngine {
             if (rest.startsWith("$")) {
                 options = rest.substring(1);
             }
+        } else if (line.startsWith("$")) {
+            // A bare options rule, e.g. $removeparam=utm_* or @@$removeparam=fbclid.
+            pattern = "*";
+            options = line.substring(1);
         } else {
-            int dollar = line.lastIndexOf('$');
+            int dollar = findOptionsStart(line);
             if (dollar > 0) {
                 pattern = line.substring(0, dollar);
                 options = line.substring(dollar + 1);
@@ -617,10 +630,13 @@ public final class FilterEngine {
         boolean important = false;
         String redirect = null;
         boolean redirectOnly = false;
+        boolean badfilter = false;
+        List<String> removeParams = new ArrayList<>();
 
         if (!options.isEmpty()) {
-            for (String rawOption : options.split(",")) {
-                String option = rawOption.trim().toLowerCase(Locale.ROOT);
+            for (String rawOption : splitOptions(options)) {
+                String trimmed = rawOption.trim();
+                String option = trimmed.toLowerCase(Locale.ROOT);
                 if (option.isEmpty() || option.equals("match-case")) {
                     continue;
                 }
@@ -635,6 +651,22 @@ public final class FilterEngine {
                     party = 2;
                 } else if (option.equals("important")) {
                     important = true;
+                } else if (option.equals("badfilter")) {
+                    badfilter = true;
+                } else if (option.equals("removeparam")
+                        || option.startsWith("removeparam=")) {
+                    // Value keeps its original case (regexes, parameter names). A bare
+                    // $removeparam removes every parameter; '|' separates several specs
+                    // and a '~' spec whitelists that parameter instead.
+                    String value = option.equals("removeparam")
+                            ? "" : trimmed.substring(trimmed.indexOf('=') + 1).trim();
+                    if (value.isEmpty() || value.startsWith("/")) {
+                        removeParams.add(value);
+                    } else {
+                        for (String spec : value.split("\\|")) {
+                            removeParams.add(spec.trim());
+                        }
+                    }
                 } else if (option.equals("all")) {
                     typeMask |= T_ALL;
                 } else if (option.startsWith("redirect=")
@@ -644,7 +676,7 @@ public final class FilterEngine {
                 } else {
                     boolean negated = option.startsWith("~");
                     int type = typeForOption(negated ? option.substring(1) : option);
-                    // Unsupported modifiers (csp, removeparam, header, ...) change what a
+                    // Unsupported modifiers (csp, header, cookie, ...) change what a
                     // rule means. Dropping them would block far too much, so skip the rule.
                     if (type == 0) {
                         return null;
@@ -711,6 +743,8 @@ public final class FilterEngine {
                 typeMask, party, important);
         rule.redirect = redirect;
         rule.redirectOnly = redirectOnly && !exception;
+        rule.badfilter = badfilter;
+        rule.removeParams = removeParams;
         if (redirectOnly && exception) {
             return null;
         }
@@ -721,6 +755,73 @@ public final class FilterEngine {
             }
         }
         return rule;
+    }
+
+    /** Option names this engine recognises; used to find where the options start. */
+    private static final Set<String> OPTION_NAMES = new java.util.HashSet<>(
+            java.util.Arrays.asList("domain", "from", "third-party", "first-party",
+                    "3p", "1p", "important", "all", "redirect", "redirect-rule",
+                    "badfilter", "removeparam", "match-case", "script", "image",
+                    "imageset", "stylesheet", "css", "media", "xmlhttprequest", "xhr",
+                    "fetch", "document", "doc", "popup", "subdocument", "frame", "font",
+                    "other", "object", "object-subrequest", "websocket", "webrtc",
+                    "generichide", "elemhide", "specifichide", "genericblock", "csp",
+                    "header", "cookie", "denyallow", "ipaddress", "permissions",
+                    "replace", "urlskip", "queryprune", "inline-script", "inline-font",
+                    "ping", "mp4", "empty", "extension", "method", "to", "app"));
+
+    /**
+     * Finds the '$' that starts the options. A pattern or a $removeparam regex may
+     * itself contain '$' (e.g. $removeparam=/^utm_.*$/), so the first '$' followed by
+     * a known option name wins; otherwise the last '$' keeps the old behaviour.
+     */
+    private static int findOptionsStart(@NonNull String line) {
+        for (int i = 1; i < line.length(); i++) {
+            if (line.charAt(i) != '$') {
+                continue;
+            }
+            String rest = line.substring(i + 1).toLowerCase(Locale.ROOT);
+            int end = 0;
+            while (end < rest.length() && (rest.charAt(end) == '~'
+                    || rest.charAt(end) == '-' || Character.isLetterOrDigit(rest.charAt(end)))) {
+                end++;
+            }
+            String name = rest.substring(0, end);
+            if (name.startsWith("~")) {
+                name = name.substring(1);
+            }
+            if (OPTION_NAMES.contains(name)
+                    && (end == rest.length() || rest.charAt(end) == ','
+                    || rest.charAt(end) == '=')) {
+                return i;
+            }
+        }
+        return line.lastIndexOf('$');
+    }
+
+    /**
+     * Splits options on commas, except commas inside a $removeparam=/regex/ value.
+     */
+    @NonNull
+    private static List<String> splitOptions(@NonNull String options) {
+        List<String> result = new ArrayList<>();
+        int start = 0;
+        boolean inRegex = false;
+        for (int i = 0; i < options.length(); i++) {
+            char c = options.charAt(i);
+            if (!inRegex && c == ',') {
+                result.add(options.substring(start, i));
+                start = i + 1;
+            } else if (c == '/' && i > start
+                    && options.substring(start, i).trim().toLowerCase(Locale.ROOT)
+                    .endsWith("removeparam=")) {
+                inRegex = true;
+            } else if (inRegex && c == '/' && options.charAt(i - 1) != '\\') {
+                inRegex = false;
+            }
+        }
+        result.add(options.substring(start));
+        return result;
     }
 
     /**
@@ -774,6 +875,7 @@ public final class FilterEngine {
                 return T_MEDIA;
             case "xmlhttprequest":
             case "xhr":
+            case "fetch":
                 return T_XHR;
             case "document":
             case "doc":
@@ -812,6 +914,28 @@ public final class FilterEngine {
     }
 
     private void store(@NonNull Rule rule) {
+        if (rule.badfilter) {
+            // $badfilter disables the identical filter (same pattern and options,
+            // minus badfilter itself), whether it was already stored from an earlier
+            // list or arrives in a later one. Network rules only; cosmetic and
+            // scriptlet badfilter rules are not handled.
+            badfilterKeys.add(rule.key());
+            removeMatching(rule);
+            return;
+        }
+        if (!badfilterKeys.isEmpty() && badfilterKeys.contains(rule.key())) {
+            return;
+        }
+        if (!rule.removeParams.isEmpty()) {
+            Map<String, List<Rule>> hostMap = rule.exception ? hostRemoveAllow : hostRemove;
+            RuleIndex generic = rule.exception ? genericRemoveAllow : genericRemove;
+            if (rule.host != null) {
+                hostMap.computeIfAbsent(rule.host, k -> new CopyOnWriteArrayList<>()).add(rule);
+            } else {
+                generic.add(rule);
+            }
+            return;
+        }
         if (rule.redirectOnly) {
             if (rule.host != null) {
                 hostRedirect.computeIfAbsent(rule.host, k -> new CopyOnWriteArrayList<>()).add(rule);
@@ -826,6 +950,36 @@ public final class FilterEngine {
             hostMap.computeIfAbsent(rule.host, k -> new CopyOnWriteArrayList<>()).add(rule);
         } else {
             generic.add(rule);
+        }
+    }
+
+    /**
+     * Removes stored rules identical to this $badfilter rule. An identical rule has
+     * the same host, so only that host bucket (or the generic indexes) is scanned;
+     * keys are computed on the fly and never retained per rule.
+     */
+    private void removeMatching(@NonNull Rule badfilter) {
+        String key = badfilter.key();
+        if (badfilter.host != null) {
+            removeByKey(hostBlock, badfilter.host, key);
+            removeByKey(hostAllow, badfilter.host, key);
+            removeByKey(hostRedirect, badfilter.host, key);
+            removeByKey(hostRemove, badfilter.host, key);
+            removeByKey(hostRemoveAllow, badfilter.host, key);
+        } else {
+            genericBlock.removeByKey(key);
+            genericAllow.removeByKey(key);
+            genericRedirect.removeByKey(key);
+            genericRemove.removeByKey(key);
+            genericRemoveAllow.removeByKey(key);
+        }
+    }
+
+    private static void removeByKey(@NonNull Map<String, List<Rule>> map,
+                                    @NonNull String host, @NonNull String key) {
+        List<Rule> rules = map.get(host);
+        if (rules != null) {
+            rules.removeIf(rule -> key.equals(rule.key()));
         }
     }
 
@@ -878,14 +1032,7 @@ public final class FilterEngine {
      * {@link #isBlockedWithPageHost(String, String, boolean)} on the request hot path.
      */
     public boolean isBlocked(@NonNull String url, @Nullable String pageUrl, boolean mainFrame) {
-        String pageHost = null;
-        if (pageUrl != null && !pageUrl.isEmpty()) {
-            try {
-                pageHost = Uri.parse(pageUrl).getHost();
-            } catch (Exception ignored) {
-                // No page host available.
-            }
-        }
+        String pageHost = pageUrl == null || pageUrl.isEmpty() ? null : hostOf(pageUrl);
         return isBlockedWithPageHost(url, pageHost, mainFrame);
     }
 
@@ -905,21 +1052,14 @@ public final class FilterEngine {
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             return null;
         }
-        Uri uri;
-        try {
-            uri = Uri.parse(url);
-        } catch (Exception e) {
-            return null;
-        }
-        String host = uri.getHost();
+        String host = hostOf(url);
         if (host == null || host.isEmpty()) {
             return null;
         }
-        host = host.toLowerCase(Locale.ROOT);
         String lowerUrl = url.toLowerCase(Locale.ROOT);
         String lowerPageHost = pageHost == null || pageHost.isEmpty()
                 ? null : pageHost.toLowerCase(Locale.ROOT);
-        int type = typeOf(uri, lowerUrl, mainFrame);
+        int type = typeOf(lowerUrl, mainFrame);
         Set<String> tokens = tokensOf(lowerUrl);
 
         Rule block = find(hostBlock, genericBlock, host, lowerUrl, lowerPageHost, type, tokens);
@@ -935,6 +1075,132 @@ public final class FilterEngine {
         }
         Rule stand = find(hostRedirect, genericRedirect, host, lowerUrl, lowerPageHost, type, tokens);
         return stand == null ? "" : stand.redirect;
+    }
+
+    /**
+     * Applies $removeparam rules to a main-frame navigation URL. Exception
+     * (@@...$removeparam=...) rules and '~' specs whitelist parameters. Returns the
+     * original URL when no rule removes anything. Subresource requests are not
+     * rewritten: WebView cannot redirect them without breaking the request, so
+     * $removeparam rules typed for subresources (e.g. $xhr) do not apply here.
+     */
+    @NonNull
+    public String cleanUrl(@NonNull String url, @Nullable String pageHost) {
+        if ((!url.startsWith("http://") && !url.startsWith("https://"))
+                || url.indexOf('?') < 0
+                || (hostRemove.isEmpty() && genericRemove.isEmpty())) {
+            return url;
+        }
+        String host = hostOf(url);
+        if (host == null || host.isEmpty()) {
+            return url;
+        }
+        String lowerUrl = url.toLowerCase(Locale.ROOT);
+        String lowerPageHost = pageHost == null || pageHost.isEmpty()
+                ? null : pageHost.toLowerCase(Locale.ROOT);
+        Set<String> tokens = tokensOf(lowerUrl);
+        List<String> remove = new ArrayList<>();
+        List<String> allow = new ArrayList<>();
+        collectRemoveSpecs(hostRemove, genericRemove, host, lowerUrl, lowerPageHost,
+                tokens, remove, allow);
+        if (remove.isEmpty()) {
+            return url;
+        }
+        List<String> ignored = new ArrayList<>();
+        collectRemoveSpecs(hostRemoveAllow, genericRemoveAllow, host, lowerUrl,
+                lowerPageHost, tokens, allow, ignored);
+        return RemoveParams.strip(url, remove, allow);
+    }
+
+    private static void collectRemoveSpecs(@NonNull Map<String, List<Rule>> hostMap,
+                                           @NonNull RuleIndex generic,
+                                           @NonNull String host, @NonNull String url,
+                                           @Nullable String pageHost,
+                                           @NonNull Set<String> tokens,
+                                           @NonNull List<String> specs,
+                                           @NonNull List<String> allowSpecs) {
+        String suffix = host;
+        while (true) {
+            List<Rule> rules = hostMap.get(suffix);
+            if (rules != null) {
+                for (Rule rule : rules) {
+                    addRemoveSpecs(rule, host, url, pageHost, specs, allowSpecs);
+                }
+            }
+            int dot = suffix.indexOf('.');
+            if (dot < 0) {
+                break;
+            }
+            suffix = suffix.substring(dot + 1);
+        }
+        for (String token : tokens) {
+            List<Rule> rules = generic.byToken.get(token);
+            if (rules != null) {
+                for (Rule rule : rules) {
+                    addRemoveSpecs(rule, host, url, pageHost, specs, allowSpecs);
+                }
+            }
+        }
+        for (Rule rule : generic.rest) {
+            addRemoveSpecs(rule, host, url, pageHost, specs, allowSpecs);
+        }
+    }
+
+    private static void addRemoveSpecs(@NonNull Rule rule, @NonNull String host,
+                                       @NonNull String url, @Nullable String pageHost,
+                                       @NonNull List<String> specs,
+                                       @NonNull List<String> allowSpecs) {
+        // Only document/untyped rules clean a navigation; $xhr and friends target
+        // subresources, which are not rewritten (see cleanUrl).
+        if (rule.typeMask != 0 && (rule.typeMask & T_DOCUMENT) == 0) {
+            return;
+        }
+        if (!contextMatches(rule, host, pageHost) || !patternMatches(rule, host, url)) {
+            return;
+        }
+        for (String spec : rule.removeParams) {
+            if (spec.startsWith("~") && spec.length() > 1) {
+                allowSpecs.add(spec.substring(1));
+            } else {
+                specs.add(spec);
+            }
+        }
+    }
+
+    /** Lower-cased host of an http(s) URL, or null. Pure Java; no android.net.Uri. */
+    @Nullable
+    static String hostOf(@NonNull String url) {
+        int scheme = url.indexOf("://");
+        if (scheme < 0) {
+            return null;
+        }
+        int start = scheme + 3;
+        int end = url.length();
+        for (int i = start; i < url.length(); i++) {
+            char c = url.charAt(i);
+            if (c == '/' || c == '?' || c == '#') {
+                end = i;
+                break;
+            }
+        }
+        String authority = url.substring(start, end);
+        int at = authority.lastIndexOf('@');
+        if (at >= 0) {
+            authority = authority.substring(at + 1);
+        }
+        String host;
+        if (authority.startsWith("[")) {
+            int close = authority.indexOf(']');
+            host = close > 0 ? authority.substring(1, close) : authority;
+        } else {
+            int colon = authority.indexOf(':');
+            host = colon >= 0 ? authority.substring(0, colon) : authority;
+        }
+        host = host.trim().toLowerCase(Locale.ROOT);
+        while (host.endsWith(".")) {
+            host = host.substring(0, host.length() - 1);
+        }
+        return host.isEmpty() ? null : host;
     }
 
     @NonNull
@@ -1000,11 +1266,9 @@ public final class FilterEngine {
         return null;
     }
 
-    private static boolean ruleMatches(@NonNull Rule rule,
-                                       @NonNull String host,
-                                       @NonNull String url,
-                                       @Nullable String pageHost,
-                                       int type) {
+    /** Party and $domain= checks shared by blocking and $removeparam rules. */
+    private static boolean contextMatches(@NonNull Rule rule, @NonNull String host,
+                                          @Nullable String pageHost) {
         if (rule.party == 1 && (pageHost == null || sameSite(host, pageHost))) {
             return false;
         }
@@ -1015,19 +1279,12 @@ public final class FilterEngine {
                 && (pageHost == null || !matchesAnyDomain(pageHost, rule.includeDomains))) {
             return false;
         }
-        if (!rule.excludeDomains.isEmpty() && pageHost != null
-                && matchesAnyDomain(pageHost, rule.excludeDomains)) {
-            return false;
-        }
-        // A page itself is only blocked by whole-host or explicit document/popup rules.
-        if (type == T_DOCUMENT && (rule.typeMask & T_DOCUMENT) == 0
-                && (rule.typeMask != 0 || rule.host == null || rule.path != null)) {
-            return false;
-        }
-        // T_OTHER means "unknown" (extensionless URL), so typed rules may still apply.
-        if (rule.typeMask != 0 && type != T_OTHER && (rule.typeMask & type) == 0) {
-            return false;
-        }
+        return rule.excludeDomains.isEmpty() || pageHost == null
+                || !matchesAnyDomain(pageHost, rule.excludeDomains);
+    }
+
+    private static boolean patternMatches(@NonNull Rule rule, @NonNull String host,
+                                          @NonNull String url) {
         if (rule.host != null) {
             if (!(host.equals(rule.host) || host.endsWith("." + rule.host))) {
                 return false;
@@ -1045,6 +1302,26 @@ public final class FilterEngine {
         return regex != null && regex.matcher(url).find();
     }
 
+    private static boolean ruleMatches(@NonNull Rule rule,
+                                       @NonNull String host,
+                                       @NonNull String url,
+                                       @Nullable String pageHost,
+                                       int type) {
+        if (!contextMatches(rule, host, pageHost)) {
+            return false;
+        }
+        // A page itself is only blocked by whole-host or explicit document/popup rules.
+        if (type == T_DOCUMENT && (rule.typeMask & T_DOCUMENT) == 0
+                && (rule.typeMask != 0 || rule.host == null || rule.path != null)) {
+            return false;
+        }
+        // T_OTHER means "unknown" (extensionless URL), so typed rules may still apply.
+        if (rule.typeMask != 0 && type != T_OTHER && (rule.typeMask & type) == 0) {
+            return false;
+        }
+        return patternMatches(rule, host, url);
+    }
+
     private static boolean matchesAnyDomain(@NonNull String host, @NonNull Set<String> domains) {
         for (String domain : domains) {
             if (domain.endsWith(".*")) {
@@ -1059,32 +1336,27 @@ public final class FilterEngine {
     }
 
     private static boolean sameSite(@NonNull String a, @NonNull String b) {
-        return baseDomain(a).equals(baseDomain(b));
+        return PublicSuffix.sameSite(a, b);
     }
 
-    /** Approximate registrable domain: cdn.site.com and www.site.com are one party. */
-    @NonNull
-    private static String baseDomain(@NonNull String host) {
-        String[] p = host.split("\\.");
-        int n = p.length;
-        if (n <= 2 || p[n - 1].matches("\\d+")) {
-            return host;
-        }
-        boolean twoPartSuffix = p[n - 1].length() == 2
-                && p[n - 2].matches("com|net|org|co|gov|edu|ac");
-        String base = p[n - 2] + "." + p[n - 1];
-        return twoPartSuffix ? p[n - 3] + "." + base : base;
-    }
-
-    private static int typeOf(@NonNull Uri uri, @NonNull String lowerUrl, boolean mainFrame) {
+    private static int typeOf(@NonNull String lowerUrl, boolean mainFrame) {
         if (mainFrame) {
             return T_DOCUMENT;
         }
-        String path = uri.getPath();
-        if (path == null) {
-            path = lowerUrl;
+        String path = lowerUrl;
+        int scheme = path.indexOf("://");
+        if (scheme >= 0) {
+            int slash = path.indexOf('/', scheme + 3);
+            path = slash >= 0 ? path.substring(slash) : "/";
         }
-        path = path.toLowerCase(Locale.ROOT);
+        int query = path.indexOf('?');
+        if (query >= 0) {
+            path = path.substring(0, query);
+        }
+        int fragment = path.indexOf('#');
+        if (fragment >= 0) {
+            path = path.substring(0, fragment);
+        }
         if (path.endsWith(".js") || path.endsWith(".mjs")) {
             return T_SCRIPT;
         }
@@ -1121,12 +1393,7 @@ public final class FilterEngine {
         if (pageUrl == null || pageUrl.isEmpty()) {
             return "";
         }
-        String host;
-        try {
-            host = Uri.parse(pageUrl.toLowerCase(Locale.ROOT)).getHost();
-        } catch (Exception e) {
-            return "";
-        }
+        String host = hostOf(pageUrl);
         if (host == null) {
             return "";
         }
@@ -1184,6 +1451,11 @@ public final class FilterEngine {
         writeRuleList(out, genericAllow);
         writeRules(out, hostRedirect);
         writeRuleList(out, genericRedirect);
+        writeRules(out, hostRemove);
+        writeRuleList(out, genericRemove);
+        writeRules(out, hostRemoveAllow);
+        writeRuleList(out, genericRemoveAllow);
+        writeStringSet(out, badfilterKeys);
 
         writeStringSet(out, genericCosmetic);
         writeStringListMap(out, domainCosmetic);
@@ -1219,6 +1491,11 @@ public final class FilterEngine {
         readRuleList(in, genericAllow);
         readRules(in, hostRedirect);
         readRuleList(in, genericRedirect);
+        readRules(in, hostRemove);
+        readRuleList(in, genericRemove);
+        readRules(in, hostRemoveAllow);
+        readRuleList(in, genericRemoveAllow);
+        readStringSet(in, badfilterKeys);
 
         readStringSet(in, genericCosmetic);
         readStringListMap(in, domainCosmetic);
@@ -1251,6 +1528,11 @@ public final class FilterEngine {
         genericAllow.clear();
         hostRedirect.clear();
         genericRedirect.clear();
+        hostRemove.clear();
+        genericRemove.clear();
+        hostRemoveAllow.clear();
+        genericRemoveAllow.clear();
+        badfilterKeys.clear();
         genericCosmetic.clear();
         domainCosmetic.clear();
         genericCosmeticExceptions.clear();
@@ -1320,6 +1602,10 @@ public final class FilterEngine {
         writeStringSet(out, rule.excludeDomains);
         out.writeInt(rule.typeMask);
         out.writeInt(rule.party);
+        out.writeInt(rule.removeParams.size());
+        for (String spec : rule.removeParams) {
+            writeString(out, spec);
+        }
     }
 
     @NonNull
@@ -1338,11 +1624,18 @@ public final class FilterEngine {
         readStringSet(in, exclude);
         int typeMask = in.readInt();
         int party = in.readInt();
+        int removeCount = readCount(in);
+        List<String> removeParams = new ArrayList<>(removeCount);
+        for (int i = 0; i < removeCount; i++) {
+            String spec = readString(in);
+            removeParams.add(spec == null ? "" : spec);
+        }
         Rule rule = new Rule(exception, host, path, regex, include, exclude, typeMask, party,
                 important);
         rule.token = token;
         rule.redirect = redirect;
         rule.redirectOnly = redirectOnly;
+        rule.removeParams = removeParams;
         return rule;
     }
 
@@ -1499,6 +1792,17 @@ public final class FilterEngine {
             return all;
         }
 
+        boolean isEmpty() {
+            return rest.isEmpty() && byToken.isEmpty();
+        }
+
+        void removeByKey(@NonNull String key) {
+            rest.removeIf(rule -> key.equals(rule.key()));
+            for (List<Rule> rules : byToken.values()) {
+                rules.removeIf(rule -> key.equals(rule.key()));
+            }
+        }
+
         void clear() {
             byToken.clear();
             rest.clear();
@@ -1518,6 +1822,8 @@ public final class FilterEngine {
         String token;
         String redirect;
         boolean redirectOnly;
+        boolean badfilter;
+        List<String> removeParams = Collections.emptyList();
         private volatile Pattern pattern;
         private volatile boolean broken;
 
@@ -1533,6 +1839,44 @@ public final class FilterEngine {
             this.typeMask = typeMask;
             this.party = party;
             this.important = important;
+        }
+
+        /**
+         * Canonical identity for $badfilter matching: pattern, exception flag, and
+         * every option except badfilter itself. Option order and $domain= order do
+         * not matter; aliases that parse to the same fields (e.g. ~3p / first-party)
+         * share a key.
+         */
+        @NonNull
+        String key() {
+            StringBuilder sb = new StringBuilder();
+            sb.append(exception ? "@@" : "").append('|')
+                    .append(host == null ? "" : host).append('|')
+                    .append(path == null ? "" : path).append('|')
+                    .append(regex == null ? "" : regex).append('|')
+                    .append(typeMask).append('|').append(party).append('|')
+                    .append(important).append('|')
+                    .append(redirect == null ? "" : redirect).append('|')
+                    .append(redirectOnly).append('|');
+            appendSorted(sb, includeDomains);
+            sb.append('|');
+            appendSorted(sb, excludeDomains);
+            sb.append('|');
+            List<String> specs = new ArrayList<>(removeParams);
+            Collections.sort(specs);
+            for (String spec : specs) {
+                sb.append(spec).append('\u0001');
+            }
+            return sb.toString();
+        }
+
+        private static void appendSorted(@NonNull StringBuilder sb,
+                                         @NonNull Set<String> values) {
+            List<String> sorted = new ArrayList<>(values);
+            Collections.sort(sorted);
+            for (String value : sorted) {
+                sb.append(value).append('\u0001');
+            }
         }
 
         /** Compiled on first use, which keeps engine loading fast. */

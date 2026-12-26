@@ -106,6 +106,9 @@ final class TabManager {
 
     @Nullable
     Tab addTab(@NonNull String url, boolean foreground) {
+        if (host.adBlocker != null) {
+            url = host.adBlocker.cleanUrl(url, null);
+        }
         WebView wv = host.webViewFactory.createWebView(false);
         Tab tab = addTabWithWebView(wv, url, foreground, true, false);
         if (tab == null) {

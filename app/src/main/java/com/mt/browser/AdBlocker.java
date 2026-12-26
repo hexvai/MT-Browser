@@ -59,7 +59,7 @@ public final class AdBlocker {
     private static final String CACHE_DIR = "adblock";
     private static final String ENGINE_CACHE_NAME = "engine.bin";
     private static final int ENGINE_CACHE_MAGIC = 0x4D544245; // "MTBE"
-    private static final int ENGINE_CACHE_VERSION = 4;
+    private static final int ENGINE_CACHE_VERSION = 5;
 
     /** Minimal built-in seed used before any filter list is loaded. */
     private static final String[] BUILT_IN_HOSTS = {
@@ -216,6 +216,12 @@ public final class AdBlocker {
         for (String host : customHosts) {
             seed.append("||").append(host).append("^\n");
         }
+        // Built-in tracking-parameter cleanup, active even before lists load.
+        // Filter lists can add more $removeparam rules, or whitelist a parameter
+        // with an @@...$removeparam=... exception.
+        seed.append("*$removeparam=utm_*,removeparam=fbclid,removeparam=gclid,")
+                .append("removeparam=dclid,removeparam=gbraid,removeparam=wbraid,")
+                .append("removeparam=msclkid,removeparam=mc_eid,removeparam=igshid\n");
         return seed.toString();
     }
 
@@ -415,6 +421,25 @@ public final class AdBlocker {
         }
         blockedCount.incrementAndGet();
         return RedirectResources.get(resource, url);
+    }
+
+    /**
+     * Removes tracking query parameters ($removeparam rules) from a main-frame
+     * navigation URL. Returns the URL unchanged when blocking is off, the site is
+     * allowed by the user, or no rule matches.
+     */
+    @NonNull
+    public String cleanUrl(@NonNull String url, @Nullable String pageHost) {
+        if (!enabled || url.indexOf('?') < 0
+                || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            return url;
+        }
+        String host = FilterEngine.hostOf(url);
+        if (host == null || isSiteAllowed(host)) {
+            return url;
+        }
+        FilterEngine current = engine;
+        return current == null ? url : current.cleanUrl(url, pageHost);
     }
 
     /** CSS that hides cosmetic ad elements for the given page URL. */
