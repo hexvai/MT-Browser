@@ -8,6 +8,7 @@ import android.webkit.CookieManager;
 import android.webkit.URLUtil;
 import java.util.LinkedHashMap;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.text.Editable;
