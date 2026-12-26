@@ -58,7 +58,7 @@ public final class AdBlocker {
     private static final String CACHE_DIR = "adblock";
     private static final String ENGINE_CACHE_NAME = "engine.bin";
     private static final int ENGINE_CACHE_MAGIC = 0x4D544245; // "MTBE"
-    private static final int ENGINE_CACHE_VERSION = 2;
+    private static final int ENGINE_CACHE_VERSION = 3;
 
     /** Minimal built-in seed used before any filter list is loaded. */
     private static final String[] BUILT_IN_HOSTS = {

@@ -128,6 +128,7 @@ final class WebViewFactory {
                     // Cache the host once per navigation instead of parsing tab.url for
                     // every subresource request on host page.
                     tab.pageHost = host.extractDomain(request.getUrl().toString());
+                    tab.blocked.set(0);
                     if (tab.sniffer != null) {
                         // New top-level navigation: reset here, in request order, so the new
                         // page's early requests can never be wiped by a late onPageStarted.
@@ -139,6 +140,9 @@ final class WebViewFactory {
                         && host.adBlocker.shouldBlock(request.getUrl().toString(),
                         tab == null ? null : tab.pageHost,
                         request.isForMainFrame())) {
+                    if (tab != null) {
+                        tab.blocked.incrementAndGet();
+                    }
                     return host.adBlocker.emptyResponse();
                 }
                 if (tab != null && tab.sniffer != null && !request.isForMainFrame()) {
@@ -631,6 +635,7 @@ final class WebViewFactory {
                 || !host.adBlocker.shouldBlock(url, opener.pageHost, true)) {
             return false;
         }
+        opener.blocked.incrementAndGet();
         host.runOnUiThread(() -> {
             if (!host.tabs.contains(tab)) {
                 return;

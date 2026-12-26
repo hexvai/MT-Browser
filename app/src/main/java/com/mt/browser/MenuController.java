@@ -140,7 +140,7 @@ final class MenuController {
         // Utility and settings actions.
         java.util.List<MenuGlassSpec> utility = new java.util.ArrayList<>();
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
-                host.getString(R.string.adblock), host.adBlocker.isEnabled(), v -> {
+                adblockLabel(), host.adBlocker.isEnabled(), v -> {
             host.adBlocker.toggle(); host.browserController.updateShieldIcon(); dialog.dismiss();
         }));
         Tab current = host.tabManager.findTab(host.webView);
@@ -447,4 +447,12 @@ final class MenuController {
         row.addView(tile);
     }
 
+
+    /** "Ad blocking", plus how many requests were blocked on the open page. */
+    private String adblockLabel() {
+        String label = host.getString(R.string.adblock);
+        Tab tab = host.tabManager.findTab(host.webView);
+        int count = tab == null ? 0 : tab.blocked.get();
+        return host.adBlocker.isEnabled() && count > 0 ? label + " (" + count + ")" : label;
+    }
 }

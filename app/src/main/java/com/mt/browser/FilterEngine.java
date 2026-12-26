@@ -101,7 +101,15 @@ public final class FilterEngine {
                     line.substring(exceptionIdx + 3), true);
             return;
         }
-        if (line.contains("#?#") || line.contains("#$#") || line.contains("#%#")) {
+        int procedural = line.indexOf("#?#");
+        if (procedural >= 0) {
+            if (line.contains(":has-text(")) {
+                parseCosmeticRule(line.substring(0, procedural),
+                        line.substring(procedural + 3), false);
+            }
+            return;
+        }
+        if (line.contains("#$#") || line.contains("#%#")) {
             return;
         }
         int idx = line.indexOf("##");
@@ -122,6 +130,12 @@ public final class FilterEngine {
             if (!exception) {
                 parseScriptlet(domainPart, selector);
             }
+            return;
+        }
+        int hasText = selector.indexOf(":has-text(");
+        if (hasText > 0 && selector.endsWith(")") && !exception) {
+            parseHasText(domainPart.trim(), selector.substring(0, hasText),
+                    selector.substring(hasText + 10, selector.length() - 1));
             return;
         }
         if (selector.contains(":style(") || selector.contains(":remove(")
@@ -195,6 +209,41 @@ public final class FilterEngine {
                     k -> new CopyOnWriteArrayList<>()), scriptlet);
         }
     }
+
+    /** Site-specific "hide elements containing this text" rules, run as a script. */
+    private void parseHasText(@NonNull String domains, @NonNull String css,
+                              @NonNull String text) {
+        // Generic or chained procedural rules are too costly or unsupported.
+        if (domains.isEmpty() || text.isEmpty() || css.contains(":has-text(")
+                || css.contains(":upward(") || css.contains(":matches-")
+                || css.contains(":xpath(")) {
+            return;
+        }
+        List<String> args = new ArrayList<>();
+        args.add(css);
+        args.add(text);
+        String code = buildGuard(args, HAS_TEXT);
+        if (code == null) {
+            return;
+        }
+        Scriptlet scriptlet = new Scriptlet("has-text", args, code);
+        for (String raw : domains.split(",")) {
+            String domain = raw.trim().toLowerCase(Locale.ROOT);
+            if (!domain.isEmpty() && !domain.startsWith("~") && !domain.contains("*")) {
+                addScriptlet(domainScriptlets.computeIfAbsent(domain,
+                        k -> new CopyOnWriteArrayList<>()), scriptlet);
+            }
+        }
+    }
+
+    private static final String HAS_TEXT =
+            "var x=/^\\/(.*)\\/([imu]*)$/.exec(A[1]),re=x&&new RegExp(x[1],x[2]),t=0;"
+            + "var hit=function(s){return re?re.test(s):s.indexOf(A[1])>=0;};"
+            + "var run=function(){t=0;try{document.querySelectorAll(A[0]).forEach(function(e){"
+            + "if(hit(e.textContent)){e.style.setProperty('display','none','important');}});}"
+            + "catch(err){}};"
+            + "new MutationObserver(function(){if(!t){t=setTimeout(run,300);}})"
+            + ".observe(document,{childList:true,subtree:true});run();";
 
     private static void addScriptlet(@NonNull List<Scriptlet> list,
                                      @NonNull Scriptlet scriptlet) {
