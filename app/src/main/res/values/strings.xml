@@ -130,7 +130,7 @@
     <string name="error_403">Access denied</string>
     <string name="error_server">Server error</string>
     <string name="error_client">Request error</string>
-    <string name="error_unknown">An error occurred</string>
+    <string name="error_unknown">Could not complete the request. Check your connection and try again.</string>
     <string name="retry">Retry</string>
     <string name="player_error_unknown">Playback failed</string>
     <string name="player_error_network">Network error</string>

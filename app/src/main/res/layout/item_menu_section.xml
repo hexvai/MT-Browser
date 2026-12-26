@@ -21,8 +21,6 @@
         android:layout_marginStart="8dp"
         android:fontFamily="sans-serif-medium"
         android:includeFontPadding="false"
-        android:letterSpacing="0.12"
-        android:textAllCaps="true"
         android:textColor="#8E9BB9"
-        android:textSize="11sp" />
+        android:textSize="12sp" />
 </LinearLayout>
