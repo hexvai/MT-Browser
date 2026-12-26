@@ -101,7 +101,11 @@ final class WebViewFactory {
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return host.browserController.handleUri(request.getUrl());
+                Uri target = request.getUrl();
+                if (request.isForMainFrame() && blockRedirect(view, request)) {
+                    return true;
+                }
+                return host.browserController.handleUri(target);
             }
 
             @SuppressWarnings("deprecation")
@@ -116,6 +120,10 @@ final class WebViewFactory {
                                                                 WebResourceRequest request) {
                 if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "shouldInterceptRequest: " + request.getUrl() + " mainFrame=" + request.isForMainFrame());
                 Tab tab = host.tabManager.findTab(view);
+                if (tab != null && request.isForMainFrame()
+                        && blockPopup(tab, request.getUrl().toString())) {
+                    return host.adBlocker.emptyResponse();
+                }
                 if (tab != null && request.isForMainFrame()) {
                     // Cache the host once per navigation instead of parsing tab.url for
                     // every subresource request on host page.
@@ -180,6 +188,9 @@ final class WebViewFactory {
                 if (tab != null) {
                     tab.url = url;
                     tab.pageHost = host.extractDomain(url);
+                    if (url != null && url.startsWith("http")) {
+                        tab.popupLoaded = true;
+                    }
                     if (tab.clearHistoryPending) {
                         tab.clearHistoryPending = false;
                         view.clearHistory();
@@ -394,6 +405,15 @@ final class WebViewFactory {
                 // Ad popups fire without a user gesture: keep them in the background so they
                 // never steal focus from the page the user is reading.
                 Tab opener = host.tabManager.findTab(view);
+                if (opener != null && host.adBlocker != null && host.adBlocker.isEnabled()
+                        && !host.adBlocker.isSiteAllowed(opener.pageHost)) {
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (now - opener.lastPopupAt < 1500) {
+                        Toast.makeText(host, R.string.popup_blocked, Toast.LENGTH_SHORT).show();
+                        return false;
+                    }
+                    opener.lastPopupAt = now;
+                }
                 // Popups opened from a private tab inherit its isolated profile and
                 // stay out of history / saved tab state just like their opener.
                 boolean privatePopup = opener != null && opener.incognito;
@@ -604,6 +624,65 @@ final class WebViewFactory {
      * Installs the scriptlet runtime as a document-start script so it runs before page
      * scripts. Falls back to an on-page injection for older WebView versions.
      */
+    /** Closes a new popup whose address matches the filter lists. */
+    private boolean blockPopup(@NonNull Tab tab, @NonNull String url) {
+        Tab opener = tab.opener;
+        if (host.adBlocker == null || !tab.isPopup || tab.popupLoaded || opener == null
+                || !host.adBlocker.shouldBlock(url, opener.pageHost, true)) {
+            return false;
+        }
+        host.runOnUiThread(() -> {
+            if (!host.tabs.contains(tab)) {
+                return;
+            }
+            if (!host.tabManager.closePopupToOpener(tab)) {
+                host.tabManager.closeTab(host.tabs.indexOf(tab));
+            }
+            Toast.makeText(host, R.string.popup_blocked, Toast.LENGTH_SHORT).show();
+        });
+        return true;
+    }
+
+
+    /** Stops redirects the user did not tap: ad pages and surprise app or store launches. */
+    private boolean blockRedirect(@NonNull WebView view, @NonNull WebResourceRequest request) {
+        Tab tab = host.tabManager.findTab(view);
+        if (tab == null || host.adBlocker == null || !host.adBlocker.isEnabled()) {
+            return false;
+        }
+        Uri target = request.getUrl();
+        String url = target.toString();
+        if (blockPopup(tab, url)) {
+            return true;
+        }
+        if (request.hasGesture() || host.adBlocker.isSiteAllowed(tab.pageHost)) {
+            return false;
+        }
+        String scheme = target.getScheme();
+        boolean appLaunch = "intent".equalsIgnoreCase(scheme) || "market".equalsIgnoreCase(scheme);
+        if (!appLaunch && !host.adBlocker.shouldBlock(url, tab.pageHost, true)) {
+            return false;
+        }
+        Toast.makeText(host, R.string.popup_blocked, Toast.LENGTH_SHORT).show();
+        return true;
+    }
+
+
+    /** Service-worker fetches bypass WebViewClient, so filter them here too. */
+    static void blockInServiceWorkers(@NonNull AdBlocker blocker) {
+        android.webkit.ServiceWorkerController.getInstance().setServiceWorkerClient(
+                new android.webkit.ServiceWorkerClient() {
+                    @Override
+                    public WebResourceResponse shouldInterceptRequest(WebResourceRequest request) {
+                        String origin = request.getRequestHeaders().get("Referer");
+                        String pageHost = origin == null ? null : Uri.parse(origin).getHost();
+                        return blocker.shouldBlock(request.getUrl().toString(), pageHost, false)
+                                ? blocker.emptyResponse() : null;
+                    }
+                });
+    }
+
+
     void installScriptlets(@NonNull Tab tab) {
         if (host.adBlocker == null) {
             return;

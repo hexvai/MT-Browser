@@ -53,11 +53,12 @@ public final class AdBlocker {
     private static final String PREFS = "adblock_prefs";
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_CUSTOM_HOSTS = "custom_hosts";
+    private static final String KEY_ALLOWED_SITES = "allowed_sites";
 
     private static final String CACHE_DIR = "adblock";
     private static final String ENGINE_CACHE_NAME = "engine.bin";
     private static final int ENGINE_CACHE_MAGIC = 0x4D544245; // "MTBE"
-    private static final int ENGINE_CACHE_VERSION = 1;
+    private static final int ENGINE_CACHE_VERSION = 2;
 
     /** Minimal built-in seed used before any filter list is loaded. */
     private static final String[] BUILT_IN_HOSTS = {
@@ -87,7 +88,7 @@ public final class AdBlocker {
     private final Context appContext;
     private final SharedPreferences prefs;
     private final AtomicInteger blockedCount = new AtomicInteger(0);
-    private final WebResourceResponse emptyResponse;
+    private volatile Set<String> allowedSites;
     private final FilterListLoader loader;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -107,14 +108,8 @@ public final class AdBlocker {
         prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         enabled = prefs.getBoolean(KEY_ENABLED, true);
 
-        Map<String, String> headers = Collections.emptyMap();
-        emptyResponse = new WebResourceResponse(
-                "text/plain",
-                "utf-8",
-                204,
-                "No Content",
-                headers,
-                new ByteArrayInputStream(new byte[0]));
+        allowedSites = new LinkedHashSet<>(
+                prefs.getStringSet(KEY_ALLOWED_SITES, Collections.emptySet()));
 
         // The built-in seed is tiny and gives instant protection while the real lists
         // are read from disk and parsed in the background.
@@ -394,7 +389,7 @@ public final class AdBlocker {
      */
     public boolean shouldBlock(@Nullable String requestUrl, @Nullable String pageHost,
                                boolean mainFrame) {
-        if (!enabled || requestUrl == null) {
+        if (!enabled || requestUrl == null || isSiteAllowed(pageHost)) {
             return false;
         }
         FilterEngine current = engine;
@@ -409,7 +404,7 @@ public final class AdBlocker {
     /** CSS that hides cosmetic ad elements for the given page URL. */
     @NonNull
     public String getCosmeticCss(@Nullable String pageUrl) {
-        if (!enabled) {
+        if (!enabled || isSiteAllowed(pageUrl == null ? null : Uri.parse(pageUrl).getHost())) {
             return "";
         }
         FilterEngine current = engine;
@@ -423,13 +418,53 @@ public final class AdBlocker {
             return "";
         }
         FilterEngine current = engine;
-        return current == null ? "" : current.buildScriptletJs();
+        String js = current == null ? "" : current.buildScriptletJs();
+        if (js.isEmpty() || allowedSites.isEmpty()) {
+            return js;
+        }
+        StringBuilder guarded = new StringBuilder("if(!").append(
+                new org.json.JSONArray(allowedSites).toString())
+                .append(".some(function(d){var h=location.hostname;")
+                .append("return h===d||h.slice(-d.length-1)==='.'+d;})){");
+        return guarded.append(js).append('}').toString();
     }
 
-    /** The shared empty response returned for blocked requests. */
+    /** A fresh empty response per blocked request: a stream cannot be shared. */
     @NonNull
     public WebResourceResponse emptyResponse() {
-        return emptyResponse;
+        return new WebResourceResponse("text/plain", "utf-8", 200, "OK",
+                Collections.singletonMap("Access-Control-Allow-Origin", "*"),
+                new ByteArrayInputStream(new byte[0]));
+    }
+
+    /** True when the user turned blocking off for this site. */
+    public boolean isSiteAllowed(@Nullable String host) {
+        if (host == null) {
+            return false;
+        }
+        String value = host.toLowerCase(Locale.ROOT);
+        for (String site : allowedSites) {
+            if (value.equals(site) || value.endsWith("." + site)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Toggles blocking for a site. Returns true when the site is now allowed. */
+    public boolean toggleSiteAllowed(@NonNull String host) {
+        String site = normalizeHost(host);
+        Set<String> sites = new LinkedHashSet<>(allowedSites);
+        boolean allow = !isSiteAllowed(site);
+        if (allow) {
+            sites.add(site);
+        } else {
+            sites.removeIf(s -> site.equals(s) || site.endsWith("." + s));
+        }
+        allowedSites = sites;
+        prefs.edit().putStringSet(KEY_ALLOWED_SITES, sites).apply();
+        notifyFiltersChanged();
+        return allow;
     }
 
     /** User-managed blocked hostnames. */

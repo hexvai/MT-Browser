@@ -143,6 +143,17 @@ final class MenuController {
                 host.getString(R.string.adblock), host.adBlocker.isEnabled(), v -> {
             host.adBlocker.toggle(); host.browserController.updateShieldIcon(); dialog.dismiss();
         }));
+        Tab current = host.tabManager.findTab(host.webView);
+        String site = current == null ? null : current.pageHost;
+        if (browsing && site != null && !site.isEmpty() && host.adBlocker.isEnabled()) {
+            boolean allowed = host.adBlocker.isSiteAllowed(site);
+            utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
+                    host.getString(R.string.disable_adblock_site), allowed, v -> {
+                host.adBlocker.toggleSiteAllowed(site);
+                dialog.dismiss();
+                host.webView.reload();
+            }));
+        }
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_list_filter,
                 host.getString(R.string.manage_filter_lists), false, v -> {
             dialog.dismiss(); host.browserSettings.showFilterListsDialog();

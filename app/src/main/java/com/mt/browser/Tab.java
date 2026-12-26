@@ -30,6 +30,10 @@ final class Tab {
     Tab opener;
     /** True when this tab was created as a popup/window by another page. */
     boolean isPopup;
+    /** Set once a popup has shown a real page; later navigations are the user's own. */
+    volatile boolean popupLoaded;
+    /** When this tab last opened a popup, to stop one tap from spawning several. */
+    long lastPopupAt;
 
     Tab(@NonNull WebView webView) {
         this.webView = webView;

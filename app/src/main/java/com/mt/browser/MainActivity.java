@@ -496,6 +496,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void setupAdBlocker() {
         adBlocker = new AdBlocker(this);
+        WebViewFactory.blockInServiceWorkers(adBlocker);
         adBlocker.setListener(webViewFactory::onAdblockChanged);
     }
 
