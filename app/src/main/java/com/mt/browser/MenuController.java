@@ -72,7 +72,7 @@ final class MenuController {
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_bookmark,
                 host.getString(R.string.bookmarks), false, v -> {
-            dialog.dismiss(); host.showBookmarksDialog();
+            dialog.dismiss(); host.browserController.showBookmarksDialog();
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_bookmark_plus,
                 host.getString(R.string.add_bookmark), false, v -> {
@@ -80,7 +80,7 @@ final class MenuController {
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_history,
                 host.getString(R.string.history), false, v -> {
-            dialog.dismiss(); host.showHistoryDialog();
+            dialog.dismiss(); host.browserController.showHistoryDialog();
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_download,
                 host.getString(R.string.downloads), false, v -> {
@@ -416,7 +416,7 @@ final class MenuController {
         });
         addQuickAction(row, R.drawable.ic_history, host.getString(R.string.history), v -> {
             dialog.dismiss();
-            host.showHistoryDialog();
+            host.browserController.showHistoryDialog();
         });
         addQuickAction(row, R.drawable.ic_download, host.getString(R.string.downloads), v -> {
             dialog.dismiss();

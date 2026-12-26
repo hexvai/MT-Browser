@@ -148,13 +148,11 @@ public class MainActivity extends AppCompatActivity {
     BookmarkStore bookmarkStore;
     FaviconLoader faviconLoader;
     HistoryStore historyStore;
-    private BottomSheetDialog bookmarksSheet;
-    private BottomSheetDialog historySheet;
 
     // Modern tab overview switcher.
 
     /** Which data set a pending export/import file picker is for. */
-    private enum BackupTarget { BOOKMARKS, HISTORY }
+    enum BackupTarget { BOOKMARKS, HISTORY }
 
     private BackupTarget pendingExportTarget;
     private BackupTarget pendingImportTarget;
@@ -579,103 +577,11 @@ public class MainActivity extends AppCompatActivity {
     }
 
 
-    void showBookmarksDialog() {
-        BottomSheetDialog dialog = new MTBottomSheetDialog(this);
-        bookmarksSheet = dialog;
-        View content = getLayoutInflater().inflate(R.layout.dialog_bookmarks, null);
-        LinearLayout list = content.findViewById(R.id.bookmarksList);
-        TextView emptyState = content.findViewById(R.id.bookmarksEmptyState);
-        View scroll = content.findViewById(R.id.bookmarksScroll);
-
-        View closeBtn = content.findViewById(R.id.bookmarksCloseBtn);
-        if (closeBtn != null) {
-            closeBtn.setOnClickListener(v -> dialog.dismiss());
-        }
-        View addBtn = content.findViewById(R.id.bookmarksAddBtn);
-        if (addBtn != null) {
-            addBtn.setOnClickListener(v -> {
-                dialog.dismiss();
-                browserController.showBookmarkDialog(null);
-            });
-        }
-        View importBtn = content.findViewById(R.id.bookmarksImportBtn);
-        if (importBtn != null) {
-            importBtn.setOnClickListener(v -> requestImportBackup(BackupTarget.BOOKMARKS));
-        }
-        View exportBtn = content.findViewById(R.id.bookmarksExportBtn);
-        if (exportBtn != null) {
-            exportBtn.setOnClickListener(v -> requestExportBackup(BackupTarget.BOOKMARKS));
-        }
-
-        populateBookmarksSheetList(list, emptyState, dialog);
-
-        dialog.setContentView(content);
-        dialog.setOnDismissListener(d -> {
-            if (bookmarksSheet == dialog) {
-                bookmarksSheet = null;
-            }
-        });
-        dialog.show();
-        if (scroll != null) {
-            scroll.post(() -> {
-                if (dialog.isShowing()) {
-                    fitSheetScrollHeight(dialog, content, scroll);
-                }
-            });
-        }
-    }
-
-    private void populateBookmarksSheetList(@NonNull LinearLayout list,
-                                            @NonNull TextView emptyState,
-                                            @NonNull BottomSheetDialog dialog) {
-        list.removeAllViews();
-        List<BookmarkStore.Bookmark> bookmarks = bookmarkStore.getAll();
-        emptyState.setVisibility(bookmarks.isEmpty() ? View.VISIBLE : View.GONE);
-        for (final BookmarkStore.Bookmark bookmark : bookmarks) {
-            View row = getLayoutInflater().inflate(R.layout.item_bookmark_row, list, false);
-            TextView title = row.findViewById(R.id.bookmarkRowTitle);
-            TextView domain = row.findViewById(R.id.bookmarkRowDomain);
-            ImageView favicon = row.findViewById(R.id.bookmarkRowFavicon);
-            title.setText(bookmark.title);
-            String host = extractDomain(bookmark.url);
-            domain.setText(host.isEmpty() ? bookmark.url : host);
-            if (faviconLoader != null) {
-                faviconLoader.load(bookmark.url, favicon, browserController.iconFor(bookmark.url));
-            } else {
-                favicon.setImageResource(browserController.iconFor(bookmark.url));
-            }
-            row.setOnClickListener(v -> {
-                dialog.dismiss();
-                browserController.openBookmark(bookmark.url);
-            });
-            row.setOnLongClickListener(v -> {
-                dialog.dismiss();
-                browserController.showBookmarkOptions(bookmark);
-                return true;
-            });
-            list.addView(row);
-        }
-    }
-
-    private void refreshBookmarksSheet() {
-        if (bookmarksSheet != null && bookmarksSheet.isShowing()) {
-            bookmarksSheet.dismiss();
-            showBookmarksDialog();
-        }
-    }
-
-    private void refreshHistorySheet() {
-        if (historySheet != null && historySheet.isShowing()) {
-            historySheet.dismiss();
-            showHistoryDialog();
-        }
-    }
-
     // ---------------------------------------------------------------------------------
     // Bookmark / history backup (export and import JSON files)
     // ---------------------------------------------------------------------------------
 
-    private void requestExportBackup(@NonNull BackupTarget target) {
+    void requestExportBackup(@NonNull BackupTarget target) {
         pendingExportTarget = target;
         String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
                 .format(new java.util.Date());
@@ -689,7 +595,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void requestImportBackup(@NonNull BackupTarget target) {
+    void requestImportBackup(@NonNull BackupTarget target) {
         pendingImportTarget = target;
         try {
             backupImportLauncher.launch(new String[]{
@@ -753,7 +659,7 @@ public class MainActivity extends AppCompatActivity {
                                 Toast.LENGTH_SHORT).show();
                         if (added > 0) {
                             browserController.renderBookmarks();
-                            refreshBookmarksSheet();
+                            browserController.refreshBookmarksSheet();
                         }
                     });
                 } else {
@@ -769,7 +675,7 @@ public class MainActivity extends AppCompatActivity {
                                         : getString(R.string.backup_import_none),
                                 Toast.LENGTH_SHORT).show();
                         if (added > 0) {
-                            refreshHistorySheet();
+                            browserController.refreshHistorySheet();
                         }
                     });
                 }
@@ -850,306 +756,13 @@ public class MainActivity extends AppCompatActivity {
 
 
 
-    /** Mutable paging state for one history sheet. */
-    private static final class HistoryPageState {
-        int offset;
-        int generation;
-        boolean loading;
-        boolean hasMore = true;
-        final java.util.Set<String> renderedHeaders = new java.util.HashSet<>();
-    }
 
     /** Shows history bottom sheet. */
-    void showHistoryDialog() {
-        BottomSheetDialog dialog = new MTBottomSheetDialog(this);
-        historySheet = dialog;
-        View content = getLayoutInflater().inflate(R.layout.dialog_history, null);
-        LinearLayout historyList = content.findViewById(R.id.historyList);
-        LinearLayout emptyState = content.findViewById(R.id.historyEmptyState);
-        TextView clearAllBtn = content.findViewById(R.id.historyClearAllBtn);
-        TextView loadMoreBtn = content.findViewById(R.id.historyLoadMoreBtn);
-        com.google.android.material.textfield.TextInputEditText searchInput = content.findViewById(R.id.historySearchInput);
-
-        final HistoryPageState state = new HistoryPageState();
-        final int[] searchToken = {0};
-
-        // First page only; older entries load on demand.
-        loadHistoryPage(dialog, historyList, emptyState, loadMoreBtn, state, false);
-
-        if (loadMoreBtn != null) {
-            loadMoreBtn.setOnClickListener(v -> {
-                if (!state.loading && state.hasMore) {
-                    loadHistoryPage(dialog, historyList, emptyState, loadMoreBtn, state, true);
-                }
-            });
-        }
-
-        // Search listener
-        searchInput.addTextChangedListener(new android.text.TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {
-                final int token = ++searchToken[0];
-                final String text = s == null ? "" : s.toString();
-                searchInput.postDelayed(() -> {
-                    if (token != searchToken[0] || !dialog.isShowing()) {
-                        return;
-                    }
-                    runHistorySearch(dialog, historyList, emptyState, loadMoreBtn, state,
-                            searchToken, token, text);
-                }, 250);
-            }
-
-            private void runHistorySearch(BottomSheetDialog dialog, LinearLayout historyList,
-                    LinearLayout emptyState, TextView loadMoreBtn, HistoryPageState state,
-                    int[] searchToken, int token, String text) {
-                CharSequence s = text;
-                state.generation++;
-                state.loading = false;
-                state.offset = 0;
-                state.hasMore = false;
-                state.renderedHeaders.clear();
-                historyList.removeAllViews();
-                emptyState.setVisibility(View.GONE);
-                if (loadMoreBtn != null) {
-                    loadMoreBtn.setVisibility(View.GONE);
-                }
-
-                if (s.length() > 0) {
-                    final String query = s.toString();
-                    historyStore.searchHistory(query, results -> {
-                        if (token != searchToken[0] || !dialog.isShowing()) {
-                            return;
-                        }
-                        historyList.removeAllViews();
-                        if (results == null || results.isEmpty()) {
-                            emptyState.setVisibility(View.VISIBLE);
-                        } else {
-                            emptyState.setVisibility(View.GONE);
-                            for (HistoryStore.HistoryItem item : results) {
-                                addHistoryItemToList(historyList, item, dialog);
-                            }
-                        }
-                    });
-                } else {
-                    loadHistoryPage(dialog, historyList, emptyState, loadMoreBtn, state, false);
-                }
-            }
-
-            @Override
-            public void afterTextChanged(android.text.Editable s) {}
-        });
-
-        // Clear all with time range dialog
-        clearAllBtn.setOnClickListener(v -> {
-            showClearHistoryRangeDialog(dialog);
-        });
-
-        View importBtn = content.findViewById(R.id.historyImportBtn);
-        if (importBtn != null) {
-            importBtn.setOnClickListener(v -> requestImportBackup(BackupTarget.HISTORY));
-        }
-        View exportBtn = content.findViewById(R.id.historyExportBtn);
-        if (exportBtn != null) {
-            exportBtn.setOnClickListener(v -> requestExportBackup(BackupTarget.HISTORY));
-        }
-
-        dialog.setContentView(content);
-        dialog.setOnDismissListener(d -> {
-            if (historySheet == dialog) {
-                historySheet = null;
-            }
-        });
-        dialog.show();
-    }
-
     /**
      * Loads one page of history. When {@code append} is false the list is reset
      * first. Day headers are de-duplicated so a page boundary inside one day does
      * not create a second "Today" header.
      */
-    private void loadHistoryPage(@NonNull BottomSheetDialog dialog,
-                                 @NonNull LinearLayout historyList,
-                                 @NonNull LinearLayout emptyState,
-                                 @Nullable TextView loadMoreBtn,
-                                 @NonNull HistoryPageState state,
-                                 boolean append) {
-        if (state.loading || (append && !state.hasMore)) {
-            return;
-        }
-        if (!append) {
-            state.generation++;
-            state.offset = 0;
-            state.hasMore = true;
-            state.renderedHeaders.clear();
-            historyList.removeAllViews();
-            emptyState.setVisibility(View.GONE);
-        }
-        state.loading = true;
-        if (loadMoreBtn != null) {
-            loadMoreBtn.setVisibility(View.GONE);
-        }
-
-        final int generation = state.generation;
-        final int requestedOffset = state.offset;
-        historyStore.getHistoryPage(HistoryStore.PAGE_SIZE, requestedOffset, grouped -> {
-            if (generation != state.generation) {
-                state.loading = false;
-                return;
-            }
-            state.loading = false;
-            if (!dialog.isShowing()) {
-                return;
-            }
-            if (grouped == null || grouped.isEmpty()) {
-                state.hasMore = false;
-                if (requestedOffset == 0) {
-                    emptyState.setVisibility(View.VISIBLE);
-                }
-                if (loadMoreBtn != null) {
-                    loadMoreBtn.setVisibility(View.GONE);
-                }
-                return;
-            }
-
-            emptyState.setVisibility(View.GONE);
-            int added = 0;
-            for (HistoryStore.GroupedHistory group : grouped) {
-                if (state.renderedHeaders.add(group.header)) {
-                    addHistoryHeader(historyList, group.header);
-                }
-                for (HistoryStore.HistoryItem item : group.items) {
-                    addHistoryItemToList(historyList, item, dialog);
-                    added++;
-                }
-            }
-
-            state.offset = requestedOffset + added;
-            state.hasMore = added >= HistoryStore.PAGE_SIZE;
-            if (loadMoreBtn != null) {
-                loadMoreBtn.setVisibility(state.hasMore ? View.VISIBLE : View.GONE);
-            }
-        });
-    }
-
-    private void addHistoryHeader(@NonNull LinearLayout historyList, @NonNull String headerText) {
-        TextView header = new TextView(this);
-        header.setText(headerText);
-        header.setTextColor(getColor(R.color.mt_on_surface_variant));
-        header.setTextSize(12f);
-        header.setTypeface(null, android.graphics.Typeface.BOLD);
-        header.setPadding(dp(16), dp(16), dp(16), dp(4));
-        historyList.addView(header);
-    }
-
-    private void addHistoryItemToList(@NonNull LinearLayout historyList, @NonNull HistoryStore.HistoryItem item, @Nullable BottomSheetDialog dialog) {
-        View itemView = getLayoutInflater().inflate(R.layout.item_history, historyList, false);
-        ImageView favicon = itemView.findViewById(R.id.historyFavicon);
-        TextView title = itemView.findViewById(R.id.historyTitle);
-        TextView domain = itemView.findViewById(R.id.historyDomain);
-        TextView time = itemView.findViewById(R.id.historyTime);
-        ImageButton deleteBtn = itemView.findViewById(R.id.historyDeleteBtn);
-
-        title.setText(item.title);
-        String domainName = extractDomain(item.url);
-        domain.setText(domainName);
-        time.setText(formatTime(item.visitTime));
-
-        // Load favicon
-        if (faviconLoader != null) {
-            faviconLoader.load(item.url, favicon, browserController.iconFor(item.url));
-        } else {
-            favicon.setImageResource(browserController.iconFor(item.url));
-        }
-
-        // Click to open
-        itemView.setOnClickListener(v -> {
-            browserController.openBookmark(item.url);
-            if (dialog != null) dialog.dismiss();
-        });
-
-        deleteBtn.setVisibility(View.VISIBLE);
-
-        deleteBtn.setOnClickListener(v -> {
-            historyStore.deleteItem(item.id, success -> {
-                if (success) {
-                    historyList.removeView(itemView);
-                    // Drop day headers that no longer have items under them.
-                    for (int i = historyList.getChildCount() - 1; i >= 0; i--) {
-                        View child = historyList.getChildAt(i);
-                        if (child instanceof TextView
-                                && (i == historyList.getChildCount() - 1
-                                || historyList.getChildAt(i + 1) instanceof TextView)) {
-                            historyList.removeViewAt(i);
-                        }
-                    }
-                    Toast.makeText(this, R.string.history_item_deleted, Toast.LENGTH_SHORT).show();
-                }
-            });
-        });
-
-        historyList.addView(itemView);
-    }
-
-    void showClearHistoryRangeDialog(@Nullable BottomSheetDialog parentDialog) {
-        // Keep the history sheet open underneath so Cancel returns to it.
-
-        String[] options = {getString(R.string.clear_last_hour), getString(R.string.clear_today), getString(R.string.clear_all_time)};
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.clear_history_title)
-                .setItems(options, (dialog, which) -> {
-                    long now = System.currentTimeMillis();
-                    long fromTime;
-                    switch (which) {
-                        case 0: // Last hour
-                            fromTime = now - 60 * 60 * 1000;
-                            break;
-                        case 1: // Today
-                            fromTime = getDayStart(now);
-                            break;
-                        default: // All time
-                            fromTime = 0;
-                            break;
-                    }
-                    historyStore.clearRange(fromTime, now, success -> {
-                        if (success) {
-                            Toast.makeText(this, R.string.history_cleared, Toast.LENGTH_SHORT).show();
-                            if (parentDialog != null && parentDialog.isShowing()) {
-                                parentDialog.dismiss();
-                                showHistoryDialog();
-                            }
-                        }
-                    });
-                })
-                .setNegativeButton(R.string.cancel, null)
-                .show();
-    }
-
-    private long getDayStart(long timestamp) {
-        java.util.Calendar cal = java.util.Calendar.getInstance();
-        cal.setTimeInMillis(timestamp);
-        cal.set(java.util.Calendar.HOUR_OF_DAY, 0);
-        cal.set(java.util.Calendar.MINUTE, 0);
-        cal.set(java.util.Calendar.SECOND, 0);
-        cal.set(java.util.Calendar.MILLISECOND, 0);
-        return cal.getTimeInMillis();
-    }
-
-    private String formatTime(long timestamp) {
-        java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault());
-        return sdf.format(new java.util.Date(timestamp));
-    }
-
-
-
-
-
-
-
-
-
     /** Creates the per-tab sniffer and keeps the footer button in sync for the active tab. */
     @NonNull
     MediaSniffer createSniffer(@NonNull final Tab tab) {

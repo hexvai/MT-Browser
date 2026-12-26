@@ -613,7 +613,7 @@ final class BrowserSettings {
         if (historyBtn != null) {
             historyBtn.setOnClickListener(v -> {
                 dialog.dismiss();
-                host.showHistoryDialog();
+                host.browserController.showHistoryDialog();
             });
         }
 
@@ -621,7 +621,7 @@ final class BrowserSettings {
         if (clearHistoryBtn != null) {
             clearHistoryBtn.setOnClickListener(v -> {
                 dialog.dismiss();
-                host.showClearHistoryRangeDialog(null);
+                host.browserController.showClearHistoryRangeDialog(null);
             });
         }
 
