@@ -967,6 +967,7 @@ public class MainActivity extends AppCompatActivity {
         Object bridge = tab.webView.getTag();
         if (bridge instanceof MediaBridge) {
             ((MediaBridge) bridge).setSniffer(sniffer);
+            ((MediaBridge) bridge).setResourceLog(tab.resources);
         }
         return sniffer;
     }

@@ -533,6 +533,34 @@ public final class AdBlocker {
         scheduleRebuild();
     }
 
+    /** True when the user allowed this host everywhere (@@||host^). */
+    public boolean isHostAllowed(@Nullable String host) {
+        if (host == null) {
+            return false;
+        }
+        String value = normalizeHost(host);
+        for (String allowed : prefs.getStringSet(KEY_ALLOWED_HOSTS, Collections.emptySet())) {
+            if (value.equals(allowed) || value.endsWith("." + allowed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Removes a per-host allow exception, e.g. when blocking the host again. */
+    public boolean removeAllowedHost(@NonNull String host) {
+        String value = normalizeHost(host);
+        Set<String> hosts = new LinkedHashSet<>(
+                prefs.getStringSet(KEY_ALLOWED_HOSTS, Collections.emptySet()));
+        boolean removed = hosts.removeIf(
+                allowed -> value.equals(allowed) || value.endsWith("." + allowed));
+        if (removed) {
+            prefs.edit().putStringSet(KEY_ALLOWED_HOSTS, hosts).apply();
+            scheduleRebuild();
+        }
+        return removed;
+    }
+
     private String allowRules() {
         StringBuilder rules = new StringBuilder();
         for (String host : new java.util.TreeSet<>(

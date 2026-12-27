@@ -266,18 +266,24 @@ final class TabManager {
 
     @Nullable
     Tab addTab(@NonNull String url, boolean foreground) {
+        return addTab(url, foreground, false);
+    }
+
+    /** Opens a URL in a new tab; private stays private when incognito. */
+    @Nullable
+    Tab addTab(@NonNull String url, boolean foreground, boolean incognito) {
         String original = url;
         String upgraded = HttpsFirst.upgrade(url,
                 host.browserSettings.isHttpsFirstEnabled(),
-                host.browserSettings.httpAllowedHosts(false));
+                host.browserSettings.httpAllowedHosts(incognito));
         if (upgraded != null) {
             url = upgraded;
         }
         if (host.adBlocker != null) {
             url = host.adBlocker.cleanUrl(url, null);
         }
-        WebView wv = host.webViewFactory.createWebView(false);
-        Tab tab = addTabWithWebView(wv, url, foreground, true, false);
+        WebView wv = host.webViewFactory.createWebView(incognito);
+        Tab tab = addTabWithWebView(wv, url, foreground, true, incognito);
         if (tab != null && upgraded != null) {
             tab.httpsUpgradeFrom = original;
         }
@@ -473,6 +479,7 @@ final class TabManager {
             Object bridge = wv.getTag();
             if (bridge instanceof MediaBridge) {
                 ((MediaBridge) bridge).setSniffer(tab.sniffer);
+                ((MediaBridge) bridge).setResourceLog(tab.resources);
             }
         } else {
             tab.sniffer = host.createSniffer(tab);
@@ -600,6 +607,7 @@ final class TabManager {
             tab.sniffer.release();
             tab.sniffer = null;
         }
+        tab.resources.clear();
         tab.preview = null;
         tab.previewUnavailable = false;
         tab.hibernated = false;

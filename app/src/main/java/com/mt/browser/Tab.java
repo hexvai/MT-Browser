@@ -21,6 +21,12 @@ final class Tab {
     String mobileUserAgent;
     ScriptHandler scriptHandler;
     MediaSniffer sniffer;
+    /**
+     * Current page's resources for the Page resources screen. Memory only
+     * (private tabs included), cleared on main-frame navigation, kept
+     * while hibernated, dropped when the tab closes.
+     */
+    final PageResourceLog resources = new PageResourceLog();
     boolean clearHistoryPending;
     boolean cosmeticInjected;
     String pendingUrl; // lazy-restore: loaded on first select

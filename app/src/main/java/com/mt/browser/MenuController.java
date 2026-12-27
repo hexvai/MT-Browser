@@ -133,6 +133,10 @@ final class MenuController {
                 host.getString(R.string.view_page_resources), false, v -> {
             dialog.dismiss(); host.browserController.showMediaListDialog();
         }));
+        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_list,
+                host.getString(R.string.page_resources), false, v -> {
+            dialog.dismiss(); host.browserController.showPageResources();
+        }));
 
         // Utility and settings actions.
         java.util.List<MenuGlassSpec> utility = new java.util.ArrayList<>();

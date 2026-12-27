@@ -166,6 +166,7 @@ final class WebViewFactory {
                 Tab tab = host.tabManager.findTab(view);
                 if (tab != null && request.isForMainFrame()
                         && blockPopup(tab, request.getUrl().toString())) {
+                    recordResource(tab, request, true);
                     return host.adBlocker.emptyResponse();
                 }
                 if (tab != null && request.isForMainFrame()) {
@@ -173,6 +174,7 @@ final class WebViewFactory {
                     // every subresource request on host page.
                     tab.pageHost = host.extractDomain(request.getUrl().toString());
                     tab.clearBlocked();
+                    tab.resources.clear();
                     host.browserController.notifyBlockedCountChanged();
                     if (tab.sniffer != null) {
                         // New top-level navigation: reset here, in request order, so the new
@@ -185,6 +187,12 @@ final class WebViewFactory {
                         : host.adBlocker.intercept(request.getUrl().toString(),
                         tab == null ? null : tab.pageHost, request.isForMainFrame(),
                         tab != null && tab.incognito);
+                // Status: non-null intercept result (empty/stand-in) = Blocked,
+                // null (allowed/off/site-allowed) = Allowed. O(1) ring insert;
+                // type detection happens at display time.
+                if (tab != null) {
+                    recordResource(tab, request, replaced != null);
+                }
                 if (replaced != null) {
                     if (tab != null) {
                         tab.logBlocked(request.getUrl().toString());
@@ -358,6 +366,7 @@ final class WebViewFactory {
                     Object bridge = newWebView.getTag();
                     if (bridge instanceof MediaBridge) {
                         ((MediaBridge) bridge).setSniffer(tab.sniffer);
+                        ((MediaBridge) bridge).setResourceLog(tab.resources);
                     }
                 } else {
                     tab.sniffer = host.createSniffer(tab);
@@ -693,6 +702,39 @@ final class WebViewFactory {
     }
 
 
+    /**
+     * Records one request for the Page resources screen. Runs on the
+     * intercept thread: only cheap field reads plus the log's O(1) insert.
+     * Only the two header values type detection needs are captured.
+     */
+    private void recordResource(@NonNull Tab tab,
+                                @NonNull android.webkit.WebResourceRequest request,
+                                boolean blocked) {
+        String accept = null;
+        String secFetchDest = null;
+        java.util.Map<String, String> headers = request.getRequestHeaders();
+        if (headers != null) {
+            for (java.util.Map.Entry<String, String> header : headers.entrySet()) {
+                String name = header.getKey();
+                if (name == null) {
+                    continue;
+                }
+                if (accept == null && "accept".equalsIgnoreCase(name)) {
+                    accept = header.getValue();
+                } else if (secFetchDest == null
+                        && "sec-fetch-dest".equalsIgnoreCase(name)) {
+                    secFetchDest = header.getValue();
+                }
+                if (accept != null && secFetchDest != null) {
+                    break;
+                }
+            }
+        }
+        tab.resources.add(request.getUrl().toString(), request.getMethod(),
+                request.isForMainFrame(), blocked, accept, secFetchDest,
+                System.currentTimeMillis());
+    }
+
     /** Injects the filter list's cosmetic (element-hiding) CSS into the page. */
     void injectCosmeticCss(@Nullable WebView view) {
         if (host.adBlocker == null || view == null) {
@@ -703,6 +745,23 @@ final class WebViewFactory {
             return;
         }
         String css = host.adBlocker.getCosmeticCss(url);
+        // Page resources: one collapsed cosmetic entry with the selectors
+        // actually injected on this page (generic + domain rules + user
+        // hidden elements, exceptions already removed by the engine).
+        // Source-list attribution is not retained by the engine, so the
+        // selector itself is what is shown.
+        Tab cosmeticTab = host.tabManager.findTab(view);
+        if (cosmeticTab != null) {
+            java.util.List<String> selectors = new java.util.ArrayList<>();
+            for (String line : css.split("\n")) {
+                int brace = line.indexOf("{display:none");
+                if (brace > 0) {
+                    selectors.add(line.substring(0, brace));
+                }
+            }
+            cosmeticTab.resources.setCosmetic(url, selectors,
+                    System.currentTimeMillis());
+        }
         String js;
         if (css.isEmpty()) {
             // Remove a previously injected stylesheet when blocking is disabled.

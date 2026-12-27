@@ -27,12 +27,32 @@ public final class MediaBridge {
     @Nullable
     private volatile MediaSniffer sniffer;
 
+    @Nullable
+    private volatile PageResourceLog resourceLog;
+
     /** Detailed capture logging is only compiled in for debug builds. */
     public static final boolean DEBUG_CAPTURE = BuildConfig.DEBUG;
     public static final String TAG = "MTCAPTURE";
 
     public void setSniffer(@Nullable MediaSniffer value) {
         sniffer = value;
+    }
+
+    public void setResourceLog(@Nullable PageResourceLog value) {
+        resourceLog = value;
+    }
+
+    /** fetch/XHR seen by the page hook; deduped against intercept entries. */
+    @JavascriptInterface
+    public void reportAjax(String url) {
+        if (url == null || url.length() > 4096
+                || !(url.startsWith("http://") || url.startsWith("https://"))) {
+            return;
+        }
+        PageResourceLog log = resourceLog;
+        if (log != null) {
+            log.reportAjax(url, System.currentTimeMillis());
+        }
     }
 
     /** Called from a WebView binder thread by the injected script. */
@@ -136,15 +156,24 @@ public final class MediaBridge {
                 + "function inspect(u,ct){"
                 + "var a=u&&abs(u);if(!a||a.indexOf('http')!==0){return;}"
                 + "var k=kindOf(a,ct);if(k){send(a,k);}}"
+                // Ajax reporting for Page resources: bounded, URL only; the
+                // Java side dedupes against shouldInterceptRequest entries.
+                + "var ajaxCnt=0;"
+                + "function sendAjax(u){"
+                + "if(!u||ajaxCnt>=200||!B.reportAjax){return;}"
+                + "var a=abs(u);if(!a||a.indexOf('http')!==0||a.length>4096){return;}"
+                + "ajaxCnt++;try{B.reportAjax(a);}catch(e){}}"
                 + "var of=window.fetch;"
                 + "if(of){window.fetch=function(i,o){"
                 + "var u=(typeof i==='string')?i:(i&&i.url);"
+                + "sendAjax(u);"
                 + "var p=of.apply(this,arguments);"
                 + "try{p.then(function(r){try{inspect(r.url||u,r.headers.get('content-type'));}catch(e){}},function(){});}catch(e){}"
                 + "return p;};}"
                 + "var xo=XMLHttpRequest.prototype.open,xs=XMLHttpRequest.prototype.send;"
                 + "XMLHttpRequest.prototype.open=function(m,u){this.__mtu=u;return xo.apply(this,arguments);};"
                 + "XMLHttpRequest.prototype.send=function(){var x=this;"
+                + "sendAjax(x.__mtu);"
                 + "x.addEventListener('readystatechange',function(){"
                 + "if(x.readyState===2){try{inspect(x.responseURL||x.__mtu,x.getResponseHeader('content-type'));}catch(e){}}});"
                 + "return xs.apply(this,arguments);};"

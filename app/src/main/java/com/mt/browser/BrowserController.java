@@ -64,6 +64,7 @@ final class BrowserController {
         this.urlBarController = new UrlBarController(host, this);
         this.pageActions = new PageActionsController(host, this);
         this.mediaSheet = new MediaSheetController(host, this);
+        this.pageResources = new PageResourcesController(host, this);
         this.historyBookmarks = new HistoryBookmarksController(host, this);
     }
 
@@ -795,6 +796,8 @@ final class BrowserController {
     void attachMediaDownloads() { mediaSheet.attachMediaDownloads(); }
     void detachMediaDownloads() { mediaSheet.detachMediaDownloads(); }
     void showMediaListDialog() { mediaSheet.showMediaListDialog(); }
+    final PageResourcesController pageResources;
+    void showPageResources() { pageResources.show(); }
     void enqueueDownload(String url, String userAgent,
                          String contentDisposition, String mimeType) {
         mediaSheet.enqueueDownload(url, userAgent, contentDisposition, mimeType);
