@@ -497,11 +497,17 @@ final class MediaSheetController {
         }
         parts.addAll(formats);
         MediaMeta defaultMeta = sniffer.cachedMeta(pickDefaultVersion(versions, sniffer));
-        if (defaultMeta.sizeBytes > 0) {
+        boolean live = groupLive(versions, sniffer);
+        if (live) {
+            parts.add("LIVE");
+        }
+        // Live window duration/estimated size are not totals: omit both.
+        if (!live && defaultMeta.sizeBytes > 0) {
             parts.add((defaultMeta.sizeEstimated ? "~" : "")
                     + MediaMeta.formatSize(defaultMeta.sizeBytes));
         }
-        String duration = MediaMeta.formatDuration(defaultMeta.durationSec);
+        String duration = live ? ""
+                : MediaMeta.formatDuration(defaultMeta.durationSec);
         if (!duration.isEmpty()) {
             parts.add(duration);
         }
@@ -583,6 +589,16 @@ final class MediaSheetController {
         return false;
     }
 
+    static boolean groupLive(@NonNull List<MediaItem> versions,
+                             @NonNull MediaSniffer sniffer) {
+        for (MediaItem version : versions) {
+            if (sniffer.cachedMeta(version).live) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static long groupSize(@NonNull List<MediaItem> versions,
                           @NonNull MediaSniffer sniffer) {
         long best = -1;
@@ -599,13 +615,17 @@ final class MediaSheetController {
         boolean anyJunk = false;
         for (MediaItem version : versions) {
             MediaMeta meta = sniffer.cachedMeta(version);
+            // Live is a known-real fact (never junk): a group with any
+            // live version is not junk, whatever its window length was.
             boolean known = MediaItem.TYPE_MP4.equals(version.type)
                     ? meta.sizeBytes > 0
-                    : MediaItem.TYPE_HLS.equals(version.type) && meta.durationSec > 0;
+                    : meta.live || (MediaItem.TYPE_HLS.equals(version.type)
+                            && meta.durationSec > 0);
             if (!known) {
                 continue;
             }
-            if (MediaDedupe.isJunk(version.type, meta.sizeBytes, meta.durationSec)) {
+            if (MediaDedupe.isJunk(version.type, meta.sizeBytes, meta.durationSec,
+                    meta.live)) {
                 anyJunk = true;
             } else {
                 return false;

@@ -26,8 +26,13 @@ public final class MediaMeta {
     public final int variantCount;
     /** Bits per second, 0 when unknown. */
     public final long bitrateBps;
-    /** Duration in seconds, 0 when unknown. */
+    /** Duration in seconds, 0 when unknown. Always 0 for live: a live
+     *  sliding window's summed EXTINF is not the stream's duration. */
     public final double durationSec;
+    /** Live stream (HLS media playlist without ENDLIST, master whose
+     *  variant is live, or dynamic MPD). Live is never junk and has no
+     *  total duration/size to present. */
+    public final boolean live;
 
     public MediaMeta(String format, String quality, long sizeBytes, boolean sizeEstimated,
                      int variantCount, long bitrateBps) {
@@ -36,13 +41,23 @@ public final class MediaMeta {
 
     public MediaMeta(String format, String quality, long sizeBytes, boolean sizeEstimated,
                      int variantCount, long bitrateBps, double durationSec) {
+        this(format, quality, sizeBytes, sizeEstimated, variantCount, bitrateBps,
+                durationSec, false);
+    }
+
+    public MediaMeta(String format, String quality, long sizeBytes, boolean sizeEstimated,
+                     int variantCount, long bitrateBps, double durationSec, boolean live) {
         this.format = (format == null || format.trim().isEmpty()) ? "Media" : format.trim();
         this.quality = (quality == null || quality.trim().isEmpty()) ? null : quality.trim();
-        this.sizeBytes = sizeBytes > 0 ? sizeBytes : -1;
+        this.live = live;
+        // A live window must never masquerade as a total: drop the window
+        // duration and any size estimated from it. A measured size (not
+        // estimated) is kept -- it is a fact, not a window extrapolation.
+        this.sizeBytes = sizeBytes > 0 && !(live && sizeEstimated) ? sizeBytes : -1;
         this.sizeEstimated = this.sizeBytes > 0 && sizeEstimated;
         this.variantCount = Math.max(0, variantCount);
         this.bitrateBps = Math.max(0, bitrateBps);
-        this.durationSec = durationSec > 0 ? durationSec : 0;
+        this.durationSec = !live && durationSec > 0 ? durationSec : 0;
     }
 
     // ------------------------------------------------------------------ URL
@@ -236,6 +251,8 @@ public final class MediaMeta {
         long bitrateAtMaxHeight = 0;
         long maxBandwidth = 0;
         double durationSec = 0;
+        boolean hasEndList = false;
+        String playlistType = null;
 
         for (String rawLine : playlistText.split("\\r?\\n")) {
             String line = rawLine.trim();
@@ -258,6 +275,11 @@ public final class MediaMeta {
                 } else if (height == maxHeight && height > 0) {
                     bitrateAtMaxHeight = Math.max(bitrateAtMaxHeight, bandwidth);
                 }
+            } else if (line.startsWith("#EXT-X-ENDLIST")) {
+                hasEndList = true;
+            } else if (line.startsWith("#EXT-X-PLAYLIST-TYPE:")) {
+                playlistType = line.substring("#EXT-X-PLAYLIST-TYPE:".length())
+                        .trim().toUpperCase(Locale.US);
             } else if (line.startsWith("#EXTINF")) {
                 Matcher inf = HLS_EXTINF.matcher(line);
                 if (inf.find()) {
@@ -276,14 +298,21 @@ public final class MediaMeta {
         long bitrate = bitrateAtMaxHeight > 0 ? bitrateAtMaxHeight : maxBandwidth;
         if (bitrate <= 0) bitrate = base.bitrateBps;
 
+        // Media playlist with segments but no ENDLIST is a live (or EVENT)
+        // sliding window: its summed EXTINF is the window length, not the
+        // stream duration -- e.g. 6x4s = 24s must not read as a 24s clip.
+        // PLAYLIST-TYPE:VOD declares a complete playlist even if a bounded
+        // fetch truncated the ENDLIST, so it stays VOD.
+        boolean live = variants == 0 && durationSec > 0 && !hasEndList
+                && !"VOD".equals(playlistType);
         long size = -1;
         boolean estimated = false;
-        if (variants == 0 && durationSec > 0 && bitrate > 0) {
+        if (!live && variants == 0 && durationSec > 0 && bitrate > 0) {
             size = Math.round(durationSec * bitrate / 8.0);
             estimated = size > 0;
         }
         return new MediaMeta("HLS", quality, size, estimated, variants, bitrate,
-                durationSec);
+                durationSec, live);
     }
 
     // ----------------------------------------------------------------- DASH
@@ -292,6 +321,9 @@ public final class MediaMeta {
             Pattern.compile("<Representation\\b[^>]*>");
     private static final Pattern DASH_ADAPTATION_SET =
             Pattern.compile("<AdaptationSet\\b[^>]*>");
+    private static final Pattern DASH_DYNAMIC = Pattern.compile(
+            "<MPD\\b[^>]*\\btype\\s*=\\s*[\"']dynamic[\"']",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern DASH_DURATION = Pattern.compile(
             "mediaPresentationDuration\\s*=\\s*\"([^\"]+)\"");
     private static final Pattern ISO8601_DURATION = Pattern.compile(
@@ -351,15 +383,18 @@ public final class MediaMeta {
         if (bitrate <= 0) bitrate = base.bitrateBps;
         int variants = videoReps > 0 ? videoReps : totalReps;
 
+        // type="dynamic" is a live MPD: mediaPresentationDuration (when
+        // present at all) is a window/availability figure, not a total.
+        boolean live = DASH_DYNAMIC.matcher(mpdText).find();
         long size = -1;
         boolean estimated = false;
         double durationSec = dashDurationSec(mpdText);
-        if (durationSec > 0 && bitrate > 0) {
+        if (!live && durationSec > 0 && bitrate > 0) {
             size = Math.round(durationSec * bitrate / 8.0);
             estimated = size > 0;
         }
         return new MediaMeta("DASH", quality, size, estimated, variants, bitrate,
-                durationSec);
+                durationSec, live);
     }
 
     private static double dashDurationSec(String mpdText) {
@@ -397,13 +432,20 @@ public final class MediaMeta {
     /** Copy with the given size; non-positive size clears it back to unknown. */
     public MediaMeta withSize(long sizeBytes, boolean estimated) {
         return new MediaMeta(format, quality, sizeBytes, estimated, variantCount,
-                bitrateBps, durationSec);
+                bitrateBps, durationSec, live);
     }
 
     /** Copy with the given duration; non-positive clears it back to unknown. */
     public MediaMeta withDuration(double durationSec) {
         return new MediaMeta(format, quality, sizeBytes, sizeEstimated, variantCount,
-                bitrateBps, durationSec);
+                bitrateBps, durationSec, live);
+    }
+
+    /** Copy marked live/not: live clears window duration + estimated size. */
+    public MediaMeta withLive(boolean live) {
+        if (live == this.live) return this;
+        return new MediaMeta(format, quality, sizeBytes, sizeEstimated, variantCount,
+                bitrateBps, durationSec, live);
     }
 
     /**
@@ -421,8 +463,11 @@ public final class MediaMeta {
         int mergedVariants = other.variantCount > 0 ? other.variantCount : variantCount;
         long mergedBitrate = other.bitrateBps > 0 ? other.bitrateBps : bitrateBps;
         double mergedDuration = other.durationSec > 0 ? other.durationSec : durationSec;
+        // Live wins in a merge: one source proving live (e.g. the variant
+        // playlist under a master) must not be undone by a source that
+        // simply did not know. Constructor drops window duration/size.
         return new MediaMeta(mergedFormat, mergedQuality, mergedSize, mergedEstimated,
-                mergedVariants, mergedBitrate, mergedDuration);
+                mergedVariants, mergedBitrate, mergedDuration, live || other.live);
     }
 
     private static int formatSpecificity(String format) {
@@ -439,6 +484,7 @@ public final class MediaMeta {
      */
     public String displayLine() {
         StringBuilder sb = new StringBuilder(format);
+        if (live) sb.append(" \u00B7 ").append("LIVE");
         if (quality != null) sb.append(" \u00B7 ").append(quality);
         if (variantCount > 1) sb.append(" \u00B7 ").append(variantCount).append(" qualities");
         // Skip bitrate when quality already says it (audio "128 kbps").

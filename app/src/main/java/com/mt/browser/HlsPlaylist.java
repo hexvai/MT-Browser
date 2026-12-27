@@ -87,6 +87,14 @@ public final class HlsPlaylist {
         public String firstSegment;
         public String lastSegment;
         public boolean hasEndList;
+        /** EXT-X-PLAYLIST-TYPE value (VOD/EVENT), upper-case, or null. */
+        public String playlistType;
+
+        /** Live media playlist: segments, no ENDLIST, not declared VOD. */
+        public boolean isLive() {
+            return !isMaster() && segmentCount > 0 && !hasEndList
+                    && !"VOD".equals(playlistType);
+        }
 
         public boolean isMaster() {
             return !variants.isEmpty();
@@ -187,6 +195,11 @@ public final class HlsPlaylist {
             }
             if (line.startsWith("#EXT-X-ENDLIST")) {
                 out.hasEndList = true;
+                continue;
+            }
+            if (line.startsWith("#EXT-X-PLAYLIST-TYPE:")) {
+                out.playlistType = line.substring("#EXT-X-PLAYLIST-TYPE:".length())
+                        .trim().toUpperCase(Locale.ROOT);
                 continue;
             }
             if (line.startsWith("#")) {

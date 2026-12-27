@@ -1621,7 +1621,12 @@ public final class MediaSniffer {
                         HlsPlaylist.Parsed media =
                                 HlsPlaylist.parse(variant.text, cheapest.url);
                         storeFingerprint(canon, media);
-                        if (media.durationSec > 0) {
+                        if (media.isLive()) {
+                            // Master of a live stream: the variant window
+                            // duration/size are not totals -- mark LIVE,
+                            // never junk, no duration/size estimate.
+                            meta = meta.withLive(true);
+                        } else if (media.durationSec > 0) {
                             meta = meta.withDuration(media.durationSec);
                             if (meta.sizeBytes <= 0 && meta.bitrateBps > 0) {
                                 meta = meta.withSize(Math.round(

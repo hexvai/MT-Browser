@@ -235,6 +235,19 @@ public final class MediaDedupe {
      * size/duration is never junk: missing data must not demote a real video.
      */
     public static boolean isJunk(String type, long sizeBytes, double durationSec) {
+        return isJunk(type, sizeBytes, durationSec, false);
+    }
+
+    /**
+     * Junk check with live-ness: a live stream is never junk. Its playlist
+     * window (e.g. 6 segments x 4s = 24s) is not a short clip -- the &lt;30s
+     * rule is for finished VOD only.
+     */
+    public static boolean isJunk(String type, long sizeBytes, double durationSec,
+                                 boolean live) {
+        if (live) {
+            return false;
+        }
         if (MediaItem.TYPE_MP4.equals(type)) {
             return sizeBytes > 0 && sizeBytes < JUNK_MP4_BYTES;
         }

@@ -250,4 +250,83 @@ public class MediaMetaTest {
 
         assertEquals("1080p", manifest.merge(null).quality);
     }
+
+    // ----------------------------------------------------------------- live
+
+    private static String mediaPlaylist(boolean endList) {
+        StringBuilder sb = new StringBuilder("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
+        for (int i = 0; i < 6; i++) {
+            sb.append("#EXTINF:4.0,\nseg").append(i).append(".ts\n");
+        }
+        if (endList) sb.append("#EXT-X-ENDLIST\n");
+        return sb.toString();
+    }
+
+    @Test
+    public void parseHls_liveWindowIsLiveNotShortClip() {
+        // 6 x 4s sliding window, no ENDLIST: live, window is not a total.
+        MediaMeta meta = MediaMeta.parseHls(mediaPlaylist(false),
+                "https://x.com/live_800kbps.m3u8");
+        assertTrue(meta.live);
+        assertEquals(0, meta.durationSec, 0.001);
+        assertEquals(-1, meta.sizeBytes); // no window-size estimate
+        assertFalse(meta.sizeEstimated);
+        assertTrue(meta.displayLine().contains("LIVE"));
+        assertFalse(MediaDedupe.isJunk("HLS", meta.sizeBytes, meta.durationSec,
+                meta.live));
+        // Even if a caller still holds the raw 24s window, live wins.
+        assertFalse(MediaDedupe.isJunk("HLS", -1, 24, true));
+    }
+
+    @Test
+    public void parseHls_vod24sWithEndListStaysJunk() {
+        MediaMeta meta = MediaMeta.parseHls(mediaPlaylist(true),
+                "https://x.com/clip.m3u8");
+        assertFalse(meta.live);
+        assertEquals(24, meta.durationSec, 0.001);
+        assertTrue(MediaDedupe.isJunk("HLS", meta.sizeBytes, meta.durationSec,
+                meta.live));
+    }
+
+    @Test
+    public void parseHls_masterWithLiveVariantIsLive() {
+        String master = "#EXTM3U\n"
+                + "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n"
+                + "360/index.m3u8\n"
+                + "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n"
+                + "720/index.m3u8\n";
+        MediaMeta meta = MediaMeta.parseHls(master, "https://x.com/master.m3u8");
+        assertFalse(meta.live); // master alone does not know yet
+        // Sniffer path: cheapest variant parsed, live -> withLive.
+        HlsPlaylist.Parsed variant = HlsPlaylist.parse(mediaPlaylist(false),
+                "https://x.com/360/index.m3u8");
+        assertTrue(variant.isLive());
+        MediaMeta liveMaster = meta.withLive(variant.isLive());
+        assertTrue(liveMaster.live);
+        assertEquals(0, liveMaster.durationSec, 0.001);
+        assertEquals(-1, liveMaster.sizeBytes);
+        assertFalse(MediaDedupe.isJunk("HLS", liveMaster.sizeBytes,
+                liveMaster.durationSec, liveMaster.live));
+        // Merge also propagates live and drops window facts.
+        MediaMeta merged = meta.withDuration(24).merge(
+                MediaMeta.parseHls(mediaPlaylist(false), "https://x.com/360/index.m3u8"));
+        assertTrue(merged.live);
+        assertEquals(0, merged.durationSec, 0.001);
+    }
+
+    @Test
+    public void parseDash_dynamicMpdIsLive() {
+        String mpd = "<MPD type=\"dynamic\" mediaPresentationDuration=\"PT24S\">"
+                + "<Period><AdaptationSet mimeType=\"video/mp4\">"
+                + "<Representation id=\"v1\" bandwidth=\"2500000\" "
+                + "width=\"1280\" height=\"720\"/>"
+                + "</AdaptationSet></Period></MPD>";
+        MediaMeta meta = MediaMeta.parseDash(mpd, "https://x.com/live.mpd");
+        assertTrue(meta.live);
+        assertEquals(0, meta.durationSec, 0.001);
+        assertEquals(-1, meta.sizeBytes);
+        assertTrue(meta.displayLine().contains("LIVE"));
+        assertFalse(MediaDedupe.isJunk("DASH", meta.sizeBytes, meta.durationSec,
+                meta.live));
+    }
 }

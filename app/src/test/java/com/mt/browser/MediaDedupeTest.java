@@ -203,6 +203,10 @@ public class MediaDedupeTest {
         assertFalse(MediaDedupe.isJunk("HLS", -1, 3600));
         assertFalse(MediaDedupe.isJunk("HLS", -1, 0)); // unknown stays main
         assertFalse(MediaDedupe.isJunk("DASH", 100, 5));
+        // Live window (24s) is never junk; same length VOD is.
+        assertFalse(MediaDedupe.isJunk("HLS", -1, 24, true));
+        assertTrue(MediaDedupe.isJunk("HLS", -1, 24, false));
+        assertFalse(MediaDedupe.isJunk("DASH", -1, 24, true));
     }
 
     // ---- Expired ----
