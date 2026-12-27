@@ -21,6 +21,6 @@
         android:layout_marginStart="8dp"
         android:fontFamily="sans-serif-medium"
         android:includeFontPadding="false"
-        android:textColor="#8E9BB9"
+        android:textColor="@color/menu_section_title"
         android:textSize="12sp" />
 </LinearLayout>

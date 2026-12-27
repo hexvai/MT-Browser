@@ -11,6 +11,7 @@ import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
 
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 
@@ -29,7 +30,7 @@ final class MenuController {
         this.host = host;
     }
 
-    /** Premium dark glass menu: 4-column cards grouped into primary and utility sections. */
+    /** Glass menu (light and dark palettes via menu_* colors): 4-column cards grouped into primary and utility sections. */
     void showMainMenu() {
         if (host.adBlocker == null) {
             return;
@@ -310,14 +311,15 @@ final class MenuController {
         if (spec.active) {
             cell.setBackgroundResource(R.drawable.bg_menu_card_active);
             iconWrap.setBackgroundResource(R.drawable.bg_menu_icon_active);
-            icon.setColorFilter(0xFFFFFFFF);
-            label.setTextColor(0xFFF5F8FF);
+            icon.setColorFilter(ContextCompat.getColor(host, R.color.menu_icon_tint_active));
+            label.setTextColor(ContextCompat.getColor(host, R.color.menu_label_active));
         } else {
             cell.setBackgroundResource(R.drawable.bg_menu_card);
             iconWrap.setBackgroundResource(purpleAccent
                     ? R.drawable.bg_menu_icon_purple : R.drawable.bg_menu_icon);
-            icon.setColorFilter(purpleAccent ? 0xFFC7B7FF : 0xFFAFC6FF);
-            label.setTextColor(0xFFDDE5F7);
+            icon.setColorFilter(ContextCompat.getColor(host, purpleAccent
+                    ? R.color.menu_icon_tint_purple : R.color.menu_icon_tint));
+            label.setTextColor(ContextCompat.getColor(host, R.color.menu_label));
         }
 
         if (compact) {

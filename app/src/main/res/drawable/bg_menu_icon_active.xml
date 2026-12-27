@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <shape xmlns:android="http://schemas.android.com/apk/res/android"
     android:shape="rectangle">
-    <!-- Flat brand blue (mt_primary, light value): the menu stays dark in both themes. -->
-    <solid android:color="#FF0B63CE" />
+    <!-- Flat brand blue in both themes; white icon on top. -->
+    <solid android:color="@color/menu_icon_active" />
     <corners android:radius="12dp" />
     <stroke
         android:width="1dp"
-        android:color="#55FFFFFF" />
+        android:color="@color/menu_icon_active_stroke" />
 </shape>

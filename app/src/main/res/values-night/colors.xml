@@ -59,4 +59,40 @@
     <color name="mt_hero_icon_bg">#33FFFFFF</color>
     <color name="mt_hero_icon_stroke">#4DFFFFFF</color>
     <color name="mt_ripple">#338FBBFF</color>
+
+    <!-- Main menu sheet (dark: exact pre-fix dark glass values) -->
+    <color name="menu_sheet_start">#0B1020</color>
+    <color name="menu_sheet_end">#05060C</color>
+    <color name="menu_sheet_stroke">#1FFFFFFF</color>
+    <color name="menu_card_start">#FF1A2136</color>
+    <color name="menu_card_end">#FF101522</color>
+    <color name="menu_card_stroke">#24FFFFFF</color>
+    <color name="menu_card_ripple">#33A9C4FF</color>
+    <color name="menu_card_active_start">#FF1C2A54</color>
+    <color name="menu_card_active_end">#FF241B46</color>
+    <color name="menu_card_active_stroke">#6693B8FF</color>
+    <color name="menu_card_active_ripple">#407EA2FF</color>
+    <color name="menu_close_start">#FF1A2238</color>
+    <color name="menu_close_end">#FF111624</color>
+    <color name="menu_close_stroke">#26FFFFFF</color>
+    <color name="menu_close_ripple">#337EA2FF</color>
+    <color name="menu_close_icon">#E8EDF9</color>
+    <color name="menu_handle">#3DFFFFFF</color>
+    <color name="menu_icon_start">#FF1B2540</color>
+    <color name="menu_icon_end">#FF151A2D</color>
+    <color name="menu_icon_stroke">#337EA2FF</color>
+    <color name="menu_icon_purple_start">#FF241E44</color>
+    <color name="menu_icon_purple_end">#FF17152A</color>
+    <color name="menu_icon_purple_stroke">#33A78BFF</color>
+    <color name="menu_icon_active">#FF0B63CE</color>
+    <color name="menu_icon_active_stroke">#55FFFFFF</color>
+    <color name="menu_title">#F5F8FF</color>
+    <color name="menu_subtitle">#8E9AB5</color>
+    <color name="menu_divider">#14FFFFFF</color>
+    <color name="menu_label">#DDE5F7</color>
+    <color name="menu_label_active">#F5F8FF</color>
+    <color name="menu_section_title">#8E9BB9</color>
+    <color name="menu_icon_tint">#AFC6FF</color>
+    <color name="menu_icon_tint_purple">#C7B7FF</color>
+    <color name="menu_icon_tint_active">#FFFFFF</color>
 </resources>

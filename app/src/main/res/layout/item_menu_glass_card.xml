@@ -38,6 +38,6 @@
         android:includeFontPadding="false"
         android:lineSpacingExtra="1dp"
         android:maxLines="3"
-        android:textColor="#DDE5F7"
+        android:textColor="@color/menu_label"
         android:textSize="11.5sp" />
 </LinearLayout>
