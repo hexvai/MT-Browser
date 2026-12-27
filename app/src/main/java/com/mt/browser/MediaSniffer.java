@@ -96,12 +96,12 @@ public final class MediaSniffer {
 
     /** Progressive video containers ExoPlayer can play; all reported as TYPE_MP4. */
     private static final String[] PROGRESSIVE_EXT = {
-            ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".flv"
+            ".mp4", ".m4v", ".m4a", ".mkv", ".webm", ".mov", ".flv"
     };
 
     /** fMP4 init/segment file names that end in .mp4 but are not standalone videos. */
     private static final Pattern SEGMENT_NAME = Pattern.compile(
-            "^(init|seg|segment|chunk|frag|fragment)([-_.].*)?\\.(mp4|m4v)$");
+            "^(init|seg|segment|chunk|frag|fragment)([-_.].*)?\\.(mp4|m4v|m4a)$");
 
     /** Headers that must never be replayed from a WebView capture. */
     private static final String[] BLOCKED_HEADERS = {
@@ -201,6 +201,19 @@ public final class MediaSniffer {
     private final Map<String, List<HlsPlaylist.Rendition>> masterRenditions = new HashMap<>();
     /** Canonical key -> definitive HTTP status (403/404/410). Guarded by {@link #metaCache}. */
     private final Map<String, Integer> expired = new HashMap<>();
+    /**
+     * MPD canonical key -> parsed segment matchers (BaseURL/SegmentTemplate).
+     * Guarded by {@link #metaCache}. Segment files matching any parsed MPD
+     * are removed from the item list and never re-added this page; a fresh
+     * page (reset) clears the matchers with everything else.
+     */
+    private final Map<String, DashManifest.Parsed> dashByCanon = new HashMap<>();
+    /**
+     * Bumped when a DASH item first appears or segment pruning removes
+     * items, so an open media sheet knows to refresh (like late ClearKeys)
+     * without reopening on every ordinary capture.
+     */
+    private final AtomicInteger dashDisplayVersion = new AtomicInteger(0);
     /** Canonical key -> last manifest/file request time. Guarded by itself. */
     private final Map<String, Long> lastActivityAt = new HashMap<>();
     /** Canonical key of the video the page reported as playing, "" when none. */
@@ -334,6 +347,7 @@ public final class MediaSniffer {
             masterVariants.clear();
             masterRenditions.clear();
             expired.clear();
+            dashByCanon.clear();
         }
         synchronized (lastActivityAt) {
             lastActivityAt.clear();
@@ -411,6 +425,59 @@ public final class MediaSniffer {
             groups.add(group);
         }
         return groups;
+    }
+
+    /**
+     * Version of the DASH display state: changes when an .mpd first appears
+     * or when background MPD parsing prunes segment items. The media sheet
+     * polls this (with the ClearKey signature) and refreshes on change.
+     */
+    public int dashDisplayVersion() {
+        return dashDisplayVersion.get();
+    }
+
+    /** True when a parsed MPD on this page owns this URL as a segment/init file. */
+    private boolean isDashSegment(@NonNull String url) {
+        List<DashManifest.Parsed> matchers;
+        synchronized (metaCache) {
+            if (dashByCanon.isEmpty()) {
+                return false;
+            }
+            matchers = new ArrayList<>(dashByCanon.values());
+        }
+        for (DashManifest.Parsed matcher : matchers) {
+            if (matcher.matches(url)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Retroactively removes already-captured segment/init items (e.g. an
+     * .m4a captured before its MPD was parsed). Only progressive items are
+     * eligible; HLS/DASH entries and unrelated MP4s always stay. Removed
+     * segments do not resurrect if the MPD later expires — a fresh page
+     * generation resets everything as before.
+     */
+    private void pruneDashSegments(@NonNull DashManifest.Parsed matcher) {
+        int removed = 0;
+        synchronized (items) {
+            Iterator<Map.Entry<String, MediaItem>> it = items.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, MediaItem> entry = it.next();
+                MediaItem item = entry.getValue();
+                if (MediaItem.TYPE_MP4.equals(item.type) && matcher.matches(item.url)) {
+                    it.remove();
+                    latestUrl.remove(entry.getKey());
+                    removed++;
+                }
+            }
+        }
+        if (removed > 0) {
+            dashDisplayVersion.incrementAndGet();
+            notifyChanged();
+        }
     }
 
     /** True when a probe got a definitive 403/404/410 for this item. */
@@ -563,6 +630,7 @@ public final class MediaSniffer {
             masterVariants.clear();
             masterRenditions.clear();
             expired.clear();
+            dashByCanon.clear();
         }
         synchronized (lastActivityAt) {
             lastActivityAt.clear();
@@ -703,7 +771,9 @@ public final class MediaSniffer {
 
     /**
      * Mirrors the extension's 'MPD' message: records the last-seen MPD URL for the page,
-     * surfaces it as a DASH item, and attaches any keys captured before the MPD.
+     * surfaces it as a DASH item immediately (background parse follows on the
+     * metadata pool and prunes its segment files), and attaches any keys
+     * captured before the MPD.
      */
     public void onMpdReport(@Nullable String mpdUrl) {
         if (!enabled || mpdUrl == null || mpdUrl.isEmpty()
@@ -909,9 +979,16 @@ public final class MediaSniffer {
         if (!enabled || url.length() > MAX_URL_LENGTH || gen != generation.get()) {
             return;
         }
+        // A segment/init file of an already-parsed MPD is not a standalone
+        // video. (Segments captured before the parse are pruned when the
+        // parse lands; see pruneDashSegments.)
+        if (MediaItem.TYPE_MP4.equals(type) && isDashSegment(url)) {
+            return;
+        }
         String canon = canonicalKey(url);
         MediaItem added = null;
         boolean freshUrl = false;
+        boolean newDash = false;
         synchronized (items) {
             if (gen != generation.get()) {
                 return; // page changed while this report was in flight
@@ -936,6 +1013,9 @@ public final class MediaSniffer {
             } else {
                 evictItemsLocked();
                 freshUrl = true;
+                // The .mpd shows immediately; parsing happens in the
+                // background (scheduleEagerMeta) and refreshes the sheet.
+                newDash = MediaItem.TYPE_DASH.equals(type);
                 added = new MediaItem(url, type, deriveTitle(url, type), merged,
                         Collections.<String>emptyList(), null);
                 items.put(canon, added);
@@ -949,8 +1029,19 @@ public final class MediaSniffer {
         // URL proves nothing and must not clear it.
         if (freshUrl) {
             synchronized (metaCache) {
-                expired.remove(canon);
+                boolean wasExpired = expired.remove(canon) != null;
+                if (wasExpired && (MediaItem.TYPE_DASH.equals(type)
+                        || MediaItem.TYPE_HLS.equals(type))) {
+                    // Fresh-token manifest replacing an expired one: reparse
+                    // it (new CDN/BaseURL) instead of serving stale metadata
+                    // and stale segment matchers.
+                    metaCache.remove(canon);
+                    metaProbed.remove(canon);
+                }
             }
+        }
+        if (newDash) {
+            dashDisplayVersion.incrementAndGet();
         }
         if (added != null) {
             scheduleEagerMeta(added);
@@ -980,7 +1071,7 @@ public final class MediaSniffer {
         }
         final int gen = generation.get();
         boolean accepted = META_GATE.submit(probeHost(item.url), () -> {
-            MediaMeta meta = fetchMeta(item, MediaMeta.fromUrl(item.url, item.type));
+            MediaMeta meta = fetchMeta(item, MediaMeta.fromUrl(item.url, item.type), gen);
             synchronized (metaCache) {
                 if (gen == generation.get()) {
                     metaCache.put(key, meta);
@@ -1451,7 +1542,7 @@ public final class MediaSniffer {
         }
         final int gen = generation.get();
         boolean accepted = META_GATE.submit(probeHost(item.url), () -> {
-            MediaMeta meta = fetchMeta(item, fromUrl);
+            MediaMeta meta = fetchMeta(item, fromUrl, gen);
             synchronized (metaCache) {
                 if (gen == generation.get()) {
                     metaCache.put(key, meta);
@@ -1479,7 +1570,8 @@ public final class MediaSniffer {
      * clears the mark.
      */
     @NonNull
-    private MediaMeta fetchMeta(@NonNull MediaItem item, @NonNull MediaMeta fromUrl) {
+    private MediaMeta fetchMeta(@NonNull MediaItem item, @NonNull MediaMeta fromUrl,
+                                int gen) {
         boolean manifest = MediaItem.TYPE_HLS.equals(item.type)
                 || MediaItem.TYPE_DASH.equals(item.type);
         String canon = canonicalKey(item.url);
@@ -1498,6 +1590,21 @@ public final class MediaSniffer {
                 return fromUrl;
             }
             if (MediaItem.TYPE_DASH.equals(item.type)) {
+                // Background MPD parse (the item itself was shown on
+                // detection): learn its BaseURL/SegmentTemplate segment
+                // matchers and retroactively prune segment/init items
+                // captured before the MPD, e.g. a lone .m4a. Bounded by
+                // fetchManifestText's byte cap; DashManifest re-caps and
+                // never expands XML entities. Probe opt-out is honoured
+                // by the callers: no probe, no parse, MPD still listed.
+                if (gen == generation.get()) {
+                    DashManifest.Parsed dash =
+                            DashManifest.parse(result.text, item.url);
+                    synchronized (metaCache) {
+                        dashByCanon.put(canon, dash);
+                    }
+                    pruneDashSegments(dash);
+                }
                 return fromUrl.merge(MediaMeta.parseDash(result.text, item.url));
             }
             MediaMeta meta = fromUrl.merge(MediaMeta.parseHls(result.text, item.url));

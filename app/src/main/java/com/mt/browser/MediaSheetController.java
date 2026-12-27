@@ -375,8 +375,11 @@ final class MediaSheetController {
 
         dialog.setContentView(content);
         dialog.show();
-        // Refresh if a ClearKey arrives while the sheet is open (coalesced poll).
-        final String keySignature = keySignature(keys);
+        // Refresh if a ClearKey arrives, an .mpd is detected, or background
+        // MPD parsing prunes segment items while the sheet is open
+        // (coalesced poll; ordinary captures do not reopen the sheet).
+        final String keySignature = keySignature(keys)
+                + "#" + sniffer.dashDisplayVersion();
         final android.os.Handler pollHandler =
                 new android.os.Handler(android.os.Looper.getMainLooper());
         Runnable poll = new Runnable() {
@@ -384,7 +387,8 @@ final class MediaSheetController {
                 if (!sheetOpen[0] || !dialog.isShowing()) {
                     return;
                 }
-                if (!keySignature(sniffer.getClearKeyEntries()).equals(keySignature)) {
+                if (!(keySignature(sniffer.getClearKeyEntries())
+                        + "#" + sniffer.dashDisplayVersion()).equals(keySignature)) {
                     dialog.dismiss();
                     showMediaListDialog();
                     return;
