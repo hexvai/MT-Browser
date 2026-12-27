@@ -543,6 +543,7 @@ public class DownloadActivity extends AppCompatActivity {
         row.error = task.error;
         row.date = task.createdAt;
         row.waitingForWifi = task.isWaitingForWifi();
+        row.scheduledAt = task.isScheduled() ? task.scheduledAt : 0L;
         switch (task.status) {
             case FastDownloadManager.STATUS_RUNNING:
                 row.status = DownloadManager.STATUS_RUNNING;
@@ -988,6 +989,7 @@ public class DownloadActivity extends AppCompatActivity {
         /** Fast: createdAt. System: last-modified. Used by date sorts. */
         long date;
         boolean waitingForWifi;
+        long scheduledAt;
         boolean canceled;
         String error;
 
@@ -1243,7 +1245,12 @@ public class DownloadActivity extends AppCompatActivity {
                         }
                         break;
                     case DownloadManager.STATUS_PAUSED:
-                        status = item.waitingForWifi
+                        status = item.scheduledAt > 0
+                                ? ctx.getString(R.string.download_scheduled_for,
+                                        java.text.DateFormat.getTimeInstance(
+                                                java.text.DateFormat.SHORT)
+                                                .format(new java.util.Date(item.scheduledAt)))
+                                : item.waitingForWifi
                                 ? ctx.getString(R.string.download_waiting_for_wifi)
                                 : item.fast
                                 ? ctx.getString(R.string.download_paused)

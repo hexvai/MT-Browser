@@ -63,8 +63,11 @@ final class BrowserController {
     private int suggestionGeneration;
     private boolean suppressSuggestionUpdates;
 
+    final SpeedDialController speedDial;
+
     BrowserController(@NonNull MainActivity host) {
         this.host = host;
+        this.speedDial = new SpeedDialController(host, this);
     }
 
     /** Built-in completions for address-bar typing (e.g. "goo" -> google.com). */
@@ -730,6 +733,76 @@ final class BrowserController {
         }
     }
 
+
+    /** Warning shown when an HTTPS-first upgrade attempt fails. Never auto-falls back. */
+    void showHttpsWarning(@NonNull WebView view, @NonNull Tab tab,
+                          @NonNull String originalHttpUrl, boolean certError) {
+        String hostName = HttpsFirst.hostOf(originalHttpUrl);
+        host.runOnUiThread(() -> new AlertDialog.Builder(host)
+                .setTitle(R.string.https_warning_title)
+                .setMessage(host.getString(certError
+                        ? R.string.https_warning_cert_message
+                        : R.string.https_warning_message, hostName))
+                .setPositiveButton(R.string.go_back, (dialog, which) -> {
+                    if (view.canGoBack()) {
+                        view.goBack();
+                    }
+                })
+                .setNegativeButton(R.string.https_continue_http, (dialog, which) -> {
+                    host.browserSettings.allowHttpHost(hostName, tab.incognito);
+                    view.loadUrl(originalHttpUrl);
+                })
+                .setCancelable(false)
+                .show());
+    }
+
+    void savePageAsPdf() {
+        Tab tab = host.getActiveTab();
+        if (tab == null || tab.webView == null || tab.start || host.webView == null) {
+            Toast.makeText(host, R.string.no_page_loaded, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String title = tab.webView.getTitle();
+        if (title == null || title.trim().isEmpty()) {
+            title = tab.title;
+        }
+        PagePdfSaver.save(host, tab.webView, title, host.extractDomain(tab.url),
+                host.permissionManager.needsLegacyStoragePermission());
+    }
+
+    void fullPageScreenshot() {
+        Tab tab = host.getActiveTab();
+        if (tab == null || tab.webView == null || tab.start) {
+            Toast.makeText(host, R.string.no_page_loaded, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String title = tab.title == null || tab.title.isEmpty()
+                ? host.extractDomain(tab.url) : tab.title;
+        FullPageScreenshot.capture(host, tab.webView, title);
+    }
+
+    void openReaderMode() {
+        Tab tab = host.getActiveTab();
+        if (tab == null || tab.webView == null || tab.start) {
+            Toast.makeText(host, R.string.reader_unavailable, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String pageUrl = tab.webView.getUrl() == null ? tab.url : tab.webView.getUrl();
+        final String domain = host.extractDomain(pageUrl);
+        tab.webView.evaluateJavascript(ReaderExtractor.SCRIPT, result -> {
+            ReaderHtml.Article article = ReaderExtractor.parse(result, pageUrl, domain);
+            if (article == null) {
+                Toast.makeText(host, R.string.reader_unavailable,
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            ReaderActivity.pendingArticle = article;
+            ReaderActivity.pendingNightDefault =
+                    host.browserSettings.isNightModeActive();
+            host.startActivity(new Intent(host, ReaderActivity.class));
+        });
+    }
+
     void showFindInPageDialog() {
         if (host.webView == null) {
             return;
@@ -874,121 +947,7 @@ final class BrowserController {
     }
 
     void renderBookmarks() {
-        updateBookmarkButton();
-        LinearLayout bookmarksGrid = host.findViewById(R.id.bookmarksGrid);
-        if (bookmarksGrid == null || host.bookmarkStore == null) {
-            return;
-        }
-        bookmarksGrid.removeAllViews();
-
-        List<BookmarkStore.Bookmark> bookmarks = host.bookmarkStore.getAll();
-
-        // Calculate number of columns based on available width
-        int screenWidth = host.getResources().getDisplayMetrics().widthPixels;
-        float density = host.getResources().getDisplayMetrics().density;
-        int horizontalPadding = (int) (60 * density); // Screen and shortcut-card padding.
-        int maxContentWidth = (int) (560 * density);
-        int availableWidth = Math.min(screenWidth - horizontalPadding, maxContentWidth);
-        int tileWidth = (int) (64 * density);
-        int spacing = (int) (8 * density); // 8dp spacing
-        int minColumns = 3;
-        int maxColumns = 8;
-
-        // Calculate max columns that fit: (n * tileWidth) + ((n-1) * spacing) <= availableWidth
-        int columns = Math.min(maxColumns, Math.max(minColumns,
-                (availableWidth + spacing) / (tileWidth + spacing)));
-
-        // Create rows
-        LinearLayout currentRow = null;
-        int countInRow = 0;
-
-        // Add user bookmarks
-        for (int i = 0; i < bookmarks.size(); i++) {
-            if (countInRow == 0) {
-                currentRow = new LinearLayout(host);
-                currentRow.setOrientation(LinearLayout.HORIZONTAL);
-                LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rowParams.gravity = Gravity.CENTER_HORIZONTAL;
-                rowParams.topMargin = bookmarksGrid.getChildCount() > 0 ? host.dp(12) : 0;
-                currentRow.setLayoutParams(rowParams);
-                bookmarksGrid.addView(currentRow);
-            }
-
-            final BookmarkStore.Bookmark bookmark = bookmarks.get(i);
-            View cell = host.getLayoutInflater().inflate(R.layout.item_quick_link, currentRow, false);
-            LinearLayout.LayoutParams cellParams = new LinearLayout.LayoutParams(
-                    tileWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (countInRow > 0) {
-                cellParams.setMarginStart(spacing);
-            }
-            cell.setLayoutParams(cellParams);
-
-            FrameLayout iconContainer = cell.findViewById(R.id.quickLinkIconContainer);
-            ImageView icon = cell.findViewById(R.id.quickLinkIcon);
-            TextView title = cell.findViewById(R.id.quickLinkTitle);
-
-            // Clean the label: remove scheme, www., path; fallback to capitalized main domain
-            String displayTitle = cleanBookmarkTitle(bookmark.title, bookmark.url);
-            title.setText(displayTitle);
-
-            // Load favicon with letter-tile fallback
-            if (host.faviconLoader != null) {
-                host.faviconLoader.load(bookmark.url, icon, iconFor(bookmark.url));
-            } else {
-                icon.setImageResource(iconFor(bookmark.url));
-            }
-
-            cell.setOnClickListener(v -> openBookmark(bookmark.url));
-            cell.setOnLongClickListener(v -> {
-                showBookmarkOptions(bookmark);
-                return true;
-            });
-
-            currentRow.addView(cell);
-            countInRow++;
-
-            if (countInRow >= columns) {
-                countInRow = 0;
-            }
-        }
-
-        // Add the "+" Add tile at the end
-        if (countInRow == 0) {
-            currentRow = new LinearLayout(host);
-            currentRow.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rowParams.gravity = Gravity.CENTER_HORIZONTAL;
-            rowParams.topMargin = host.dp(12);
-            currentRow.setLayoutParams(rowParams);
-            bookmarksGrid.addView(currentRow);
-        }
-
-        View cell = host.getLayoutInflater().inflate(R.layout.item_quick_link, currentRow, false);
-        LinearLayout.LayoutParams cellParams = new LinearLayout.LayoutParams(
-                tileWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
-        if (countInRow > 0) {
-            cellParams.setMarginStart(spacing);
-        }
-        cell.setLayoutParams(cellParams);
-
-        FrameLayout iconContainer = cell.findViewById(R.id.quickLinkIconContainer);
-        iconContainer.setBackgroundResource(R.drawable.bg_bookmark_tile_add);
-        ImageView icon = cell.findViewById(R.id.quickLinkIcon);
-        icon.setImageResource(R.drawable.ic_add);
-        icon.setColorFilter(host.resolveThemeColor(
-                com.google.android.material.R.attr.colorOnSurface));
-        icon.setPadding(0, 0, 0, 0);
-
-        TextView title = cell.findViewById(R.id.quickLinkTitle);
-        title.setText(R.string.add_bookmark);
-        cell.setContentDescription(host.getString(R.string.add_bookmark));
-
-        cell.setOnClickListener(v -> showBookmarkDialog(null));
-        cell.setOnLongClickListener(v -> false);
-
-        currentRow.addView(cell);
+        speedDial.render();
     }
 
     @NonNull
@@ -1121,26 +1080,8 @@ final class BrowserController {
     }
 
     void showBookmarkOptions(@NonNull final BookmarkStore.Bookmark bookmark) {
-        BottomSheetDialog dialog = new MTBottomSheetDialog(host);
-        View content = host.getLayoutInflater().inflate(R.layout.bottom_sheet_bookmark_options, null);
-
-        TextView title = content.findViewById(R.id.bsTitle);
-        title.setText(bookmark.title);
-
-        content.findViewById(R.id.bsEdit).setOnClickListener(v -> {
-            dialog.dismiss();
-            showBookmarkDialog(bookmark);
-        });
-
-        content.findViewById(R.id.bsDelete).setOnClickListener(v -> {
-            dialog.dismiss();
-            confirmDeleteBookmark(bookmark);
-        });
-
-        content.findViewById(R.id.bsCancel).setOnClickListener(v -> dialog.dismiss());
-
-        dialog.setContentView(content);
-        dialog.show();
+        speedDial.showBookmarkOptions(bookmark,
+                bookmark.folderId != null && !bookmark.folderId.isEmpty());
     }
 
     @NonNull
@@ -1174,6 +1115,16 @@ final class BrowserController {
 
     void loadInActiveTab(@NonNull String url) {
         Tab tab = host.getActiveTab();
+        // HTTPS-first for address bar, bookmarks, history and external links.
+        String upgraded = HttpsFirst.upgrade(url,
+                host.browserSettings.isHttpsFirstEnabled(),
+                host.browserSettings.httpAllowedHosts(tab != null && tab.incognito));
+        if (upgraded != null) {
+            if (tab != null) {
+                tab.httpsUpgradeFrom = url;
+            }
+            url = upgraded;
+        }
         if (host.adBlocker != null) {
             // Address bar, bookmarks and history all land here: strip tracking
             // parameters ($removeparam) before the page ever loads.
@@ -1422,6 +1373,18 @@ final class BrowserController {
     }
 
     @Nullable
+    /** HTTPS-first + tracking-parameter cleaning for external/shared links. */
+    String cleanExternalUrl(@NonNull String url) {
+        String upgraded = HttpsFirst.upgrade(url,
+                host.browserSettings.isHttpsFirstEnabled(),
+                host.browserSettings.httpAllowedHosts(false));
+        String result = upgraded != null ? upgraded : url;
+        if (host.adBlocker != null) {
+            result = host.adBlocker.cleanUrl(result, null);
+        }
+        return result;
+    }
+
     String getInitialUrl() {
         Intent intent = host.getIntent();
         if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction())
@@ -1430,6 +1393,9 @@ final class BrowserController {
             if ("http".equals(scheme) || "https".equals(scheme)) {
                 return intent.getData().toString();
             }
+        }
+        if (intent != null && Intent.ACTION_SEND.equals(intent.getAction())) {
+            return ClipboardLinks.extract(intent.getStringExtra(Intent.EXTRA_TEXT));
         }
         return null;
     }
@@ -1529,8 +1495,24 @@ final class BrowserController {
         TextView titleView = content.findViewById(R.id.dialogTitle);
         TextView clearAllBtn = content.findViewById(R.id.btnClearAll);
 
+        // Matched ClearKeys live inside their MPD card and are not double-counted.
+        List<List<MediaItem>> groupList = new ArrayList<>(groups.values());
+        List<ClearKeyMatcher.GroupInfo> groupInfos = new ArrayList<>();
+        for (List<MediaItem> versions : groupList) {
+            ClearKeyMatcher.GroupInfo info = new ClearKeyMatcher.GroupInfo();
+            for (MediaItem version : versions) {
+                info.urls.add(version.url);
+                info.kids.addAll(version.kids);
+            }
+            groupInfos.add(info);
+        }
+        List<ClearKeyMatcher.KeyInfo> keyInfos = new ArrayList<>();
+        for (MediaSniffer.ClearKeyEntry key : keys) {
+            keyInfos.add(new ClearKeyMatcher.KeyInfo(key.kid, key.key, key.mpd));
+        }
+        ClearKeyMatcher.Result keyMatch = ClearKeyMatcher.match(groupInfos, keyInfos);
         titleView.setText(host.getString(R.string.media_title,
-                groups.size() + keys.size()));
+                groups.size() + keyMatch.unmatched.size()));
 
         clearAllBtn.setOnClickListener(v -> {
             sniffer.reset();
@@ -1545,8 +1527,8 @@ final class BrowserController {
             mediaDownloadRows.clear();
         });
 
-        // ClearKey rows first, unchanged: Copy only.
-        for (MediaSniffer.ClearKeyEntry key : keys) {
+        // Only unmatched ClearKeys get their own row.
+        for (ClearKeyMatcher.KeyInfo key : keyMatch.unmatched) {
             View itemView = host.getLayoutInflater().inflate(R.layout.item_media, mediaList, false);
             TextView mediaType = itemView.findViewById(R.id.mediaType);
             TextView mediaTitle = itemView.findViewById(android.R.id.text1);
@@ -1555,9 +1537,12 @@ final class BrowserController {
             itemView.findViewById(R.id.mediaDownloadBtn).setVisibility(View.GONE);
             itemView.findViewById(R.id.mediaPlayBtn).setVisibility(View.GONE);
             mediaType.setText(ROW_TYPE_KEY);
-            mediaTitle.setText(shortHex(key.kid) + " : " + shortHex(key.key));
-            String payload = key.kid + ":" + key.key;
-            mediaUrl.setText(shortUrl(payload));
+            mediaTitle.setText(key.kid + ":" + key.key);
+            mediaTitle.setTypeface(android.graphics.Typeface.MONOSPACE);
+            mediaTitle.setTextIsSelectable(true);
+            String payload = key.line();
+            mediaUrl.setText(key.mpd == null || key.mpd.isEmpty()
+                    ? payload : key.mpd);
             mediaMeta.setVisibility(View.GONE);
             itemView.findViewById(R.id.mediaCopyBtn)
                     .setOnClickListener(v -> host.copyToClipboard(payload));
@@ -1569,7 +1554,8 @@ final class BrowserController {
             mediaList.addView(itemView);
         }
 
-        for (List<MediaItem> versions : groups.values()) {
+        for (int groupIndex = 0; groupIndex < groupList.size(); groupIndex++) {
+            final List<MediaItem> versions = groupList.get(groupIndex);
             View itemView = host.getLayoutInflater().inflate(R.layout.item_media, mediaList, false);
             TextView mediaType = itemView.findViewById(R.id.mediaType);
             TextView mediaTitle = itemView.findViewById(android.R.id.text1);
@@ -1658,11 +1644,88 @@ final class BrowserController {
                 }
                 return true;
             });
+            List<ClearKeyMatcher.KeyInfo> matchedKeys = keyMatch.byGroup.get(groupIndex);
+            if (matchedKeys != null && !matchedKeys.isEmpty()) {
+                LinearLayout keySection = itemView.findViewById(R.id.mediaKeySection);
+                keySection.setVisibility(View.VISIBLE);
+                String mpdUrl = defaultItem[0].url;
+                for (ClearKeyMatcher.KeyInfo key : matchedKeys) {
+                    if (key.mpd != null && !key.mpd.isEmpty()) {
+                        mpdUrl = key.mpd;
+                        break;
+                    }
+                }
+                final String cardUrl = mpdUrl;
+                TextView urlLine = new TextView(host);
+                urlLine.setText(cardUrl);
+                urlLine.setTextSize(12);
+                urlLine.setTextIsSelectable(true);
+                urlLine.setTextColor(host.resolveThemeColor(
+                        com.google.android.material.R.attr.colorOnSurfaceVariant));
+                keySection.addView(urlLine);
+                for (ClearKeyMatcher.KeyInfo key : matchedKeys) {
+                    TextView keyLine = new TextView(host);
+                    keyLine.setText(key.line());
+                    keyLine.setTypeface(android.graphics.Typeface.MONOSPACE);
+                    keyLine.setTextSize(12);
+                    keyLine.setTextIsSelectable(true);
+                    keyLine.setTextColor(host.resolveThemeColor(
+                            com.google.android.material.R.attr.colorOnSurface));
+                    keySection.addView(keyLine);
+                }
+                LinearLayout buttons = new LinearLayout(host);
+                buttons.setOrientation(LinearLayout.HORIZONTAL);
+                String keyLines = ClearKeyMatcher.keyLines(matchedKeys);
+                buttons.addView(copyButton(R.string.copy_url,
+                        v -> host.copyToClipboard(cardUrl)));
+                buttons.addView(copyButton(R.string.copy_key,
+                        v -> host.copyToClipboard(keyLines)));
+                buttons.addView(copyButton(R.string.copy_both,
+                        v -> host.copyToClipboard(cardUrl + "\n" + keyLines)));
+                keySection.addView(buttons);
+                drmIndicator.setVisibility(View.VISIBLE);
+            }
             mediaList.addView(itemView);
         }
 
         dialog.setContentView(content);
         dialog.show();
+        // Refresh if a ClearKey arrives while the sheet is open (coalesced poll).
+        final String keySignature = keySignature(keys);
+        final android.os.Handler pollHandler =
+                new android.os.Handler(android.os.Looper.getMainLooper());
+        Runnable poll = new Runnable() {
+            @Override public void run() {
+                if (!sheetOpen[0] || !dialog.isShowing()) {
+                    return;
+                }
+                if (!keySignature(sniffer.getClearKeyEntries()).equals(keySignature)) {
+                    dialog.dismiss();
+                    showMediaListDialog();
+                    return;
+                }
+                pollHandler.postDelayed(this, 1500L);
+            }
+        };
+        pollHandler.postDelayed(poll, 1500L);
+    }
+
+    private android.widget.Button copyButton(int labelRes, View.OnClickListener click) {
+        android.widget.Button button = new android.widget.Button(host, null,
+                android.R.attr.borderlessButtonStyle);
+        button.setText(labelRes);
+        button.setAllCaps(false);
+        button.setMinHeight(host.dp(48));
+        button.setOnClickListener(click);
+        return button;
+    }
+
+    private static String keySignature(List<MediaSniffer.ClearKeyEntry> keys) {
+        StringBuilder out = new StringBuilder();
+        for (MediaSniffer.ClearKeyEntry key : keys) {
+            out.append(key.kid).append(':').append(key.key).append(';');
+        }
+        return out.toString();
     }
 
     /** Master playlist first (player adapts), else the highest known quality. */

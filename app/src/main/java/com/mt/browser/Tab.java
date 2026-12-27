@@ -36,6 +36,10 @@ final class Tab {
     long lastPopupAt;
     /** True while the user is choosing an element to hide. */
     boolean picking;
+    /** Original http URL while an HTTPS-first upgrade attempt is in flight. */
+    String httpsUpgradeFrom;
+    /** Tab group id, or null when ungrouped. Private tabs are never grouped. */
+    String groupId;
     /** Requests blocked on the current page. */
     final java.util.concurrent.atomic.AtomicInteger blocked =
             new java.util.concurrent.atomic.AtomicInteger();

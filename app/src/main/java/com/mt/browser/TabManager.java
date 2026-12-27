@@ -1,5 +1,6 @@
 package com.mt.browser;
 
+import android.app.AlertDialog;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -58,6 +59,11 @@ final class TabManager {
     private RecyclerView tabOverviewGrid;
     private TextView tabOverviewCount;
     private Snackbar undoSnackbar;
+    private final TabSessionStore sessionStore;
+    private final List<TabSession.Group> groups;
+    private final android.os.Handler sessionHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable sessionSaveRunnable = this::saveSessionNow;
 
     /** In-memory snapshot of a tab closed from the overview, for Undo. Never persisted. */
     private static final class ClosedTab {
@@ -74,7 +80,117 @@ final class TabManager {
 
     TabManager(@NonNull MainActivity host) {
         this.host = host;
+        this.sessionStore = new TabSessionStore(host);
+        this.groups = sessionStore.groups();
     }
+
+    /** Tabs shown in the grid: collapsed-group tabs are hidden. */
+    @NonNull
+    List<Tab> visibleTabs() {
+        List<String> groupIds = new ArrayList<>();
+        for (Tab tab : host.tabs) {
+            groupIds.add(tab.incognito ? null : tab.groupId);
+        }
+        List<Tab> visible = new ArrayList<>();
+        for (int index : TabSession.visibleIndices(groupIds, groups)) {
+            visible.add(host.tabs.get(index));
+        }
+        return visible;
+    }
+
+    @Nullable
+    TabSession.Group groupById(@Nullable String id) {
+        if (id == null) {
+            return null;
+        }
+        for (TabSession.Group group : groups) {
+            if (id.equals(group.id)) {
+                return group;
+            }
+        }
+        return null;
+    }
+
+    /** Debounced normal-tab session save for cold-start restore. */
+    void scheduleSessionSave() {
+        sessionHandler.removeCallbacks(sessionSaveRunnable);
+        sessionHandler.postDelayed(sessionSaveRunnable, 600L);
+    }
+
+    void saveSessionNow() {
+        List<TabSession.Entry> entries = new ArrayList<>();
+        int active = 0;
+        Tab activeTab = host.getActiveTab();
+        for (Tab tab : host.tabs) {
+            if (tab.incognito) {
+                continue; // private tabs are never persisted
+            }
+            if (tab == activeTab) {
+                active = entries.size();
+            }
+            TabSession.Entry entry = new TabSession.Entry();
+            entry.url = tab.start || tab.url == null ? "" : tab.url;
+            entry.title = tab.title == null ? "" : tab.title;
+            entry.start = tab.start;
+            entry.desktop = tab.desktopSite;
+            entry.groupId = tab.groupId;
+            entries.add(entry);
+        }
+        sessionStore.saveSession(entries, active);
+        sessionStore.saveGroups(groups);
+    }
+
+    /** Cold-start restore when no instance-state bundle exists. */
+    boolean restoreSession() {
+        List<TabSession.Entry> entries = sessionStore.session();
+        if (entries.isEmpty()) {
+            return false;
+        }
+        int count = Math.min(entries.size(), MainActivity.MAX_TABS);
+        int active = Math.max(0, Math.min(sessionStore.activeIndex(), count - 1));
+        for (int i = 0; i < count; i++) {
+            TabSession.Entry entry = entries.get(i);
+            WebView wv = host.webViewFactory.createWebView(false);
+            Tab tab = new Tab(wv);
+            tab.url = entry.url == null ? "" : entry.url;
+            tab.pageHost = host.extractDomain(tab.url);
+            tab.title = entry.title == null || entry.title.isEmpty()
+                    ? host.getString(R.string.new_tab) : entry.title;
+            tab.start = entry.start || tab.url.isEmpty();
+            tab.groupId = groupById(entry.groupId) != null ? entry.groupId : null;
+            tab.sniffer = host.createSniffer(tab);
+            host.tabs.add(tab);
+            host.webViewFactory.installScriptlets(tab);
+            host.webContainer.addView(wv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            wv.setVisibility(View.GONE);
+            if (entry.desktop) {
+                tab.desktopSite = true;
+                tab.mobileUserAgent = wv.getSettings().getUserAgentString();
+                wv.getSettings().setUserAgentString(MainActivity.DESKTOP_USER_AGENT);
+            }
+            if (!tab.start && !tab.url.isEmpty()) {
+                if (i == active) {
+                    wv.loadUrl(tab.url);
+                } else {
+                    tab.pendingUrl = tab.url;
+                }
+            }
+        }
+        rebuildTabStrip();
+        selectTab(active);
+        return true;
+    }
+
+    void recordRecentlyClosed(@NonNull Tab tab) {
+        if (tab.incognito || tab.start) {
+            return;
+        }
+        List<TabSession.Closed> closed = sessionStore.recentlyClosed();
+        TabSession.addClosed(closed, tab.url, tab.title, System.currentTimeMillis());
+        sessionStore.saveRecentlyClosed(closed);
+    }
+
 
     /** Keeps the overview grid columns in sync with the current screen width. */
     void updateOverviewSpanCount() {
@@ -122,11 +238,21 @@ final class TabManager {
 
     @Nullable
     Tab addTab(@NonNull String url, boolean foreground) {
+        String original = url;
+        String upgraded = HttpsFirst.upgrade(url,
+                host.browserSettings.isHttpsFirstEnabled(),
+                host.browserSettings.httpAllowedHosts(false));
+        if (upgraded != null) {
+            url = upgraded;
+        }
         if (host.adBlocker != null) {
             url = host.adBlocker.cleanUrl(url, null);
         }
         WebView wv = host.webViewFactory.createWebView(false);
         Tab tab = addTabWithWebView(wv, url, foreground, true, false);
+        if (tab != null && upgraded != null) {
+            tab.httpsUpgradeFrom = original;
+        }
         if (tab == null) {
             discardUnusedWebView(wv);
         }
@@ -409,6 +535,7 @@ final class TabManager {
             return;
         }
         Tab removed = host.tabs.remove(index);
+        recordRecentlyClosed(removed);
         releaseTab(removed);
 
         if (host.tabs.isEmpty()) {
@@ -443,10 +570,7 @@ final class TabManager {
                 || !tabSwitcherDialog.isShowing()) {
             return;
         }
-        tabOverviewAdapter.notifyItemRemoved(index);
-        if (!host.tabs.isEmpty()) {
-            tabOverviewAdapter.notifyItemRangeChanged(0, host.tabs.size());
-        }
+        tabOverviewAdapter.notifyDataSetChanged();
     }
 
     /** Refreshes one card when its title or URL changes while the overview is open. */
@@ -455,13 +579,14 @@ final class TabManager {
                 || !tabSwitcherDialog.isShowing()) {
             return;
         }
-        int index = host.tabs.indexOf(tab);
+        int index = visibleTabs().indexOf(tab);
         if (index >= 0) {
             tabOverviewAdapter.notifyItemChanged(index);
         }
     }
 
     void rebuildTabStrip() {
+        scheduleSessionSave();
         if (host.btnTabs == null) {
             return;
         }
@@ -560,6 +685,7 @@ final class TabManager {
             host.setBottomNavActive(R.id.navHome);
         });
 
+        populateGroupChips(content);
         updateTabOverviewHeader();
         host.setBottomNavActive(R.id.navTabs);
 
@@ -604,10 +730,20 @@ final class TabManager {
         MenuItem closeAll = popup.getMenu().add(Menu.NONE, MENU_TAB_CLOSE_ALL, 0,
                 R.string.tab_overview_close_all);
         closeAll.setIcon(R.drawable.ic_lucide_trash);
+        popup.getMenu().add(Menu.NONE, 2, 1, R.string.tab_recently_closed);
+        popup.getMenu().add(Menu.NONE, 3, 2, R.string.tab_group_new);
         popup.setForceShowIcon(true);
         popup.setOnMenuItemClickListener(item -> {
             if (item.getItemId() == MENU_TAB_CLOSE_ALL) {
                 confirmCloseAllTabs(overview);
+                return true;
+            }
+            if (item.getItemId() == 2) {
+                showRecentlyClosed();
+                return true;
+            }
+            if (item.getItemId() == 3) {
+                promptNewGroup(null);
                 return true;
             }
             return false;
@@ -639,6 +775,7 @@ final class TabManager {
         host.webView = null;
         host.mediaSniffer = null;
         for (Tab tab : all) {
+            recordRecentlyClosed(tab);
             releaseTab(tab);
         }
         rebuildTabStrip();
@@ -824,6 +961,240 @@ final class TabManager {
     }
 
     /** Dark bottom action sheet shown when a tab card is long-pressed. */
+
+    void refreshTabOverview() {
+        if (tabOverviewAdapter != null) {
+            tabOverviewAdapter.notifyDataSetChanged();
+        }
+        updateTabOverviewHeader();
+        if (tabSwitcherDialog != null && tabSwitcherDialog.isShowing()
+                && tabSwitcherDialog.getWindow() != null) {
+            View content = tabSwitcherDialog.getWindow().getDecorView();
+            populateGroupChips(content);
+        }
+        scheduleSessionSave();
+    }
+
+    void populateGroupChips(@NonNull View root) {
+        LinearLayout row = root.findViewById(R.id.tabGroupChips);
+        if (row == null) {
+            return;
+        }
+        row.removeAllViews();
+        row.setVisibility(groups.isEmpty() ? View.GONE : View.VISIBLE);
+        float density = host.getResources().getDisplayMetrics().density;
+        for (TabSession.Group group : groups) {
+            int count = 0;
+            for (Tab tab : host.tabs) {
+                if (!tab.incognito && group.id.equals(tab.groupId)) {
+                    count++;
+                }
+            }
+            TextView chip = new TextView(host);
+            chip.setText((group.collapsed ? "▸ " : "▾ ") + group.name + " (" + count + ")");
+            chip.setTextColor(0xFFFFFFFF);
+            chip.setTextSize(13f);
+            chip.setPadding((int) (14 * density), (int) (8 * density),
+                    (int) (14 * density), (int) (8 * density));
+            android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable();
+            bg.setColor(group.color);
+            bg.setCornerRadius(20 * density);
+            chip.setBackground(bg);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            params.setMarginEnd((int) (8 * density));
+            chip.setLayoutParams(params);
+            chip.setOnClickListener(v -> {
+                group.collapsed = !group.collapsed;
+                refreshTabOverview();
+            });
+            chip.setOnLongClickListener(v -> {
+                showGroupOptions(group);
+                return true;
+            });
+            row.addView(chip);
+        }
+    }
+
+    void promptNewGroup(@Nullable Tab assign) {
+        android.widget.EditText input = new android.widget.EditText(host);
+        input.setHint(R.string.tab_group_name);
+        input.setSingleLine(true);
+        new AlertDialog.Builder(host)
+                .setTitle(R.string.tab_group_new)
+                .setView(input)
+                .setPositiveButton(R.string.save, (d, w) -> {
+                    String name = input.getText().toString().trim();
+                    if (name.isEmpty()) {
+                        name = host.getString(R.string.tab_group_new);
+                    }
+                    TabSession.Group group = new TabSession.Group(
+                            "g" + System.currentTimeMillis(), name,
+                            TabSession.nextColor(groups), false);
+                    groups.add(group);
+                    if (assign != null && !assign.incognito) {
+                        assign.groupId = group.id;
+                    }
+                    refreshTabOverview();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    void chooseGroupForTab(@NonNull Tab tab) {
+        List<String> labels = new ArrayList<>();
+        for (TabSession.Group group : groups) {
+            labels.add(group.name);
+        }
+        labels.add(host.getString(R.string.tab_group_new));
+        new AlertDialog.Builder(host)
+                .setTitle(R.string.tab_group_add)
+                .setItems(labels.toArray(new CharSequence[0]), (d, which) -> {
+                    if (which == groups.size()) {
+                        promptNewGroup(tab);
+                    } else {
+                        tab.groupId = groups.get(which).id;
+                        refreshTabOverview();
+                    }
+                })
+                .show();
+    }
+
+    void showGroupOptions(@NonNull TabSession.Group group) {
+        CharSequence[] items = {
+                host.getString(R.string.tab_group_rename),
+                host.getString(R.string.tab_group_color),
+                host.getString(R.string.tab_group_close_all),
+                host.getString(R.string.tab_group_delete)};
+        new AlertDialog.Builder(host)
+                .setTitle(group.name)
+                .setItems(items, (d, which) -> {
+                    if (which == 0) {
+                        android.widget.EditText input = new android.widget.EditText(host);
+                        input.setText(group.name);
+                        input.setSingleLine(true);
+                        new AlertDialog.Builder(host)
+                                .setTitle(R.string.tab_group_rename)
+                                .setView(input)
+                                .setPositiveButton(R.string.save, (dd, ww) -> {
+                                    String name = input.getText().toString().trim();
+                                    if (!name.isEmpty()) {
+                                        group.name = name;
+                                    }
+                                    refreshTabOverview();
+                                })
+                                .setNegativeButton(R.string.cancel, null)
+                                .show();
+                    } else if (which == 1) {
+                        int colorIndex = 0;
+                        for (int i = 0; i < TabSession.GROUP_COLORS.length; i++) {
+                            if (TabSession.GROUP_COLORS[i] == group.color) {
+                                colorIndex = i;
+                            }
+                        }
+                        group.color = TabSession.GROUP_COLORS[
+                                (colorIndex + 1) % TabSession.GROUP_COLORS.length];
+                        refreshTabOverview();
+                    } else if (which == 2) {
+                        closeGroupTabs(group);
+                    } else {
+                        new AlertDialog.Builder(host)
+                                .setTitle(R.string.tab_group_delete)
+                                .setMessage(R.string.tab_group_delete_confirm)
+                                .setPositiveButton(R.string.delete, (dd, ww) -> {
+                                    for (Tab tab : host.tabs) {
+                                        if (group.id.equals(tab.groupId)) {
+                                            tab.groupId = null;
+                                        }
+                                    }
+                                    groups.remove(group);
+                                    refreshTabOverview();
+                                })
+                                .setNegativeButton(R.string.cancel, null)
+                                .show();
+                    }
+                })
+                .show();
+    }
+
+    void closeGroupTabs(@NonNull TabSession.Group group) {
+        List<Tab> closing = new ArrayList<>();
+        for (Tab tab : host.tabs) {
+            if (!tab.incognito && group.id.equals(tab.groupId)) {
+                closing.add(tab);
+            }
+        }
+        if (closing.isEmpty()) {
+            return;
+        }
+        Tab active = host.getActiveTab();
+        boolean activeClosing = closing.contains(active);
+        for (Tab tab : closing) {
+            recordRecentlyClosed(tab);
+            host.tabs.remove(tab);
+            releaseTab(tab);
+        }
+        if (host.tabs.isEmpty()) {
+            host.activeTabIndex = -1;
+            rebuildTabStrip();
+            addStartTab(true);
+        } else if (activeClosing) {
+            host.activeTabIndex = -1;
+            rebuildTabStrip();
+            selectTab(0);
+        } else {
+            host.activeTabIndex = host.tabs.indexOf(active);
+            rebuildTabStrip();
+        }
+        refreshTabOverview();
+        // Undo reopens the group tabs from recently-closed data.
+        Snackbar.make(host.findViewById(android.R.id.content),
+                        R.string.tab_closed, Snackbar.LENGTH_LONG)
+                .setAction(R.string.undo, v -> {
+                    for (Tab tab : closing) {
+                        if (host.tabs.size() < MainActivity.MAX_TABS && tab.url != null
+                                && !tab.url.isEmpty()) {
+                            Tab reopened = addTab(tab.url, false);
+                            if (reopened != null) {
+                                reopened.groupId = group.id;
+                            }
+                        }
+                    }
+                    refreshTabOverview();
+                })
+                .show();
+    }
+
+    void showRecentlyClosed() {
+        List<TabSession.Closed> closed = sessionStore.recentlyClosed();
+        if (closed.isEmpty()) {
+            Toast.makeText(host, R.string.tab_recently_closed_empty, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        CharSequence[] labels = new CharSequence[closed.size() + 1];
+        for (int i = 0; i < closed.size(); i++) {
+            TabSession.Closed entry = closed.get(i);
+            labels[i] = entry.title == null || entry.title.isEmpty() ? entry.url : entry.title;
+        }
+        labels[closed.size()] = host.getString(R.string.tab_recently_closed_clear);
+        new AlertDialog.Builder(host)
+                .setTitle(R.string.tab_recently_closed)
+                .setItems(labels, (d, which) -> {
+                    if (which == closed.size()) {
+                        sessionStore.clearRecentlyClosed();
+                        return;
+                    }
+                    if (tabSwitcherDialog != null) {
+                        tabSwitcherDialog.dismiss();
+                    }
+                    if (addTab(closed.get(which).url, true) == null) {
+                        Toast.makeText(host, R.string.tab_limit, Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .show();
+    }
+
     void showTabActions(@NonNull final Tab tab) {
         if (tabSwitcherDialog == null || !tabSwitcherDialog.isShowing()) {
             return;
@@ -871,6 +1242,20 @@ final class TabManager {
                         Toast.makeText(host, R.string.tab_no_link, Toast.LENGTH_SHORT).show();
                     }
                 });
+        if (!tab.incognito) {
+            addTabAction(sheet, actionList, R.drawable.ic_lucide_folder,
+                    tab.groupId == null ? R.string.tab_group_add : R.string.tab_group_remove,
+                    false, v -> {
+                        sheet.dismiss();
+                        if (tab.groupId == null) {
+                            chooseGroupForTab(tab);
+                        } else {
+                            tab.groupId = null;
+                            scheduleSessionSave();
+                            refreshTabOverview();
+                        }
+                    });
+        }
         addTabAction(sheet, actionList, R.drawable.ic_lucide_close_others,
                 R.string.tab_action_close_others, true, v -> {
                     sheet.dismiss();
@@ -983,15 +1368,17 @@ final class TabManager {
 
         @Override
         public void onBindViewHolder(@NonNull TabCardHolder holder, int position) {
-            if (position < 0 || position >= host.tabs.size()) {
+            List<Tab> visible = visibleTabs();
+            if (position < 0 || position >= visible.size()) {
                 return;
             }
-            holder.bind(host.tabs.get(position), position == host.activeTabIndex);
+            Tab tab = visible.get(position);
+            holder.bind(tab, host.tabs.indexOf(tab) == host.activeTabIndex);
         }
 
         @Override
         public int getItemCount() {
-            return host.tabs.size();
+            return visibleTabs().size();
         }
 
         final class TabCardHolder extends RecyclerView.ViewHolder {
@@ -1094,7 +1481,7 @@ final class TabManager {
                             }
                             captureTabPreview(target);
                             if (target.preview != null && tabOverviewAdapter != null) {
-                                int index = host.tabs.indexOf(target);
+                                int index = visibleTabs().indexOf(target);
                                 if (index >= 0) {
                                     tabOverviewAdapter.notifyItemChanged(index);
                                 }
@@ -1133,10 +1520,11 @@ final class TabManager {
         @Override
         public void onSwiped(@NonNull RecyclerView.ViewHolder viewHolder, int direction) {
             int position = viewHolder.getBindingAdapterPosition();
-            if (position == RecyclerView.NO_POSITION) {
+            List<Tab> visible = visibleTabs();
+            if (position == RecyclerView.NO_POSITION || position >= visible.size()) {
                 return;
             }
-            closeTabFromOverview(position);
+            closeTabFromOverview(host.tabs.indexOf(visible.get(position)));
         }
 
         @Override
@@ -1204,6 +1592,7 @@ final class TabManager {
             outState.putString("tabTitle" + i, tab.title);
             outState.putBoolean("tabStart" + i, tab.start);
             outState.putBoolean("tabDesktop" + i, tab.desktopSite);
+            outState.putString("tabGroup" + i, tab.groupId);
         }
     }
 
@@ -1229,6 +1618,8 @@ final class TabManager {
             tab.pageHost = host.extractDomain(tab.url);
             tab.title = title;
             tab.start = start;
+            String restoredGroup = state.getString("tabGroup" + i);
+            tab.groupId = groupById(restoredGroup) != null ? restoredGroup : null;
             tab.sniffer = host.createSniffer(tab);
             host.tabs.add(tab);
             host.webViewFactory.installScriptlets(tab);

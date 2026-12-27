@@ -48,6 +48,10 @@ final class BrowserSettings {
     private static final String KEY_CLEAR_COOKIES_ON_EXIT = "clear_cookies_on_exit";
     private static final String KEY_FLOATING_MEDIA = "floating_media_enabled";
     private static final String KEY_THEME_MODE = "theme_mode";
+    private static final String KEY_HTTPS_FIRST = "https_first";
+    private static final String KEY_HTTPS_HTTP_HOSTS = "https_http_allowed_hosts";
+    /** Private-tab HTTP exceptions: memory only, never persisted. */
+    private final java.util.Set<String> sessionHttpHosts = new java.util.HashSet<>();
     private static final int DEFAULT_SEARCH_ENGINE = 1;
     private static final String SEARCH_URL = "https://duckduckgo.com/?q=";
 
@@ -90,6 +94,96 @@ final class BrowserSettings {
         return prefs() != null && prefs().getBoolean(KEY_CLEAR_COOKIES_ON_EXIT, false);
     }
 
+    /** HTTPS-first is on by default; LAN/local hosts are exempt in HttpsFirst. */
+    boolean isHttpsFirstEnabled() {
+        return prefs() == null || prefs().getBoolean(KEY_HTTPS_FIRST, true);
+    }
+
+    java.util.Set<String> httpAllowedHosts(boolean incognito) {
+        java.util.Set<String> hosts = new java.util.HashSet<>(sessionHttpHosts);
+        if (!incognito && prefs() != null) {
+            hosts.addAll(prefs().getStringSet(KEY_HTTPS_HTTP_HOSTS,
+                    java.util.Collections.emptySet()));
+        }
+        return hosts;
+    }
+
+    void allowHttpHost(@NonNull String host, boolean incognito) {
+        String key = host.toLowerCase(java.util.Locale.ROOT);
+        sessionHttpHosts.add(key);
+        if (!incognito && prefs() != null) {
+            java.util.Set<String> saved = new java.util.HashSet<>(
+                    prefs().getStringSet(KEY_HTTPS_HTTP_HOSTS,
+                            java.util.Collections.emptySet()));
+            saved.add(key);
+            prefs().edit().putStringSet(KEY_HTTPS_HTTP_HOSTS, saved).apply();
+        }
+    }
+
+
+    // ---- v1.13 preferences ----
+    boolean isRestoreTabsEnabled() {
+        return prefs() == null || prefs().getBoolean("restore_tabs", true);
+    }
+    void setRestoreTabsEnabled(boolean v) { if (prefs()!=null) prefs().edit().putBoolean("restore_tabs", v).apply(); }
+
+    boolean isClipboardSuggestionEnabled() {
+        return prefs() == null || prefs().getBoolean("clipboard_suggestion", true);
+    }
+    void setClipboardSuggestionEnabled(boolean v) { if (prefs()!=null) prefs().edit().putBoolean("clipboard_suggestion", v).apply(); }
+
+    int textZoom() { return prefs()==null?100:Math.max(50,Math.min(200,prefs().getInt("text_zoom",100))); }
+    void setTextZoom(int v) { if (prefs()!=null) prefs().edit().putInt("text_zoom",Math.max(50,Math.min(200,v))).apply(); }
+    int textZoomForHost(String host) {
+        if (prefs()==null||host==null) return textZoom();
+        return prefs().getInt("text_zoom_"+host.toLowerCase(java.util.Locale.ROOT), textZoom());
+    }
+    void setTextZoomForHost(String host,int v) {
+        if (prefs()!=null&&host!=null) prefs().edit().putInt("text_zoom_"+host.toLowerCase(java.util.Locale.ROOT),Math.max(50,Math.min(200,v))).apply();
+    }
+
+    boolean isForceZoomEnabled() { return prefs()!=null && prefs().getBoolean("force_zoom",false); }
+    void setForceZoomEnabled(boolean v) { if (prefs()!=null) prefs().edit().putBoolean("force_zoom",v).apply(); }
+
+    boolean isToolbarTop() { return prefs()!=null && prefs().getBoolean("toolbar_top",false); }
+    void setToolbarTop(boolean v) { if (prefs()!=null) prefs().edit().putBoolean("toolbar_top",v).apply(); }
+
+    boolean homeShowLogo() { return prefs()==null||prefs().getBoolean("home_logo",true); }
+    boolean homeShowSearch() { return prefs()==null||prefs().getBoolean("home_search",true); }
+    boolean homeShowSpeedDial() { return prefs()==null||prefs().getBoolean("home_speeddial",true); }
+    void setHomeToggle(String key,boolean v){ if(prefs()!=null) prefs().edit().putBoolean(key,v).apply(); }
+    int homeSearchPosition() { return prefs()==null?1:prefs().getInt("home_search_pos",1); } // 0 top 1 center 2 bottom
+    void setHomeSearchPosition(int v){ if(prefs()!=null) prefs().edit().putInt("home_search_pos",v).apply(); }
+    String homeWallpaper() { return prefs()==null?null:prefs().getString("home_wallpaper",null); }
+    void setHomeWallpaper(String v){ if(prefs()!=null){ if(v==null) prefs().edit().remove("home_wallpaper").apply(); else prefs().edit().putString("home_wallpaper",v).apply(); } }
+
+    boolean isUserScriptsEnabled() { return prefs()!=null && prefs().getBoolean("user_scripts",false); }
+    void setUserScriptsEnabled(boolean v){ if(prefs()!=null) prefs().edit().putBoolean("user_scripts",v).apply(); }
+    boolean userScriptsWarned() { return prefs()!=null && prefs().getBoolean("user_scripts_warned",false); }
+    void setUserScriptsWarned(){ if(prefs()!=null) prefs().edit().putBoolean("user_scripts_warned",true).apply(); }
+
+    boolean onboardingShown() { return prefs()!=null && prefs().getBoolean("onboarding_shown",false); }
+    void setOnboardingShown(){ if(prefs()!=null) prefs().edit().putBoolean("onboarding_shown",true).apply(); }
+
+    /** Custom search engines JSON: [{name,keyword,template}] */
+    String customEnginesJson() { return prefs()==null?"[]":prefs().getString("custom_engines","[]"); }
+    void setCustomEnginesJson(String json){ if(prefs()!=null) prefs().edit().putString("custom_engines",json).apply(); }
+    String defaultCustomEngineKeyword() { return prefs()==null?null:prefs().getString("default_custom_engine",null); }
+    void setDefaultCustomEngineKeyword(String k){ if(prefs()!=null){ if(k==null) prefs().edit().remove("default_custom_engine").apply(); else prefs().edit().putString("default_custom_engine",k).apply(); } }
+
+    java.util.Map<String,String> customKeywordTemplates() {
+        java.util.Map<String,String> map = new java.util.LinkedHashMap<>();
+        try {
+            org.json.JSONArray array = new org.json.JSONArray(customEnginesJson());
+            for (int i=0;i<array.length();i++) {
+                org.json.JSONObject o = array.optJSONObject(i);
+                if (o!=null) map.put(o.optString("keyword","").toLowerCase(java.util.Locale.ROOT),
+                        o.optString("template",""));
+            }
+        } catch (Exception ignored) {}
+        return map;
+    }
+
     boolean isFloatingMediaEnabled() {
         return prefs() == null || prefs().getBoolean(KEY_FLOATING_MEDIA, true);
     }
@@ -105,6 +199,18 @@ final class BrowserSettings {
     }
 
     String searchUrlFor(@NonNull String value) {
+        String keywordUrl = SearchEngines.resolveKeyword(value, customKeywordTemplates());
+        if (keywordUrl != null) {
+            return keywordUrl;
+        }
+        String customDefault = defaultCustomEngineKeyword();
+        if (customDefault != null) {
+            String template = customKeywordTemplates().get(
+                    customDefault.toLowerCase(java.util.Locale.ROOT));
+            if (template != null && SearchEngines.isValidTemplate(template)) {
+                return SearchEngines.fill(template, value);
+            }
+        }
         int engine = searchEngine();
         String searchUrl = engine == 1
                 ? "https://www.google.com/search?q="
@@ -263,6 +369,26 @@ final class BrowserSettings {
             });
         }
 
+        // HTTPS-first.
+        com.google.android.material.switchmaterial.SwitchMaterial httpsFirst =
+                content.findViewById(R.id.settingsHttpsFirst);
+        if (httpsFirst != null) {
+            httpsFirst.setChecked(isHttpsFirstEnabled());
+            httpsFirst.setOnCheckedChangeListener((button, checked) -> {
+                if (prefs() != null) {
+                    prefs().edit().putBoolean(KEY_HTTPS_FIRST, checked).apply();
+                }
+            });
+        }
+
+        View sitePermissionsBtn = content.findViewById(R.id.settingsSitePermissionsBtn);
+        if (sitePermissionsBtn != null) {
+            sitePermissionsBtn.setOnClickListener(v -> {
+                dialog.dismiss();
+                showSitePermissionsDialog();
+            });
+        }
+
         // Download connections.
         TextView connectionsSummary =
                 content.findViewById(R.id.settingsDownloadConnectionsSummary);
@@ -286,6 +412,10 @@ final class BrowserSettings {
             closeBtn.setOnClickListener(v -> dialog.dismiss());
         }
         setupSettingsButtons(content, dialog);
+        View extraContainer = content.findViewById(R.id.settingsExtraContainer);
+        if (extraContainer instanceof LinearLayout) {
+            host.settingsExtras.populate((LinearLayout) extraContainer, dialog);
+        }
         dialog.show();
     }
 
@@ -300,6 +430,147 @@ final class BrowserSettings {
         int ui = host.getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
         return ui == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+
+
+    /** Saved camera/mic/location decisions per site, with revoke. */
+    void showSitePermissionsDialog() {
+        android.widget.LinearLayout content = new android.widget.LinearLayout(host);
+        content.setOrientation(android.widget.LinearLayout.VERTICAL);
+        content.setPadding(host.dp(16), host.dp(16), host.dp(16), host.dp(16));
+        android.widget.EditText search = new android.widget.EditText(host);
+        search.setHint(R.string.search_sites_hint);
+        search.setSingleLine(true);
+        content.addView(search);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(host);
+        android.widget.LinearLayout list = new android.widget.LinearLayout(host);
+        list.setOrientation(android.widget.LinearLayout.VERTICAL);
+        scroll.addView(list);
+        content.addView(scroll, new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, host.dp(360)));
+        android.widget.TextView revokeAll = new android.widget.TextView(host);
+        revokeAll.setText(R.string.revoke_all);
+        revokeAll.setTextSize(15f);
+        revokeAll.setPadding(host.dp(8), host.dp(14), host.dp(8), host.dp(8));
+        revokeAll.setTextColor(host.resolveThemeColor(
+                com.google.android.material.R.attr.colorError));
+        revokeAll.setClickable(true);
+        revokeAll.setFocusable(true);
+        content.addView(revokeAll);
+
+        BottomSheetDialog dialog = new MTBottomSheetDialog(host);
+        dialog.setContentView(content);
+        Runnable[] render = new Runnable[1];
+        render[0] = () -> {
+            list.removeAllViews();
+            String query = search.getText().toString().trim().toLowerCase(Locale.ROOT);
+            java.util.List<SitePermissions.Site> sites =
+                    host.permissionManager.sitePermissions().sites();
+            int shown = 0;
+            for (SitePermissions.Site site : sites) {
+                if (!query.isEmpty() && !site.origin.contains(query)) {
+                    continue;
+                }
+                shown++;
+                android.widget.LinearLayout row = new android.widget.LinearLayout(host);
+                row.setOrientation(android.widget.LinearLayout.VERTICAL);
+                row.setPadding(host.dp(8), host.dp(12), host.dp(8), host.dp(12));
+                row.setClickable(true);
+                row.setFocusable(true);
+                android.widget.TextView name = new android.widget.TextView(host);
+                name.setText(site.origin);
+                name.setTextSize(16f);
+                name.setTextColor(host.resolveThemeColor(
+                        com.google.android.material.R.attr.colorOnSurface));
+                row.addView(name);
+                android.widget.TextView states = new android.widget.TextView(host);
+                states.setText(permissionSummary(site));
+                states.setTextSize(13f);
+                states.setTextColor(host.resolveThemeColor(
+                        com.google.android.material.R.attr.colorOnSurfaceVariant));
+                row.addView(states);
+                row.setOnClickListener(v -> showSitePermissionEditor(site, render[0]));
+                list.addView(row);
+            }
+            if (shown == 0) {
+                android.widget.TextView empty = new android.widget.TextView(host);
+                empty.setText(R.string.site_permissions_empty);
+                empty.setPadding(host.dp(8), host.dp(20), host.dp(8), host.dp(20));
+                empty.setTextColor(host.resolveThemeColor(
+                        com.google.android.material.R.attr.colorOnSurfaceVariant));
+                list.addView(empty);
+            }
+            revokeAll.setVisibility(sites.isEmpty()
+                    ? android.view.View.GONE : android.view.View.VISIBLE);
+        };
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                render[0].run();
+            }
+            @Override public void afterTextChanged(android.text.Editable s) { }
+        });
+        revokeAll.setOnClickListener(v -> new AlertDialog.Builder(host)
+                .setTitle(R.string.revoke_all)
+                .setMessage(R.string.revoke_all_confirm)
+                .setPositiveButton(R.string.revoke_all, (d, w) -> {
+                    host.permissionManager.sitePermissions().revokeAll();
+                    render[0].run();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show());
+        render[0].run();
+        dialog.show();
+    }
+
+    private String permissionSummary(SitePermissions.Site site) {
+        StringBuilder out = new StringBuilder();
+        int[] labels = {R.string.permission_camera, R.string.permission_microphone,
+                R.string.permission_location};
+        for (int i = 0; i < SitePermissions.ALL.length; i++) {
+            int state = site.state(SitePermissions.ALL[i]);
+            if (state == SitePermissions.ASK) {
+                continue;
+            }
+            if (out.length() > 0) {
+                out.append(" · ");
+            }
+            out.append(host.getString(labels[i])).append(": ")
+                    .append(host.getString(state == SitePermissions.ALLOW
+                            ? R.string.permission_allowed : R.string.permission_blocked));
+        }
+        return out.toString();
+    }
+
+    private void showSitePermissionEditor(SitePermissions.Site site, Runnable refresh) {
+        int[] labels = {R.string.permission_camera, R.string.permission_microphone,
+                R.string.permission_location};
+        String[] rows = new String[4];
+        for (int i = 0; i < 3; i++) {
+            int state = site.state(SitePermissions.ALL[i]);
+            rows[i] = host.getString(labels[i]) + ": " + host.getString(
+                    state == SitePermissions.ALLOW ? R.string.permission_allowed
+                            : state == SitePermissions.BLOCK
+                            ? R.string.permission_blocked : R.string.permission_ask);
+        }
+        rows[3] = host.getString(R.string.revoke_site);
+        new AlertDialog.Builder(host)
+                .setTitle(site.origin)
+                .setItems(rows, (dialog, which) -> {
+                    if (which == 3) {
+                        host.permissionManager.sitePermissions().revokeSite(site.origin);
+                    } else {
+                        int current = site.state(SitePermissions.ALL[which]);
+                        int next = current == SitePermissions.ASK
+                                ? SitePermissions.ALLOW
+                                : current == SitePermissions.ALLOW
+                                ? SitePermissions.BLOCK : SitePermissions.ASK;
+                        host.permissionManager.sitePermissions().set(site.origin,
+                                SitePermissions.ALL[which], next, false);
+                    }
+                    refresh.run();
+                })
+                .show();
     }
 
     void showSearchEngineDialog() {

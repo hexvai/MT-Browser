@@ -113,6 +113,8 @@ public final class FastDownloadManager {
     public static final int PAUSE_USER = 1;
     /** Held by Wi-Fi-only on a metered network; auto-resumes on unmetered Wi-Fi. */
     public static final int PAUSE_WIFI = 2;
+    /** Held by the download schedule until its start window. */
+    public static final int PAUSE_SCHEDULED = 3;
 
     /** User-facing task error values that the downloads screen translates. */
     public static final String ERROR_INTERRUPTED = "Interrupted";
@@ -155,6 +157,8 @@ public final class FastDownloadManager {
         public volatile boolean pauseRequested;
         /** One of the {@code PAUSE_*} constants; meaningful while paused. */
         public volatile int pauseReason = PAUSE_NONE;
+        /** Next scheduled start time while PAUSE_SCHEDULED, else 0. */
+        public volatile long scheduledAt;
         /** Final URL after probe redirects; parts are fetched from here. */
         public volatile String finalUrl;
         public volatile String etag;
@@ -229,6 +233,10 @@ public final class FastDownloadManager {
             return status == STATUS_PAUSED && pauseReason == PAUSE_WIFI;
         }
 
+        public boolean isScheduled() {
+            return status == STATUS_PAUSED && pauseReason == PAUSE_SCHEDULED;
+        }
+
         /** Adds (or subtracts) counted bytes without ever going below zero. */
         void adjustDownloaded(long delta) {
             while (true) {
@@ -266,6 +274,7 @@ public final class FastDownloadManager {
                 o.put("keepFileName", keepFileName);
                 o.put("cookieFallback", allowGlobalCookieFallback);
                 o.put("pauseReason", pauseReason);
+                o.put("scheduledAt", scheduledAt);
             } catch (Exception ignored) {
             }
             return o;
@@ -306,7 +315,9 @@ public final class FastDownloadManager {
                 t.status = STATUS_PAUSED;
                 t.speedBps = 0;
                 int reason = o.optInt("pauseReason", PAUSE_USER);
-                t.pauseReason = reason == PAUSE_WIFI ? PAUSE_WIFI : PAUSE_USER;
+                t.pauseReason = reason == PAUSE_WIFI || reason == PAUSE_SCHEDULED
+                        ? reason : PAUSE_USER;
+                t.scheduledAt = o.optLong("scheduledAt", 0L);
             } else {
                 t.status = restoredStatus;
             }
@@ -337,6 +348,7 @@ public final class FastDownloadManager {
             new ThreadPoolExecutor.AbortPolicy());
     private volatile long lastServiceEnsureAt = 0;
     private volatile boolean wifiOnly;
+    private final SmartDownload.TokenBucket speedBucket = new SmartDownload.TokenBucket();
     private final Object wifiWaitingLock = new Object();
     private ConnectivityManager.NetworkCallback networkCallback;
     private final Runnable networkEvaluateRunnable = this::evaluateNetworkForWifiOnly;
@@ -372,6 +384,7 @@ public final class FastDownloadManager {
         appContext = context.getApplicationContext();
         prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         wifiOnly = prefs.getBoolean(KEY_WIFI_ONLY, false);
+        speedBucket.setRate(prefs.getLong("speed_limit_bps", 0L));
         store = new DownloadStore(appContext);
         loadTasks();
         applyPersistedWifiWaiting();
@@ -382,6 +395,9 @@ public final class FastDownloadManager {
         // keep their part files for Retry, Wi-Fi-held tasks follow Wi-Fi-only).
         registerNetworkCallback();
         mainHandler.post(this::resumeRecoveredTasks);
+        if (isScheduleEnabled()) {
+            armScheduleAlarm();
+        }
     }
 
     @NonNull
@@ -439,6 +455,87 @@ public final class FastDownloadManager {
         }
         notifyChanged();
         return affected;
+    }
+
+
+    // ---- Smart download settings ----
+    public boolean isFolderByType() { return prefs.getBoolean("folder_by_type", false); }
+    public void setFolderByType(boolean v) {
+        prefs.edit().putBoolean("folder_by_type", v).apply(); notifyChanged();
+    }
+    public long speedLimitBps() { return prefs.getLong("speed_limit_bps", 0L); }
+    public void setSpeedLimitBps(long bps) {
+        prefs.edit().putLong("speed_limit_bps", Math.max(0L, bps)).apply();
+        speedBucket.setRate(bps);
+        notifyChanged();
+    }
+    public boolean isScheduleEnabled() { return prefs.getBoolean("schedule_enabled", false); }
+    public int scheduleStartHour() { return prefs.getInt("schedule_start_hour", 2); }
+    public int scheduleStartMinute() { return prefs.getInt("schedule_start_minute", 0); }
+    public int scheduleEndHour() { return prefs.getInt("schedule_end_hour", -1); }
+    public int scheduleEndMinute() { return prefs.getInt("schedule_end_minute", 0); }
+    public void setSchedule(boolean enabled, int startHour, int startMinute,
+                            int endHour, int endMinute) {
+        prefs.edit().putBoolean("schedule_enabled", enabled)
+                .putInt("schedule_start_hour", startHour)
+                .putInt("schedule_start_minute", startMinute)
+                .putInt("schedule_end_hour", endHour)
+                .putInt("schedule_end_minute", endMinute).apply();
+        if (enabled) {
+            armScheduleAlarm();
+            // Hold active downloads outside the window.
+            if (!isInScheduleWindow()) {
+                pauseActiveInternal(PAUSE_SCHEDULED);
+            }
+        } else {
+            resumeScheduled();
+        }
+        notifyChanged();
+    }
+    public boolean isInScheduleWindow() {
+        return !isScheduleEnabled() || SmartDownload.inWindow(System.currentTimeMillis(),
+                scheduleStartHour(), scheduleStartMinute(),
+                scheduleEndHour(), scheduleEndMinute());
+    }
+    public long nextScheduleStart() {
+        return SmartDownload.nextStart(System.currentTimeMillis(),
+                scheduleStartHour(), scheduleStartMinute());
+    }
+    void armScheduleAlarm() {
+        try {
+            android.app.AlarmManager alarms = (android.app.AlarmManager)
+                    appContext.getSystemService(Context.ALARM_SERVICE);
+            if (alarms == null) return;
+            android.content.Intent intent = new android.content.Intent(
+                    appContext, DownloadScheduleReceiver.class);
+            android.app.PendingIntent pending = android.app.PendingIntent.getBroadcast(
+                    appContext, 42, intent,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                            | android.app.PendingIntent.FLAG_IMMUTABLE);
+            long at = nextScheduleStart();
+            // Inexact: no exact-alarm permission nag; in-app resume also checks.
+            alarms.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, at, pending);
+        } catch (Exception e) {
+            Log.w(TAG, "Could not arm download schedule", e);
+        }
+    }
+    /** Called by the schedule/boot receiver and on manager start. */
+    public void onScheduleAlarm() {
+        if (!isScheduleEnabled()) return;
+        if (isInScheduleWindow()) {
+            resumeScheduled();
+        }
+        armScheduleAlarm();
+    }
+    private int resumeScheduled() {
+        int resumed = 0;
+        for (Task task : new ArrayList<>(tasks.values())) {
+            if (task.isScheduled()) {
+                task.scheduledAt = 0;
+                if (enqueueRun(task)) resumed++;
+            }
+        }
+        return resumed;
     }
 
     /**
@@ -1101,6 +1198,23 @@ public final class FastDownloadManager {
      *         task as waiting-for-Wi-Fi instead of starting it on a metered network
      */
     private boolean enqueueRun(@NonNull Task task) {
+        if (isScheduleEnabled() && !isInScheduleWindow()
+                && task.pauseReason != PAUSE_USER) {
+            synchronized (task) {
+                task.runToken++;
+                task.pauseRequested = true;
+                task.cancelRequested = false;
+                task.status = STATUS_PAUSED;
+                task.pauseReason = PAUSE_SCHEDULED;
+                task.scheduledAt = nextScheduleStart();
+                task.error = null;
+                task.speedBps = 0;
+                saveTask(task);
+            }
+            armScheduleAlarm();
+            notifyChanged();
+            return false;
+        }
         if (shouldWaitForWifi()) {
             synchronized (task) {
                 task.runToken++;
@@ -1918,6 +2032,15 @@ public final class FastDownloadManager {
             if (limit >= 0 && copied + read > limit) {
                 throw new IOException(ERROR_INCOMPLETE);
             }
+            long waitMs = speedBucket.reserve(read, System.currentTimeMillis());
+            if (waitMs > 0) {
+                try {
+                    Thread.sleep(Math.min(waitMs, 1000L));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(ERROR_CANCELED);
+                }
+            }
             out.write(buffer, 0, read);
             copied += read;
             task.downloaded.addAndGet(read);
@@ -1979,7 +2102,10 @@ public final class FastDownloadManager {
             values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
             values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
             values.put(MediaStore.MediaColumns.RELATIVE_PATH,
-                    Environment.DIRECTORY_DOWNLOADS);
+                    isFolderByType()
+                            ? Environment.DIRECTORY_DOWNLOADS + "/MT Browser/"
+                                    + SmartDownload.folderFor(name, mime)
+                            : Environment.DIRECTORY_DOWNLOADS);
             values.put(MediaStore.MediaColumns.IS_PENDING, 1);
             Uri uri = null;
             try {
@@ -2025,6 +2151,9 @@ public final class FastDownloadManager {
 
         File dir = Environment.getExternalStoragePublicDirectory(
                 Environment.DIRECTORY_DOWNLOADS);
+        if (isFolderByType() && dir != null) {
+            dir = new File(dir, "MT Browser/" + SmartDownload.folderFor(name, mime));
+        }
         if (dir == null || (!dir.exists() && !dir.mkdirs()) || !dir.canWrite()) {
             dir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
         }

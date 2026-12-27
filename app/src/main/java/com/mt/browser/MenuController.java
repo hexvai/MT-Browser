@@ -186,6 +186,18 @@ final class MenuController {
                     host.getString(R.string.menu_reload), false, v -> {
                 dialog.dismiss(); if (browsing) host.webView.reload();
             }));
+            page.add(new MenuGlassSpec(R.drawable.ic_lucide_book_open,
+                    host.getString(R.string.reader_mode), false, v -> {
+                dialog.dismiss(); if (browsing) host.browserController.openReaderMode();
+            }));
+            page.add(new MenuGlassSpec(R.drawable.ic_lucide_file_down,
+                    host.getString(R.string.save_as_pdf), false, v -> {
+                dialog.dismiss(); if (browsing) host.browserController.savePageAsPdf();
+            }));
+            page.add(new MenuGlassSpec(R.drawable.ic_lucide_camera,
+                    host.getString(R.string.full_page_screenshot), false, v -> {
+                dialog.dismiss(); if (browsing) host.browserController.fullPageScreenshot();
+            }));
             page.add(new MenuGlassSpec(R.drawable.ic_lucide_bookmark_plus,
                     host.getString(R.string.add_bookmark), false, v -> {
                 dialog.dismiss(); if (browsing) host.browserController.showBookmarkDialog(null);
@@ -427,9 +439,18 @@ final class MenuController {
         }
         labels.add(host.getString(R.string.manage_filter_lists));
         actions.add(() -> host.browserSettings.showFilterListsDialog());
+        labels.add(host.getString(R.string.statistics));
+        actions.add(() -> host.settingsExtras.showStatisticsDialog());
 
+        StatsStore stats = StatsStore.get(host);
+        int pageBlocked = tab == null ? 0 : tab.blocked.get();
+        String statsLine = host.getString(R.string.stats_blocked_today, stats.todayBlocked())
+                + " · " + host.getString(R.string.stats_blocked_all, stats.lifetimeBlocked())
+                + " · ~" + BlockStats.formatBytes(stats.lifetimeBytes())
+                + " (" + pageBlocked + " on this page)";
         new com.google.android.material.dialog.MaterialAlertDialogBuilder(host)
                 .setTitle(adblockLabel())
+                .setMessage(statsLine)
                 .setItems(labels.toArray(new String[0]), (d, which) -> actions.get(which).run())
                 .show();
     }

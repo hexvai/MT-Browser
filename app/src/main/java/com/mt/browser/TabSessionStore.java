@@ -1,0 +1,159 @@
+package com.mt.browser;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import androidx.annotation.NonNull;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** Persists tab groups, the normal-tab session and recently closed tabs. */
+final class TabSessionStore {
+
+    private static final String PREFS = "mt_tab_session";
+    private static final String KEY_GROUPS = "groups";
+    private static final String KEY_TABS = "tabs";
+    private static final String KEY_ACTIVE = "active";
+    private static final String KEY_CLOSED = "recently_closed";
+
+    private final SharedPreferences prefs;
+
+    TabSessionStore(@NonNull Context context) {
+        prefs = context.getApplicationContext()
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    @NonNull
+    List<TabSession.Group> groups() {
+        List<TabSession.Group> groups = new ArrayList<>();
+        try {
+            JSONArray array = new JSONArray(prefs.getString(KEY_GROUPS, "[]"));
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject object = array.optJSONObject(i);
+                if (object == null || object.optString("id", "").isEmpty()) {
+                    continue;
+                }
+                groups.add(new TabSession.Group(object.optString("id"),
+                        object.optString("name", "Group"),
+                        object.optInt("color", TabSession.GROUP_COLORS[0]),
+                        object.optBoolean("collapsed", false)));
+            }
+        } catch (JSONException ignored) {
+        }
+        return groups;
+    }
+
+    void saveGroups(@NonNull List<TabSession.Group> groups) {
+        JSONArray array = new JSONArray();
+        for (TabSession.Group group : groups) {
+            JSONObject object = new JSONObject();
+            try {
+                object.put("id", group.id);
+                object.put("name", group.name);
+                object.put("color", group.color);
+                object.put("collapsed", group.collapsed);
+            } catch (JSONException ignored) {
+                continue;
+            }
+            array.put(object);
+        }
+        prefs.edit().putString(KEY_GROUPS, array.toString()).apply();
+    }
+
+    void saveSession(@NonNull List<TabSession.Entry> entries, int activeIndex) {
+        JSONArray array = new JSONArray();
+        for (TabSession.Entry entry : entries) {
+            JSONObject object = new JSONObject();
+            try {
+                object.put("url", entry.url);
+                object.put("title", entry.title);
+                object.put("start", entry.start);
+                object.put("desktop", entry.desktop);
+                if (entry.groupId != null) {
+                    object.put("groupId", entry.groupId);
+                }
+            } catch (JSONException ignored) {
+                continue;
+            }
+            array.put(object);
+        }
+        prefs.edit().putString(KEY_TABS, array.toString())
+                .putInt(KEY_ACTIVE, activeIndex).apply();
+    }
+
+    @NonNull
+    List<TabSession.Entry> session() {
+        List<TabSession.Entry> entries = new ArrayList<>();
+        try {
+            JSONArray array = new JSONArray(prefs.getString(KEY_TABS, "[]"));
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject object = array.optJSONObject(i);
+                if (object == null) {
+                    continue;
+                }
+                TabSession.Entry entry = new TabSession.Entry();
+                entry.url = object.optString("url", "");
+                entry.title = object.optString("title", "");
+                entry.start = object.optBoolean("start", entry.url.isEmpty());
+                entry.desktop = object.optBoolean("desktop", false);
+                String groupId = object.optString("groupId", "");
+                entry.groupId = groupId.isEmpty() ? null : groupId;
+                entries.add(entry);
+            }
+        } catch (JSONException ignored) {
+        }
+        return entries;
+    }
+
+    int activeIndex() {
+        return prefs.getInt(KEY_ACTIVE, 0);
+    }
+
+    @NonNull
+    List<TabSession.Closed> recentlyClosed() {
+        List<TabSession.Closed> closed = new ArrayList<>();
+        try {
+            JSONArray array = new JSONArray(prefs.getString(KEY_CLOSED, "[]"));
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject object = array.optJSONObject(i);
+                if (object == null) {
+                    continue;
+                }
+                TabSession.Closed entry = new TabSession.Closed();
+                entry.url = object.optString("url", "");
+                entry.title = object.optString("title", "");
+                entry.closedAt = object.optLong("closedAt", 0L);
+                if (!entry.url.isEmpty()) {
+                    closed.add(entry);
+                }
+            }
+        } catch (JSONException ignored) {
+        }
+        return closed;
+    }
+
+    void saveRecentlyClosed(@NonNull List<TabSession.Closed> closed) {
+        JSONArray array = new JSONArray();
+        for (TabSession.Closed entry : closed) {
+            JSONObject object = new JSONObject();
+            try {
+                object.put("url", entry.url);
+                object.put("title", entry.title);
+                object.put("closedAt", entry.closedAt);
+            } catch (JSONException ignored) {
+                continue;
+            }
+            array.put(object);
+        }
+        prefs.edit().putString(KEY_CLOSED, array.toString()).apply();
+    }
+
+    void clearRecentlyClosed() {
+        prefs.edit().remove(KEY_CLOSED).apply();
+    }
+}

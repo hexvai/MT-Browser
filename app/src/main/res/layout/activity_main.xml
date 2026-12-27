@@ -250,12 +250,14 @@
                     </LinearLayout>
 
                     <!-- Bookmarks and the add-shortcut tile, rendered by MainActivity. -->
-                    <LinearLayout
+                    <androidx.recyclerview.widget.RecyclerView
                         android:id="@+id/bookmarksGrid"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="@dimen/space_24"
-                        android:orientation="vertical" />
+                        android:clipToPadding="false"
+                        android:nestedScrollingEnabled="false"
+                        android:overScrollMode="never" />
                 </LinearLayout>
             </ScrollView>
         </FrameLayout>

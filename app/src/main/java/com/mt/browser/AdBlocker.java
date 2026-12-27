@@ -396,6 +396,11 @@ public final class AdBlocker {
      */
     public boolean shouldBlock(@Nullable String requestUrl, @Nullable String pageHost,
                                boolean mainFrame) {
+        return shouldBlock(requestUrl, pageHost, mainFrame, false);
+    }
+
+    public boolean shouldBlock(@Nullable String requestUrl, @Nullable String pageHost,
+                               boolean mainFrame, boolean incognito) {
         if (!enabled || requestUrl == null || isSiteAllowed(pageHost)) {
             return false;
         }
@@ -403,6 +408,8 @@ public final class AdBlocker {
         if (current != null
                 && current.isBlockedWithPageHost(requestUrl, pageHost, mainFrame)) {
             blockedCount.incrementAndGet();
+            StatsStore.get(appContext).recordBlocked(requestUrl,
+                    FilterEngine.hostOf(requestUrl), incognito);
             return true;
         }
         return false;
@@ -412,6 +419,11 @@ public final class AdBlocker {
     @Nullable
     public WebResourceResponse intercept(@NonNull String url, @Nullable String pageHost,
                                          boolean mainFrame) {
+        return intercept(url, pageHost, mainFrame, false);
+    }
+
+    public WebResourceResponse intercept(@NonNull String url, @Nullable String pageHost,
+                                         boolean mainFrame, boolean incognito) {
         if (!enabled || isSiteAllowed(pageHost)) {
             return null;
         }
@@ -420,6 +432,7 @@ public final class AdBlocker {
             return null;
         }
         blockedCount.incrementAndGet();
+        StatsStore.get(appContext).recordBlocked(url, FilterEngine.hostOf(url), incognito);
         return RedirectResources.get(resource, url);
     }
 

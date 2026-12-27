@@ -101,6 +101,22 @@
         </LinearLayout>
     </LinearLayout>
 
+    <HorizontalScrollView
+        android:id="@+id/tabGroupChipsScroll"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:id="@+id/tabGroupChips"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="8dp" />
+    </HorizontalScrollView>
+
     <!-- Two-column tab preview grid on phones. -->
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/tabOverviewGrid"

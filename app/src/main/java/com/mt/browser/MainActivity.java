@@ -129,6 +129,8 @@ public class MainActivity extends AppCompatActivity {
     private int lastMediaBadgeCount;
     final BrowserSettings browserSettings = new BrowserSettings(this);
     final MenuController menuController = new MenuController(this);
+    final SettingsExtras settingsExtras = new SettingsExtras(this);
+    private String lastClipboardHash;
     AdBlocker adBlocker;
     MediaSniffer mediaSniffer;
     /** Cached private WebKit profile once the provider has created it in this process. */
@@ -194,6 +196,53 @@ public class MainActivity extends AppCompatActivity {
                             setBottomNavActive(R.id.navHome);
                         }
                     });
+
+    private final ActivityResultLauncher<String[]> wallpaperLauncher =
+            registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
+                if (uri == null) {
+                    return;
+                }
+                new Thread(() -> {
+                    try {
+                        java.io.File out = new java.io.File(getFilesDir(), "home_wallpaper.jpg");
+                        android.graphics.BitmapFactory.Options bounds =
+                                new android.graphics.BitmapFactory.Options();
+                        bounds.inJustDecodeBounds = true;
+                        try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                            android.graphics.BitmapFactory.decodeStream(in, null, bounds);
+                        }
+                        int sample = 1;
+                        while (bounds.outWidth / sample > 1440
+                                || bounds.outHeight / sample > 2560) {
+                            sample *= 2;
+                        }
+                        android.graphics.BitmapFactory.Options options =
+                                new android.graphics.BitmapFactory.Options();
+                        options.inSampleSize = sample;
+                        android.graphics.Bitmap bitmap;
+                        try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                            bitmap = android.graphics.BitmapFactory.decodeStream(in, null, options);
+                        }
+                        if (bitmap == null) {
+                            return;
+                        }
+                        try (java.io.OutputStream stream =
+                                     new java.io.FileOutputStream(out)) {
+                            bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, stream);
+                        }
+                        bitmap.recycle();
+                        runOnUiThread(() -> {
+                            browserSettings.setHomeWallpaper(out.getAbsolutePath());
+                            applyHomeCustomize();
+                        });
+                    } catch (Exception ignored) {
+                    }
+                }).start();
+            });
+
+    void pickWallpaper() {
+        wallpaperLauncher.launch(new String[]{"image/*"});
+    }
 
     // Read from the WebView network thread (findTab), so it must be thread-safe.
     final List<Tab> tabs = new CopyOnWriteArrayList<>();
@@ -308,15 +357,153 @@ public class MainActivity extends AppCompatActivity {
         boolean restored = tabManager.restoreTabs(savedInstanceState);
         if (!restored) {
             String initial = browserController.getInitialUrl();
+            boolean sessionRestored = browserSettings.isRestoreTabsEnabled()
+                    && tabManager.restoreSession();
             if (initial != null && !initial.isEmpty()) {
-                tabManager.addTab(initial, true);
-            } else {
+                // External link opens in its own tab; restored session stays.
+                if (tabManager.addTab(initial, true) == null && !sessionRestored) {
+                    tabManager.addStartTab(true);
+                }
+            } else if (!sessionRestored) {
                 tabManager.addStartTab(true);
             }
         }
         browserController.updateGoButton();
         updateIncognitoChip();
         applyResponsiveLayout();
+        applyToolbarPosition();
+        applyHomeCustomize();
+        if (!browserSettings.onboardingShown()) {
+            boolean hasSession = !new TabSessionStore(this).session().isEmpty();
+            if (hasSession) {
+                // Existing user upgrading: no onboarding nag.
+                browserSettings.setOnboardingShown();
+            } else {
+                getWindow().getDecorView().postDelayed(
+                        () -> settingsExtras.showOnboarding(true), 600L);
+            }
+        }
+    }
+
+    /** Moves the bottom nav toolbar to the top (below the address bar) or back. */
+    void applyToolbarPosition() {
+        if (!(browserRoot instanceof android.widget.LinearLayout)) {
+            return;
+        }
+        android.widget.LinearLayout root = (android.widget.LinearLayout) browserRoot;
+        View toolbar = bottomToolbar;
+        View nav = bottomNavigation;
+        if (toolbar == null) {
+            return;
+        }
+        root.removeView(toolbar);
+        if (nav != null) {
+            root.removeView(nav);
+        }
+        if (browserSettings.isToolbarTop()) {
+            int index = Math.min(2, root.getChildCount());
+            root.addView(toolbar, index);
+            if (nav != null) {
+                root.addView(nav, index + 1);
+            }
+        } else {
+            root.addView(toolbar);
+            if (nav != null) {
+                root.addView(nav);
+            }
+        }
+    }
+
+    /** Wallpaper, visibility toggles and search position for the home screen. */
+    void applyHomeCustomize() {
+        if (startScreen == null) {
+            return;
+        }
+        View logo = findViewById(R.id.homeHero);
+        if (logo != null) {
+            logo.setVisibility(browserSettings.homeShowLogo() ? View.VISIBLE : View.GONE);
+        }
+        View grid = findViewById(R.id.bookmarksGrid);
+        if (grid != null) {
+            grid.setVisibility(browserSettings.homeShowSpeedDial()
+                    ? View.VISIBLE : View.GONE);
+        }
+        View search = startUrlBar == null ? null : (View) startUrlBar.getParent();
+        if (search != null) {
+            search.setVisibility(browserSettings.homeShowSearch()
+                    ? View.VISIBLE : View.GONE);
+        }
+        View content = findViewById(R.id.startContent);
+        if (content != null) {
+            int position = browserSettings.homeSearchPosition();
+            int top = position == 0 ? dp(8) : position == 2 ? dp(320) : dp(8);
+            content.setPadding(content.getPaddingLeft(), top,
+                    content.getPaddingRight(), content.getPaddingBottom());
+        }
+        String wallpaper = browserSettings.homeWallpaper();
+        if (wallpaper != null && new java.io.File(wallpaper).isFile()) {
+            android.graphics.Bitmap bitmap =
+                    android.graphics.BitmapFactory.decodeFile(wallpaper);
+            if (bitmap != null) {
+                android.graphics.drawable.BitmapDrawable drawable =
+                        new android.graphics.drawable.BitmapDrawable(getResources(), bitmap);
+                // Scrim over wallpaper keeps text readable in both themes.
+                android.graphics.drawable.ColorDrawable scrim =
+                        new android.graphics.drawable.ColorDrawable(0x66000000);
+                startScreen.setBackground(new android.graphics.drawable.LayerDrawable(
+                        new android.graphics.drawable.Drawable[]{drawable, scrim}));
+                return;
+            }
+        }
+        startScreen.setBackgroundColor(resolveThemeColor(
+                com.google.android.material.R.attr.colorSurface));
+    }
+
+    /** Clipboard link suggestion, shown once per clipboard content. */
+    void maybeShowClipboardLink() {
+        if (!browserSettings.isClipboardSuggestionEnabled() || !hasWindowFocus()) {
+            return;
+        }
+        Tab active = getActiveTab();
+        if (active != null && active.incognito) {
+            return;
+        }
+        android.content.ClipboardManager clipboard = (android.content.ClipboardManager)
+                getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard == null || !clipboard.hasPrimaryClip()) {
+            return;
+        }
+        android.content.ClipData clip = clipboard.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) {
+            return;
+        }
+        CharSequence text = clip.getItemAt(0).coerceToText(this);
+        String url = ClipboardLinks.extract(text == null ? null : text.toString());
+        if (url == null) {
+            return;
+        }
+        String hash = String.valueOf(url.hashCode());
+        if (hash.equals(lastClipboardHash)) {
+            return;
+        }
+        if (active != null && url.equals(active.url)) {
+            return;
+        }
+        lastClipboardHash = hash;
+        com.google.android.material.snackbar.Snackbar.make(
+                        findViewById(android.R.id.content),
+                        getString(R.string.clipboard_open_link) + " "
+                                + ClipboardLinks.hostOf(url),
+                        com.google.android.material.snackbar.Snackbar.LENGTH_LONG)
+                .setAction(R.string.open, v -> {
+                    Tab current = getActiveTab();
+                    if (current == null || current.start) {
+                        browserController.loadInActiveTab(url);
+                    } else if (tabManager.addTab(url, true) == null) {
+                        browserController.loadInActiveTab(url);
+                    }
+                })
+                .show();
     }
 
     /** Asks before closing the app so a stray back press never drops the user out. */
@@ -992,6 +1179,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     void clearIncognitoProfileData() {
+        permissionManager.sitePermissions().clearSession();
         Profile profile = activeIncognitoProfile();
         if (profile != null) {
             IncognitoProfile.clearData(profile);
@@ -1418,14 +1606,20 @@ public class MainActivity extends AppCompatActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        String shared = null;
         if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction())
                 && intent.getData() != null) {
             String scheme = intent.getData().getScheme();
-            if (!"http".equals(scheme) && !"https".equals(scheme)) {
-                return;
+            if ("http".equals(scheme) || "https".equals(scheme)) {
+                shared = intent.getData().toString();
             }
-            if (tabManager.addTab(intent.getData().toString(), true) == null) {
-                browserController.loadInActiveTab(intent.getData().toString());
+        } else if (intent != null && Intent.ACTION_SEND.equals(intent.getAction())) {
+            shared = ClipboardLinks.extract(intent.getStringExtra(Intent.EXTRA_TEXT));
+        }
+        if (shared != null) {
+            String cleaned = browserController.cleanExternalUrl(shared);
+            if (tabManager.addTab(cleaned, true) == null) {
+                browserController.loadInActiveTab(cleaned);
             }
         }
     }
@@ -1436,6 +1630,7 @@ public class MainActivity extends AppCompatActivity {
         if (webView != null) {
             webView.onResume();
         }
+        getWindow().getDecorView().postDelayed(this::maybeShowClipboardLink, 400L);
     }
 
     /** Flushes both the normal and (if loaded) isolated private cookie store. */

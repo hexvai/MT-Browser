@@ -49,6 +49,36 @@ final class WebViewFactory {
         this.host = host;
     }
 
+    /** Rewrites viewport meta so pinch zoom works on user-scalable=no sites. */
+    static final String FORCE_ZOOM_JS =
+            "(function(){try{var m=document.querySelector('meta[name=viewport]');"
+            + "if(!m){m=document.createElement('meta');m.name='viewport';"
+            + "(document.head||document.documentElement).appendChild(m);}"
+            + "var c=(m.getAttribute('content')||'')"
+            + ".replace(/user-scalable\\s*=\\s*[^,]+/gi,'user-scalable=yes')"
+            + ".replace(/maximum-scale\\s*=\\s*[^,]+/gi,'maximum-scale=10');"
+            + "if(c.indexOf('user-scalable')<0)c+=(c?',':'')+'user-scalable=yes';"
+            + "m.setAttribute('content',c);"
+            + "new MutationObserver(function(){var mm=document.querySelector('meta[name=viewport]');"
+            + "if(mm&&/user-scalable\\s*=\\s*no/i.test(mm.getAttribute('content')||''))"
+            + "mm.setAttribute('content',mm.getAttribute('content')"
+            + ".replace(/user-scalable\\s*=\\s*no/gi,'user-scalable=yes'));})"
+            + ".observe(document.documentElement,{childList:true,subtree:true,attributes:true});"
+            + "}catch(e){}})();";
+
+    void applyTextZoom(@NonNull WebView view, @Nullable Tab tab) {
+        String hostName = tab == null ? null : tab.pageHost;
+        view.getSettings().setTextZoom(host.browserSettings.textZoomForHost(hostName));
+    }
+
+    void applyTextZoomToAll() {
+        for (Tab tab : host.tabs) {
+            if (tab.webView != null) {
+                applyTextZoom(tab.webView, tab);
+            }
+        }
+    }
+
     void setupWebViewSettings(@NonNull WebView wv) {
         WebSettings settings = wv.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -72,6 +102,7 @@ final class WebViewFactory {
         // A browser should not read local files or content providers.
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
+        settings.setTextZoom(host.browserSettings.textZoom());
     }
 
 
@@ -106,6 +137,9 @@ final class WebViewFactory {
                 if (request.isForMainFrame() && blockRedirect(view, request)) {
                     return true;
                 }
+                if (request.isForMainFrame() && upgradeNavigation(view, target.toString())) {
+                    return true;
+                }
                 if (request.isForMainFrame() && cleanNavigation(view, target.toString())) {
                     return true;
                 }
@@ -115,6 +149,9 @@ final class WebViewFactory {
             @SuppressWarnings("deprecation")
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                if (upgradeNavigation(view, url)) {
+                    return true;
+                }
                 if (cleanNavigation(view, url)) {
                     return true;
                 }
@@ -146,7 +183,8 @@ final class WebViewFactory {
                 }
                 WebResourceResponse replaced = host.adBlocker == null ? null
                         : host.adBlocker.intercept(request.getUrl().toString(),
-                        tab == null ? null : tab.pageHost, request.isForMainFrame());
+                        tab == null ? null : tab.pageHost, request.isForMainFrame(),
+                        tab != null && tab.incognito);
                 if (replaced != null) {
                     if (tab != null) {
                         tab.logBlocked(request.getUrl().toString());
@@ -204,6 +242,9 @@ final class WebViewFactory {
                     if (url != null && url.startsWith("http")) {
                         tab.popupLoaded = true;
                     }
+                    if (url != null && url.startsWith("https://")) {
+                        tab.httpsUpgradeFrom = null;
+                    }
                     if (tab.clearHistoryPending) {
                         tab.clearHistoryPending = false;
                         view.clearHistory();
@@ -231,6 +272,15 @@ final class WebViewFactory {
                     injectCosmeticCss(view);
                 }
                 injectScriptletsFallback(view);
+                applyTextZoom(view, tab);
+                if (host.browserSettings.isForceZoomEnabled()) {
+                    view.evaluateJavascript(FORCE_ZOOM_JS, null);
+                }
+                if (host.browserSettings.isUserScriptsEnabled() && tab != null) {
+                    String userJs = new UserScripts(host).buildJs(false, tab.incognito);
+                    view.evaluateJavascript(userJs, null);
+                }
+                host.tabManager.scheduleSessionSave();
             }
 
             @Override
@@ -344,6 +394,14 @@ final class WebViewFactory {
                 if (errorUrl.startsWith("about:") || errorUrl.startsWith("data:") || errorUrl.startsWith("javascript:")) {
                     return;
                 }
+                Tab tab = host.tabManager.findTab(view);
+                if (tab != null && tab.httpsUpgradeFrom != null
+                        && errorUrl.startsWith("https://")) {
+                    String original = tab.httpsUpgradeFrom;
+                    tab.httpsUpgradeFrom = null;
+                    host.browserController.showHttpsWarning(view, tab, original, false);
+                    return;
+                }
                 host.showErrorPage(view, errorUrl, host.getErrorMessage(error.getErrorCode()));
             }
 
@@ -369,6 +427,13 @@ final class WebViewFactory {
                 // Cancel first (never proceed), then show our error page.
                 String errorUrl = view.getUrl();
                 handler.cancel();
+                Tab tab = host.tabManager.findTab(view);
+                if (tab != null && tab.httpsUpgradeFrom != null) {
+                    String original = tab.httpsUpgradeFrom;
+                    tab.httpsUpgradeFrom = null;
+                    host.browserController.showHttpsWarning(view, tab, original, true);
+                    return;
+                }
                 host.showErrorPage(view, errorUrl, host.getString(R.string.error_ssl));
             }
         });
@@ -687,6 +752,30 @@ final class WebViewFactory {
 
 
     /**
+     * HTTPS-first: upgrade a public http main-frame navigation to https and
+     * remember the original, so a failure can offer the warning choice instead
+     * of silently falling back. LAN/local/port-exempt hosts never reach here.
+     */
+    private boolean upgradeNavigation(@NonNull WebView view, @NonNull String url) {
+        Tab tab = host.tabManager.findTab(view);
+        String upgraded = HttpsFirst.upgrade(url,
+                host.browserSettings.isHttpsFirstEnabled(),
+                host.browserSettings.httpAllowedHosts(tab != null && tab.incognito));
+        if (upgraded == null) {
+            return false;
+        }
+        if (tab != null) {
+            tab.httpsUpgradeFrom = url;
+        }
+        if (host.adBlocker != null) {
+            upgraded = host.adBlocker.cleanUrl(upgraded,
+                    tab == null ? null : tab.pageHost);
+        }
+        view.loadUrl(upgraded);
+        return true;
+    }
+
+    /**
      * Loads the $removeparam-cleaned form of a main-frame navigation instead of the
      * tracked original. The cleaned URL has those parameters gone, so the reload
      * does not loop.
@@ -709,10 +798,11 @@ final class WebViewFactory {
     private boolean blockPopup(@NonNull Tab tab, @NonNull String url) {
         Tab opener = tab.opener;
         if (host.adBlocker == null || !tab.isPopup || tab.popupLoaded || opener == null
-                || !host.adBlocker.shouldBlock(url, opener.pageHost, true)) {
+                || !host.adBlocker.shouldBlock(url, opener.pageHost, true, tab.incognito)) {
             return false;
         }
         opener.blocked.incrementAndGet();
+        StatsStore.get(host).recordPopup();
         host.browserController.notifyBlockedCountChanged();
         host.runOnUiThread(() -> {
             if (!host.tabs.contains(tab)) {
@@ -743,7 +833,7 @@ final class WebViewFactory {
         }
         String scheme = target.getScheme();
         boolean appLaunch = "intent".equalsIgnoreCase(scheme) || "market".equalsIgnoreCase(scheme);
-        if (!appLaunch && !host.adBlocker.shouldBlock(url, tab.pageHost, true)) {
+        if (!appLaunch && !host.adBlocker.shouldBlock(url, tab.pageHost, true, tab.incognito)) {
             return false;
         }
         Toast.makeText(host, R.string.popup_blocked, Toast.LENGTH_SHORT).show();
@@ -773,10 +863,16 @@ final class WebViewFactory {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             return;
         }
-        if (!host.adBlocker.isEnabled()) {
+        String js = "";
+        if (host.adBlocker.isEnabled()) {
+            js += EARLY_CSS_JS + host.adBlocker.getScriptletJs();
+        }
+        if (host.browserSettings.isUserScriptsEnabled()) {
+            js += new UserScripts(host).buildJs(true, tab.incognito);
+        }
+        if (js.isEmpty()) {
             return;
         }
-        String js = EARLY_CSS_JS + host.adBlocker.getScriptletJs();
         try {
             tab.scriptHandler = WebViewCompat.addDocumentStartJavaScript(
                     tab.webView, js, Collections.singleton("*"));

@@ -35,6 +35,14 @@ final class PermissionManager {
     static final int REQUEST_NOTIFICATIONS = 45;
 
     private final MainActivity host;
+    private SitePermissionStore sitePermissions;
+
+    SitePermissionStore sitePermissions() {
+        if (sitePermissions == null) {
+            sitePermissions = new SitePermissionStore(host);
+        }
+        return sitePermissions;
+    }
 
     private ValueCallback<Uri[]> fileChooserCallback;
     private ActivityResultLauncher<Intent> fileChooserLauncher;
@@ -93,9 +101,10 @@ final class PermissionManager {
     /** Camera / microphone / DRM requests from a web page, like Chrome's site permission prompt. */
     void handleWebPermission(@NonNull final PermissionRequest request) {
         Tab active = host.getActiveTab();
-        String originHost = request.getOrigin() == null ? ""
-                : host.extractDomain(request.getOrigin().toString());
-        if (active == null || active.start
+        String origin = request.getOrigin() == null ? ""
+                : SitePermissions.normalizeOrigin(request.getOrigin().toString());
+        String originHost = host.extractDomain(origin);
+        if (active == null || active.start || origin.isEmpty()
                 || !originHost.equals(host.extractDomain(active.url))) {
             request.deny();
             return;
@@ -107,65 +116,126 @@ final class PermissionManager {
         }
         List<String> silent = new ArrayList<>();
         final List<String> ask = new ArrayList<>();
+        final List<String> askKinds = new ArrayList<>();
         StringBuilder what = new StringBuilder();
         for (String r : request.getResources()) {
             if (PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID.equals(r)) {
                 silent.add(r);
-            } else if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) {
-                ask.add(r);
-                what.append(what.length() > 0 ? " & " : "").append("camera");
-            } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) {
-                ask.add(r);
-                what.append(what.length() > 0 ? " & " : "").append("microphone");
+                continue;
             }
+            String kind = PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)
+                    ? SitePermissions.CAMERA
+                    : PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)
+                    ? SitePermissions.MICROPHONE : null;
+            if (kind == null) {
+                continue;
+            }
+            int remembered = sitePermissions().state(origin, kind, active.incognito);
+            if (remembered == SitePermissions.BLOCK) {
+                continue; // remembered block: auto-deny this resource
+            }
+            if (remembered == SitePermissions.ALLOW) {
+                silent.add(r);
+                continue;
+            }
+            ask.add(r);
+            askKinds.add(kind);
+            what.append(what.length() > 0 ? " & " : "")
+                    .append(kind.equals(SitePermissions.CAMERA) ? "camera" : "microphone");
         }
         if (ask.isEmpty()) {
-            if (silent.isEmpty()) {
-                request.deny();
-            } else {
-                request.grant(silent.toArray(new String[0]));
-            }
+            grantWebPermission(request, silent, ask);
             return;
         }
         if (host.isFinishing()) {
             request.deny();
             return;
         }
-        final List<String> allowed = new ArrayList<>(silent);
         new AlertDialog.Builder(host)
                 .setTitle(host.hostLabel(request.getOrigin().toString()))
                 .setMessage(host.getString(R.string.site_permission_message, what.toString()))
-                .setPositiveButton(R.string.allow, (d, w) -> {
-                    allowed.addAll(ask);
-                    List<String> needed = new ArrayList<>();
-                    for (String r : ask) {
-                        String perm = PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)
-                                ? Manifest.permission.CAMERA : Manifest.permission.RECORD_AUDIO;
-                        if (host.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
-                            needed.add(perm);
-                        }
+                .setPositiveButton(R.string.allow_once, (d, w) ->
+                        grantWebPermission(request, silent, ask))
+                .setNeutralButton(R.string.allow_always, (d, w) -> {
+                    for (String kind : askKinds) {
+                        sitePermissions().set(origin, kind,
+                                SitePermissions.ALLOW, active.incognito);
                     }
-                    if (needed.isEmpty()) {
-                        request.grant(allowed.toArray(new String[0]));
+                    grantWebPermission(request, silent, ask);
+                })
+                .setNegativeButton(R.string.block, (d, w) -> {
+                    for (String kind : askKinds) {
+                        sitePermissions().set(origin, kind,
+                                SitePermissions.BLOCK, active.incognito);
+                    }
+                    if (silent.isEmpty()) {
+                        request.deny();
                     } else {
-                        pendingWebPermission = request;
-                        pendingWebResources = allowed.toArray(new String[0]);
-                        host.requestPermissions(needed.toArray(new String[0]),
-                                REQUEST_WEB_PERMISSION);
+                        request.grant(silent.toArray(new String[0]));
                     }
                 })
-                .setNegativeButton(R.string.block, (d, w) -> request.deny())
                 .setOnCancelListener(d -> request.deny())
                 .show();
+    }
+
+    private void grantWebPermission(@NonNull PermissionRequest request,
+                                    @NonNull List<String> silent,
+                                    @NonNull List<String> ask) {
+        List<String> allowed = new ArrayList<>(silent);
+        allowed.addAll(ask);
+        if (allowed.isEmpty()) {
+            request.deny();
+            return;
+        }
+        List<String> needed = new ArrayList<>();
+        for (String r : ask) {
+            String perm = PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)
+                    ? Manifest.permission.CAMERA : Manifest.permission.RECORD_AUDIO;
+            if (host.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
+                    && !needed.contains(perm)) {
+                needed.add(perm);
+            }
+        }
+        // Remembered allow still needs the Android runtime permission.
+        for (String r : silent) {
+            String perm = PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)
+                    ? Manifest.permission.CAMERA
+                    : PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)
+                    ? Manifest.permission.RECORD_AUDIO : null;
+            if (perm != null
+                    && host.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
+                    && !needed.contains(perm)) {
+                needed.add(perm);
+            }
+        }
+        if (needed.isEmpty()) {
+            request.grant(allowed.toArray(new String[0]));
+        } else {
+            pendingWebPermission = request;
+            pendingWebResources = allowed.toArray(new String[0]);
+            host.requestPermissions(needed.toArray(new String[0]),
+                    REQUEST_WEB_PERMISSION);
+        }
     }
 
     /** Location request from a web page. */
     void handleGeolocationPrompt(@NonNull final String origin,
                                  @NonNull final GeolocationPermissions.Callback callback) {
         Tab active = host.getActiveTab();
-        if (active == null || active.start
+        String normalized = SitePermissions.normalizeOrigin(origin);
+        if (active == null || active.start || normalized.isEmpty()
                 || !host.extractDomain(origin).equals(host.extractDomain(active.url))) {
             callback.invoke(origin, false, false);
+            return;
+        }
+        int remembered = sitePermissions().state(normalized,
+                SitePermissions.LOCATION, active.incognito);
+        if (remembered == SitePermissions.BLOCK) {
+            callback.invoke(origin, false, false);
+            return;
+        }
+        if (remembered == SitePermissions.ALLOW) {
+            grantGeolocation(origin, callback);
             return;
         }
         if (pendingGeoCallback != null) {
@@ -180,21 +250,34 @@ final class PermissionManager {
         new AlertDialog.Builder(host)
                 .setTitle(host.hostLabel(origin))
                 .setMessage(R.string.site_location_message)
-                .setPositiveButton(R.string.allow, (d, w) -> {
-                    if (host.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                            == PackageManager.PERMISSION_GRANTED) {
-                        callback.invoke(origin, true, false);
-                    } else {
-                        pendingGeoCallback = callback;
-                        pendingGeoOrigin = origin;
-                        host.requestPermissions(
-                                new String[]{Manifest.permission.ACCESS_FINE_LOCATION},
-                                REQUEST_WEB_GEO);
-                    }
+                .setPositiveButton(R.string.allow_once, (d, w) ->
+                        grantGeolocation(origin, callback))
+                .setNeutralButton(R.string.allow_always, (d, w) -> {
+                    sitePermissions().set(normalized, SitePermissions.LOCATION,
+                            SitePermissions.ALLOW, active.incognito);
+                    grantGeolocation(origin, callback);
                 })
-                .setNegativeButton(R.string.block, (d, w) -> callback.invoke(origin, false, false))
+                .setNegativeButton(R.string.block, (d, w) -> {
+                    sitePermissions().set(normalized, SitePermissions.LOCATION,
+                            SitePermissions.BLOCK, active.incognito);
+                    callback.invoke(origin, false, false);
+                })
                 .setOnCancelListener(d -> callback.invoke(origin, false, false))
                 .show();
+    }
+
+    private void grantGeolocation(@NonNull String origin,
+                                  @NonNull GeolocationPermissions.Callback callback) {
+        if (host.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED) {
+            callback.invoke(origin, true, false);
+        } else {
+            pendingGeoCallback = callback;
+            pendingGeoOrigin = origin;
+            host.requestPermissions(
+                    new String[]{Manifest.permission.ACCESS_FINE_LOCATION},
+                    REQUEST_WEB_GEO);
+        }
     }
 
     // ------------------------------------------------------------------
