@@ -319,4 +319,16 @@
         <item name="android:windowEnterAnimation">@anim/tab_action_sheet_enter</item>
         <item name="android:windowExitAnimation">@anim/tab_action_sheet_exit</item>
     </style>
+
+    <!-- Fullscreen welcome: one rich dark art direction in both app themes. -->
+    <style name="Theme.MTBrowser.Onboarding" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">#0D1026</item>
+        <item name="android:colorBackground">#0D1026</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowIsFloating">false</item>
+    </style>
 </resources>

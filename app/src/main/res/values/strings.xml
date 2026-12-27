@@ -568,6 +568,8 @@
     <string name="onboarding_next">Next</string>
     <string name="onboarding_skip">Skip</string>
     <string name="onboarding_start">Get started</string>
+    <string name="onboarding_default_body">Open links from other apps straight in MT Browser, with ad blocking on every page.</string>
+    <string name="onboarding_blocked">Blocked</string>
     <string name="not_now">Not now</string>
     <string name="done">Done</string>
     <string name="copy_url">Copy URL</string>

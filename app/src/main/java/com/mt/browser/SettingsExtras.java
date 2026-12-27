@@ -679,48 +679,11 @@ final class SettingsExtras {
                 .show();
     }
 
-    // ---- onboarding (includes default-browser step) ----
+    // ---- onboarding (fullscreen welcome, includes default-browser step) ----
     void showOnboarding(boolean firstRun) {
-        String[][] pages = {
-                {host.getString(R.string.onboarding_welcome_title),
-                        host.getString(R.string.onboarding_welcome_body)},
-                {host.getString(R.string.default_browser),
-                        host.getString(R.string.default_browser_not)},
-                {host.getString(R.string.onboarding_video_title),
-                        host.getString(R.string.onboarding_video_body)},
-                {host.getString(R.string.onboarding_block_title),
-                        host.getString(R.string.onboarding_block_body)},
-        };
-        showOnboardingPage(pages, 0, firstRun);
-    }
-
-    private void showOnboardingPage(String[][] pages, int index, boolean firstRun) {
-        boolean last = index == pages.length - 1;
-        StringBuilder dots = new StringBuilder();
-        for (int i = 0; i < pages.length; i++) {
-            dots.append(i == index ? "● " : "○ ");
-        }
-        AlertDialog.Builder builder = new AlertDialog.Builder(host)
-                .setTitle(pages[index][0])
-                .setMessage(pages[index][1] + "\n\n" + dots)
-                .setCancelable(false)
-                .setPositiveButton(last ? R.string.onboarding_start
-                        : R.string.onboarding_next, (d, w) -> {
-                    if (last) {
-                        settings.setOnboardingShown();
-                    } else {
-                        showOnboardingPage(pages, index + 1, firstRun);
-                    }
-                })
-                .setNegativeButton(R.string.onboarding_skip,
-                        (d, w) -> settings.setOnboardingShown());
-        if (index == 1 && !isDefaultBrowser()) {
-            builder.setNeutralButton(R.string.default_browser_set, (d, w) -> {
-                requestDefaultBrowser();
-                showOnboardingPage(pages, index + 1, firstRun);
-            });
-        }
-        builder.show();
+        Intent intent = new Intent(host, OnboardingActivity.class);
+        intent.putExtra(OnboardingActivity.EXTRA_FIRST_RUN, firstRun);
+        host.startActivity(intent);
     }
 
     // ---- form helpers ----

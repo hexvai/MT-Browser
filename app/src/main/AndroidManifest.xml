@@ -98,6 +98,12 @@
             android:theme="@style/Theme.MTBrowser" />
 
         <activity
+            android:name=".OnboardingActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+            android:exported="false"
+            android:theme="@style/Theme.MTBrowser.Onboarding" />
+
+        <activity
             android:name=".ReaderActivity"
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
             android:exported="false"
