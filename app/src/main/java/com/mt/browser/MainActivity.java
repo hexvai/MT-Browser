@@ -374,7 +374,8 @@ public class MainActivity extends AppCompatActivity {
         applyToolbarPosition();
         applyHomeCustomize();
         if (!browserSettings.onboardingShown()) {
-            boolean hasSession = !new TabSessionStore(this).session().isEmpty();
+            boolean hasSession = !new TabSessionStore(this).session().isEmpty()
+                    || browserSettings.hasExistingSettings();
             if (hasSession) {
                 // Existing user upgrading: no onboarding nag.
                 browserSettings.setOnboardingShown();

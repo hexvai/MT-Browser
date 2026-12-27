@@ -163,6 +163,14 @@ final class BrowserSettings {
     void setUserScriptsWarned(){ if(prefs()!=null) prefs().edit().putBoolean("user_scripts_warned",true).apply(); }
 
     boolean onboardingShown() { return prefs()!=null && prefs().getBoolean("onboarding_shown",false); }
+    /** True when settings from a previous install exist (upgrading user). */
+    boolean hasExistingSettings() {
+        if (prefs() == null) return false;
+        for (String key : prefs().getAll().keySet()) {
+            if (!"onboarding_shown".equals(key)) return true;
+        }
+        return false;
+    }
     void setOnboardingShown(){ if(prefs()!=null) prefs().edit().putBoolean("onboarding_shown",true).apply(); }
 
     /** Custom search engines JSON: [{name,keyword,template}] */

@@ -59,8 +59,27 @@ final class TabManager {
     private RecyclerView tabOverviewGrid;
     private TextView tabOverviewCount;
     private Snackbar undoSnackbar;
-    private final TabSessionStore sessionStore;
-    private final List<TabSession.Group> groups;
+    // Lazily created on first use: TabManager is built during MainActivity field
+    // initialization, before the activity is attached to a base Context, so
+    // opening SharedPreferences in the constructor crashes on launch
+    // (getApplicationContext() is null until attach). Same pattern as
+    // BrowserSettings.prefs() and PermissionManager.sitePermissions().
+    private TabSessionStore sessionStore;
+    private List<TabSession.Group> groups;
+
+    private TabSessionStore sessionStore() {
+        if (sessionStore == null) {
+            sessionStore = new TabSessionStore(host);
+        }
+        return sessionStore;
+    }
+
+    private List<TabSession.Group> groups() {
+        if (groups == null) {
+            groups = sessionStore().groups();
+        }
+        return groups;
+    }
     private final android.os.Handler sessionHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable sessionSaveRunnable = this::saveSessionNow;
@@ -79,9 +98,8 @@ final class TabManager {
     }
 
     TabManager(@NonNull MainActivity host) {
+        // Only store the host here: see sessionStore()/groups() lazy-init note.
         this.host = host;
-        this.sessionStore = new TabSessionStore(host);
-        this.groups = sessionStore.groups();
     }
 
     /** Tabs shown in the grid: collapsed-group tabs are hidden. */
@@ -92,7 +110,7 @@ final class TabManager {
             groupIds.add(tab.incognito ? null : tab.groupId);
         }
         List<Tab> visible = new ArrayList<>();
-        for (int index : TabSession.visibleIndices(groupIds, groups)) {
+        for (int index : TabSession.visibleIndices(groupIds, groups())) {
             visible.add(host.tabs.get(index));
         }
         return visible;
@@ -103,7 +121,7 @@ final class TabManager {
         if (id == null) {
             return null;
         }
-        for (TabSession.Group group : groups) {
+        for (TabSession.Group group : groups()) {
             if (id.equals(group.id)) {
                 return group;
             }
@@ -136,18 +154,18 @@ final class TabManager {
             entry.groupId = tab.groupId;
             entries.add(entry);
         }
-        sessionStore.saveSession(entries, active);
-        sessionStore.saveGroups(groups);
+        sessionStore().saveSession(entries, active);
+        sessionStore().saveGroups(groups());
     }
 
     /** Cold-start restore when no instance-state bundle exists. */
     boolean restoreSession() {
-        List<TabSession.Entry> entries = sessionStore.session();
+        List<TabSession.Entry> entries = sessionStore().session();
         if (entries.isEmpty()) {
             return false;
         }
         int count = Math.min(entries.size(), MainActivity.MAX_TABS);
-        int active = Math.max(0, Math.min(sessionStore.activeIndex(), count - 1));
+        int active = Math.max(0, Math.min(sessionStore().activeIndex(), count - 1));
         for (int i = 0; i < count; i++) {
             TabSession.Entry entry = entries.get(i);
             WebView wv = host.webViewFactory.createWebView(false);
@@ -186,9 +204,9 @@ final class TabManager {
         if (tab.incognito || tab.start) {
             return;
         }
-        List<TabSession.Closed> closed = sessionStore.recentlyClosed();
+        List<TabSession.Closed> closed = sessionStore().recentlyClosed();
         TabSession.addClosed(closed, tab.url, tab.title, System.currentTimeMillis());
-        sessionStore.saveRecentlyClosed(closed);
+        sessionStore().saveRecentlyClosed(closed);
     }
 
 
@@ -981,9 +999,9 @@ final class TabManager {
             return;
         }
         row.removeAllViews();
-        row.setVisibility(groups.isEmpty() ? View.GONE : View.VISIBLE);
+        row.setVisibility(groups().isEmpty() ? View.GONE : View.VISIBLE);
         float density = host.getResources().getDisplayMetrics().density;
-        for (TabSession.Group group : groups) {
+        for (TabSession.Group group : groups()) {
             int count = 0;
             for (Tab tab : host.tabs) {
                 if (!tab.incognito && group.id.equals(tab.groupId)) {
@@ -1031,8 +1049,8 @@ final class TabManager {
                     }
                     TabSession.Group group = new TabSession.Group(
                             "g" + System.currentTimeMillis(), name,
-                            TabSession.nextColor(groups), false);
-                    groups.add(group);
+                            TabSession.nextColor(groups()), false);
+                    groups().add(group);
                     if (assign != null && !assign.incognito) {
                         assign.groupId = group.id;
                     }
@@ -1044,17 +1062,17 @@ final class TabManager {
 
     void chooseGroupForTab(@NonNull Tab tab) {
         List<String> labels = new ArrayList<>();
-        for (TabSession.Group group : groups) {
+        for (TabSession.Group group : groups()) {
             labels.add(group.name);
         }
         labels.add(host.getString(R.string.tab_group_new));
         new AlertDialog.Builder(host)
                 .setTitle(R.string.tab_group_add)
                 .setItems(labels.toArray(new CharSequence[0]), (d, which) -> {
-                    if (which == groups.size()) {
+                    if (which == groups().size()) {
                         promptNewGroup(tab);
                     } else {
-                        tab.groupId = groups.get(which).id;
+                        tab.groupId = groups().get(which).id;
                         refreshTabOverview();
                     }
                 })
@@ -1108,7 +1126,7 @@ final class TabManager {
                                             tab.groupId = null;
                                         }
                                     }
-                                    groups.remove(group);
+                                    groups().remove(group);
                                     refreshTabOverview();
                                 })
                                 .setNegativeButton(R.string.cancel, null)
@@ -1167,7 +1185,7 @@ final class TabManager {
     }
 
     void showRecentlyClosed() {
-        List<TabSession.Closed> closed = sessionStore.recentlyClosed();
+        List<TabSession.Closed> closed = sessionStore().recentlyClosed();
         if (closed.isEmpty()) {
             Toast.makeText(host, R.string.tab_recently_closed_empty, Toast.LENGTH_SHORT).show();
             return;
@@ -1182,7 +1200,7 @@ final class TabManager {
                 .setTitle(R.string.tab_recently_closed)
                 .setItems(labels, (d, which) -> {
                     if (which == closed.size()) {
-                        sessionStore.clearRecentlyClosed();
+                        sessionStore().clearRecentlyClosed();
                         return;
                     }
                     if (tabSwitcherDialog != null) {
