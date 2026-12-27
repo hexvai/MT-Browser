@@ -399,6 +399,11 @@
     <string name="playback_stop">Stop</string>
     <string name="media_choose_quality">Choose quality</string>
     <string name="media_versions">%1$d versions</string>
+    <string name="media_others">Others (%1$d)</string>
+    <string name="media_playing">Playing</string>
+    <string name="media_expired">Expired</string>
+    <string name="media_audio">Audio</string>
+    <string name="media_iframe_count">%1$d I-frame</string>
     <!-- Download manager: pause all / sort / search / Wi-Fi only -->
     <string name="download_pause_all">Pause all</string>
     <string name="download_resume_all">Resume all</string>

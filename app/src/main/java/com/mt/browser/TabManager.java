@@ -51,6 +51,12 @@ final class TabManager {
     private static final int MENU_TAB_CLOSE_ALL = 1;
     private static final int TAB_PREVIEW_WIDTH_PX = 280;
     private static final int TAB_PREVIEW_MAX_HEIGHT_PX = 500;
+    /**
+     * Live normal-tab WebViews kept in RAM (active + most recent). Older tabs
+     * hibernate: state saved, WebView destroyed, restored on select. Private
+     * tabs are exempt — hibernating would lose their isolated profile session.
+     */
+    static final int MAX_LIVE_TABS = 5;
 
     private final MainActivity host;
     private AppCompatDialog tabSwitcherDialog;
@@ -195,8 +201,12 @@ final class TabManager {
                 }
             }
         }
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < host.tabs.size(); i++) {
+            host.tabs.get(i).lastUsedAt = now - Math.abs(i - active) * 1000L;
+        }
         rebuildTabStrip();
-        selectTab(active);
+        selectTab(active); // also enforces the live-tab limit
         return true;
     }
 
@@ -333,9 +343,11 @@ final class TabManager {
 
         if (foreground || host.activeTabIndex < 0) {
             selectTab(host.tabs.indexOf(tab));
+        } else {
+            enforceLiveTabLimit(MAX_LIVE_TABS);
         }
-        if (load && url != null) {
-            wv.loadUrl(url);
+        if (load && url != null && tab.webView != null) {
+            tab.webView.loadUrl(url);
         }
         return tab;
     }
@@ -344,15 +356,17 @@ final class TabManager {
         if (index < 0 || index >= host.tabs.size()) {
             return;
         }
-        Tab previous = host.getActiveTab();
         Tab next = host.tabs.get(index);
-        if (previous != null && previous != next && host.tabs.contains(previous)) {
-            // Keep a screenshot of the page we are leaving for the tab overview.
-            captureTabPreview(previous);
-        }
+        // No screenshot work on the switch path: previews are captured after
+        // page load (schedulePreviewCapture) instead of synchronously here.
+        wakeTab(next);
+        next.lastUsedAt = System.currentTimeMillis();
         host.activeTabIndex = index;
         for (int i = 0; i < host.tabs.size(); i++) {
             WebView wv = host.tabs.get(i).webView;
+            if (wv == null) {
+                continue; // hibernated
+            }
             wv.setVisibility(i == index ? View.VISIBLE : View.GONE);
             if (i == index) {
                 wv.onResume();
@@ -386,6 +400,141 @@ final class TabManager {
         host.updateIncognitoChip();
         host.browserController.applyStartScreen(tab);
         host.browserController.updateShieldIcon();
+        enforceLiveTabLimit(MAX_LIVE_TABS);
+    }
+
+    // ------------------------------------------------------------------
+    // Tab hibernation (RAM): keep the most recent few WebViews alive
+    // ------------------------------------------------------------------
+
+    /**
+     * Hibernates least-recently-used normal tabs until at most {@code keepLive}
+     * normal WebViews (including the active one) remain alive. Private tabs
+     * are exempt and do not count against the budget.
+     */
+    void enforceLiveTabLimit(int keepLive) {
+        Tab active = host.getActiveTab();
+        int budget = keepLive - (active != null && !active.incognito
+                && active.webView != null ? 1 : 0);
+        List<Long> lastUsed = new ArrayList<>();
+        List<Boolean> eligible = new ArrayList<>();
+        for (Tab tab : host.tabs) {
+            lastUsed.add(tab.lastUsedAt);
+            eligible.add(!tab.incognito && tab != active && tab.webView != null);
+        }
+        for (int victim : TabLru.chooseVictims(lastUsed, eligible, Math.max(0, budget))) {
+            hibernateTab(host.tabs.get(victim));
+        }
+    }
+
+    /** Saves state and destroys the tab's WebView. Tab data/preview survive. */
+    void hibernateTab(@NonNull Tab tab) {
+        WebView wv = tab.webView;
+        if (wv == null || tab.incognito || tab == host.getActiveTab()) {
+            return;
+        }
+        if (!tab.start && tab.pendingUrl == null) {
+            try {
+                Bundle state = new Bundle();
+                wv.saveState(state);
+                tab.savedWebState = state;
+            } catch (Throwable ignored) {
+                tab.savedWebState = null; // fall back to URL reload on wake
+            }
+        }
+        host.webViewFactory.removeScriptlets(tab);
+        tab.webView = null;
+        tab.hibernated = true;
+        tab.cosmeticInjected = false;
+        // Sniffer (captured media/keys) is kept; its bridge rebinds on wake.
+        try {
+            host.webContainer.removeView(wv);
+            wv.stopLoading();
+            wv.setWebChromeClient(null);
+            wv.setWebViewClient(null);
+            wv.removeJavascriptInterface(MediaBridge.NAME);
+            wv.destroy();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Recreates a hibernated tab's WebView and restores its page. */
+    void wakeTab(@NonNull Tab tab) {
+        if (tab.webView != null) {
+            tab.hibernated = false;
+            return;
+        }
+        WebView wv = host.webViewFactory.createWebView(tab.incognito);
+        tab.webView = wv;
+        tab.hibernated = false;
+        tab.incognitoProfile = tab.incognito
+                && IncognitoProfile.profileOf(wv) != null;
+        if (tab.sniffer != null) {
+            Object bridge = wv.getTag();
+            if (bridge instanceof MediaBridge) {
+                ((MediaBridge) bridge).setSniffer(tab.sniffer);
+            }
+        } else {
+            tab.sniffer = host.createSniffer(tab);
+        }
+        host.webViewFactory.installScriptlets(tab);
+        host.webContainer.addView(wv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        wv.setVisibility(View.GONE);
+        if (tab.desktopSite) {
+            tab.mobileUserAgent = wv.getSettings().getUserAgentString();
+            wv.getSettings().setUserAgentString(MainActivity.DESKTOP_USER_AGENT);
+        }
+        if (tab.start) {
+            return;
+        }
+        boolean restored = false;
+        if (tab.savedWebState != null) {
+            try {
+                restored = wv.restoreState(tab.savedWebState) != null;
+            } catch (Throwable ignored) {
+                restored = false;
+            }
+            tab.savedWebState = null;
+        }
+        if (!restored) {
+            String toLoad = tab.pendingUrl != null && !tab.pendingUrl.isEmpty()
+                    ? tab.pendingUrl : tab.url;
+            tab.pendingUrl = null;
+            if (toLoad != null && !toLoad.isEmpty()) {
+                wv.loadUrl(toLoad);
+            }
+        } else {
+            tab.pendingUrl = null;
+        }
+    }
+
+    /**
+     * System memory pressure: keep only the active tab (plus one recent tab on
+     * milder levels), drop hibernated previews, and shed WebView cache.
+     */
+    void onTrimMemory(int level) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+            enforceLiveTabLimit(1);
+        } else if (level
+                >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            enforceLiveTabLimit(2);
+        } else {
+            return;
+        }
+        for (Tab tab : host.tabs) {
+            if (tab.hibernated) {
+                tab.preview = null;
+            }
+        }
+        Tab active = host.getActiveTab();
+        if (active != null && active.webView != null) {
+            try {
+                active.webView.clearCache(false);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /** True when {@code tab} is a popup whose opener tab is still open. */
@@ -453,6 +602,8 @@ final class TabManager {
         }
         tab.preview = null;
         tab.previewUnavailable = false;
+        tab.hibernated = false;
+        tab.savedWebState = null;
         WebView wv = tab.webView;
         tab.webView = null;
         if (wv == null) {
@@ -497,7 +648,125 @@ final class TabManager {
         return false;
     }
 
-    /** Grabs a small software-rendered screenshot of the tab's current viewport. */
+    /**
+     * Schedules an off-critical-path preview capture for the active tab:
+     * PixelCopy (Android 8+) copies asynchronously from the window, so tab
+     * switching and page load never wait on a synchronous WebView draw.
+     * Throttled per tab; stale results (tab switched / page changed) drop.
+     */
+    void schedulePreviewCapture(@Nullable Tab tab) {
+        if (tab == null || tab.start || tab.previewUnavailable || tab.webView == null
+                || tab.pendingUrl != null || tab != host.getActiveTab()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - tab.lastPreviewAt < 1500L) {
+            return;
+        }
+        tab.lastPreviewAt = now;
+        final Tab target = tab;
+        final String urlAtSchedule = tab.url;
+        sessionHandler.postDelayed(() -> {
+            if (target != host.getActiveTab() || target.webView == null
+                    || target.start || !java.util.Objects.equals(urlAtSchedule, target.url)) {
+                return;
+            }
+            capturePreviewAsync(target);
+        }, 500L);
+    }
+
+    private void capturePreviewAsync(@NonNull Tab tab) {
+        WebView wv = tab.webView;
+        if (wv == null || wv.getWidth() <= 0 || wv.getHeight() <= 0
+                || host.getWindow() == null) {
+            return;
+        }
+        if (android.os.Build.VERSION.SDK_INT < 26) {
+            // Pre-PixelCopy: draw once, posted idle — never during a switch.
+            wv.post(() -> {
+                if (tab == host.getActiveTab()) {
+                    captureTabPreview(tab);
+                    refreshTabCard(tab);
+                }
+            });
+            return;
+        }
+        final String urlAtCapture = tab.url;
+        int[] location = new int[2];
+        wv.getLocationInWindow(location);
+        android.graphics.Rect rect = new android.graphics.Rect(
+                location[0], location[1],
+                location[0] + wv.getWidth(), location[1] + wv.getHeight());
+        Bitmap full;
+        try {
+            full = Bitmap.createBitmap(wv.getWidth(), wv.getHeight(),
+                    Bitmap.Config.ARGB_8888);
+        } catch (Throwable t) {
+            return;
+        }
+        try {
+            android.view.PixelCopy.request(host.getWindow(), rect, full, result -> {
+                if (result != android.view.PixelCopy.SUCCESS
+                        || tab.webView == null
+                        || !java.util.Objects.equals(urlAtCapture, tab.url)) {
+                    full.recycle();
+                    return;
+                }
+                Bitmap scaled = scalePreview(full);
+                full.recycle();
+                if (scaled != null) {
+                    tab.preview = scaled;
+                    refreshTabCard(tab);
+                }
+            }, sessionHandler);
+        } catch (Throwable t) {
+            full.recycle();
+        }
+    }
+
+    /** Downscales a viewport bitmap to preview size; null when it looks blank. */
+    @Nullable
+    private Bitmap scalePreview(@NonNull Bitmap full) {
+        int width = full.getWidth();
+        int height = full.getHeight();
+        if (width <= 0 || height <= 0) {
+            return null;
+        }
+        int outWidth = TAB_PREVIEW_WIDTH_PX;
+        int outHeight = Math.max(1, Math.round(outWidth * (height / (float) width)));
+        if (outHeight > TAB_PREVIEW_MAX_HEIGHT_PX) {
+            outHeight = TAB_PREVIEW_MAX_HEIGHT_PX;
+            outWidth = Math.max(1, Math.round(outHeight * (width / (float) height)));
+        }
+        try {
+            Bitmap scaled = Bitmap.createScaledBitmap(full, outWidth, outHeight, true);
+            // Blank check: a uniform frame means capture raced a blank page.
+            int first = scaled.getPixel(outWidth / 2, outHeight / 2);
+            boolean varied = false;
+            int stepX = Math.max(1, outWidth / 8);
+            int stepY = Math.max(1, outHeight / 12);
+            for (int y = 2; y < outHeight && !varied; y += stepY) {
+                for (int x = 2; x < outWidth; x += stepX) {
+                    if (scaled.getPixel(x, y) != first) {
+                        varied = true;
+                        break;
+                    }
+                }
+            }
+            if (!varied) {
+                scaled.recycle();
+                return null;
+            }
+            return scaled;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * Software-draw fallback preview. Only called posted/idle or from the
+     * overview grid — never synchronously during selectTab.
+     */
     void captureTabPreview(@Nullable Tab tab) {
         if (tab == null || tab.start || tab.previewUnavailable) {
             return;
@@ -645,8 +914,8 @@ final class TabManager {
             return;
         }
 
-        // Refresh the screenshot of the page currently on screen before covering it.
-        captureTabPreview(host.getActiveTab());
+        // Refresh the active preview asynchronously; never block opening.
+        schedulePreviewCapture(host.getActiveTab());
 
         final AppCompatDialog dialog = new AppCompatDialog(
                 host, R.style.Theme_MTBrowser_TabSwitcher);
@@ -1601,7 +1870,7 @@ final class TabManager {
         outState.putInt("activeTab", Math.max(0, savable.indexOf(active)));
         for (int i = 0; i < savable.size(); i++) {
             Tab tab = savable.get(i);
-            if (tab == active && !tab.start) {
+            if (tab == active && !tab.start && tab.webView != null) {
                 Bundle webState = new Bundle();
                 tab.webView.saveState(webState);
                 outState.putBundle("tabState" + i, webState);
@@ -1660,8 +1929,12 @@ final class TabManager {
                 }
             }
         }
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < host.tabs.size(); i++) {
+            host.tabs.get(i).lastUsedAt = now - Math.abs(i - active) * 1000L;
+        }
         rebuildTabStrip();
-        selectTab(active);
+        selectTab(active); // also enforces the live-tab limit
         return true;
     }
 

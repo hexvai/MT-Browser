@@ -1650,6 +1650,20 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // Hibernate background tabs under memory pressure (low-RAM phones).
+        tabManager.onTrimMemory(level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        tabManager.onTrimMemory(
+                android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
+    }
+
+    @Override
     protected void onPause() {
         for (Tab tab : tabs) {
             if (tab.webView != null) {

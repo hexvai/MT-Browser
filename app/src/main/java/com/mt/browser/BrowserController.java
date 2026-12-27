@@ -574,9 +574,11 @@ final class BrowserController {
         if (show) {
             host.setBottomNavActive(R.id.navHome);
             host.startScreen.bringToFront();
-            tab.webView.setVisibility(View.GONE);
+            if (tab.webView != null) {
+                tab.webView.setVisibility(View.GONE);
+            }
             host.tabManager.rebuildTabStrip();
-        } else {
+        } else if (tab.webView != null) {
             tab.webView.setVisibility(View.VISIBLE);
         }
     }

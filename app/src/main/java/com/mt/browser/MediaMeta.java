@@ -26,15 +26,23 @@ public final class MediaMeta {
     public final int variantCount;
     /** Bits per second, 0 when unknown. */
     public final long bitrateBps;
+    /** Duration in seconds, 0 when unknown. */
+    public final double durationSec;
 
     public MediaMeta(String format, String quality, long sizeBytes, boolean sizeEstimated,
                      int variantCount, long bitrateBps) {
+        this(format, quality, sizeBytes, sizeEstimated, variantCount, bitrateBps, 0);
+    }
+
+    public MediaMeta(String format, String quality, long sizeBytes, boolean sizeEstimated,
+                     int variantCount, long bitrateBps, double durationSec) {
         this.format = (format == null || format.trim().isEmpty()) ? "Media" : format.trim();
         this.quality = (quality == null || quality.trim().isEmpty()) ? null : quality.trim();
         this.sizeBytes = sizeBytes > 0 ? sizeBytes : -1;
         this.sizeEstimated = this.sizeBytes > 0 && sizeEstimated;
         this.variantCount = Math.max(0, variantCount);
         this.bitrateBps = Math.max(0, bitrateBps);
+        this.durationSec = durationSec > 0 ? durationSec : 0;
     }
 
     // ------------------------------------------------------------------ URL
@@ -274,7 +282,8 @@ public final class MediaMeta {
             size = Math.round(durationSec * bitrate / 8.0);
             estimated = size > 0;
         }
-        return new MediaMeta("HLS", quality, size, estimated, variants, bitrate);
+        return new MediaMeta("HLS", quality, size, estimated, variants, bitrate,
+                durationSec);
     }
 
     // ----------------------------------------------------------------- DASH
@@ -349,7 +358,8 @@ public final class MediaMeta {
             size = Math.round(durationSec * bitrate / 8.0);
             estimated = size > 0;
         }
-        return new MediaMeta("DASH", quality, size, estimated, variants, bitrate);
+        return new MediaMeta("DASH", quality, size, estimated, variants, bitrate,
+                durationSec);
     }
 
     private static double dashDurationSec(String mpdText) {
@@ -386,7 +396,14 @@ public final class MediaMeta {
 
     /** Copy with the given size; non-positive size clears it back to unknown. */
     public MediaMeta withSize(long sizeBytes, boolean estimated) {
-        return new MediaMeta(format, quality, sizeBytes, estimated, variantCount, bitrateBps);
+        return new MediaMeta(format, quality, sizeBytes, estimated, variantCount,
+                bitrateBps, durationSec);
+    }
+
+    /** Copy with the given duration; non-positive clears it back to unknown. */
+    public MediaMeta withDuration(double durationSec) {
+        return new MediaMeta(format, quality, sizeBytes, sizeEstimated, variantCount,
+                bitrateBps, durationSec);
     }
 
     /**
@@ -403,8 +420,9 @@ public final class MediaMeta {
         boolean mergedEstimated = other.sizeBytes > 0 ? other.sizeEstimated : sizeEstimated;
         int mergedVariants = other.variantCount > 0 ? other.variantCount : variantCount;
         long mergedBitrate = other.bitrateBps > 0 ? other.bitrateBps : bitrateBps;
+        double mergedDuration = other.durationSec > 0 ? other.durationSec : durationSec;
         return new MediaMeta(mergedFormat, mergedQuality, mergedSize, mergedEstimated,
-                mergedVariants, mergedBitrate);
+                mergedVariants, mergedBitrate, mergedDuration);
     }
 
     private static int formatSpecificity(String format) {
@@ -433,6 +451,17 @@ public final class MediaMeta {
             sb.append(formatSize(sizeBytes));
         }
         return sb.toString();
+    }
+
+    /** "12:34" / "1:02:03"; empty when unknown. */
+    public static String formatDuration(double durationSec) {
+        if (durationSec <= 0) return "";
+        long total = Math.round(durationSec);
+        long h = total / 3600;
+        long m = (total % 3600) / 60;
+        long sec = total % 60;
+        if (h > 0) return String.format(Locale.US, "%d:%02d:%02d", h, m, sec);
+        return String.format(Locale.US, "%d:%02d", m, sec);
     }
 
     static String formatBitrate(long bps) {

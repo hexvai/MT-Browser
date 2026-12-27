@@ -10,7 +10,6 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import java.io.InputStream;
-import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -24,12 +23,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 /**
@@ -194,7 +193,66 @@ public final class MediaSniffer {
     private final Set<String> metaProbed = new HashSet<>();
     /** Variant canonical key -> master canonical key, learned from HLS masters. */
     private final Map<String, String> masterOf = new HashMap<>();
-    private final ThreadPoolExecutor probeExecutor;
+    /** Canonical key -> HLS content fingerprint. Guarded by {@link #metaCache}. */
+    private final Map<String, String> fingerprints = new HashMap<>();
+    /** Master canonical key -> parsed quality variants. Guarded by {@link #metaCache}. */
+    private final Map<String, List<HlsPlaylist.Variant>> masterVariants = new HashMap<>();
+    /** Master canonical key -> audio/I-frame renditions. Guarded by {@link #metaCache}. */
+    private final Map<String, List<HlsPlaylist.Rendition>> masterRenditions = new HashMap<>();
+    /** Canonical key -> definitive HTTP status (403/404/410). Guarded by {@link #metaCache}. */
+    private final Map<String, Integer> expired = new HashMap<>();
+    /** Canonical key -> last manifest/file request time. Guarded by itself. */
+    private final Map<String, Long> lastActivityAt = new HashMap<>();
+    /** Canonical key of the video the page reported as playing, "" when none. */
+    private volatile String playingCanon = "";
+    private volatile long playingAt = 0;
+
+    /**
+     * Shared probe pools for every tab's sniffer, split in two so metadata
+     * work can never block content detection and vice versa:
+     * <ul>
+     *   <li>Content probes (extension-less URL detection): core 3 / max 4.
+     *       With core 1 and a 64-deep queue the second thread never started
+     *       until the queue filled, so one slow server blocked every probe.</li>
+     *   <li>Metadata probes (manifest parse, size HEAD): core 2 / max 3.</li>
+     * </ul>
+     * Shared (not per-tab) so 20 tabs do not mean 20 pools; each pool has its
+     * own {@link ProbeGate} capping concurrency per host, and core threads
+     * time out after 15s idle so an idle browser holds no probe threads.
+     */
+    private static final ThreadPoolExecutor CONTENT_EXECUTOR =
+            createProbeExecutor("mt-sniff-content-", 3, 4);
+    private static final ProbeGate CONTENT_GATE = new ProbeGate(CONTENT_EXECUTOR);
+    private static final ThreadPoolExecutor META_EXECUTOR =
+            createProbeExecutor("mt-meta-probe-", 2, 3);
+    private static final ProbeGate META_GATE = new ProbeGate(META_EXECUTOR);
+
+    private static ThreadPoolExecutor createProbeExecutor(String namePrefix,
+                                                          int core, int max) {
+        AtomicInteger seq = new AtomicInteger();
+        ThreadFactory factory = r -> {
+            Thread t = new Thread(r, namePrefix + seq.incrementAndGet());
+            t.setDaemon(true);
+            // Probes must never compete with UI/render threads on low-end phones.
+            t.setPriority(Thread.NORM_PRIORITY - 1);
+            return t;
+        };
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(core, max, 15L,
+                TimeUnit.SECONDS, new ArrayBlockingQueue<>(32), factory,
+                new ThreadPoolExecutor.DiscardPolicy());
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
+    /** Host key for the per-host probe cap; empty when unparseable. */
+    private static String probeHost(@NonNull String url) {
+        try {
+            String host = Uri.parse(url).getHost();
+            return host == null ? "" : host;
+        } catch (Exception e) {
+            return "";
+        }
+    }
 
     public MediaSniffer(@Nullable Listener listener) {
         this(listener, null);
@@ -204,15 +262,6 @@ public final class MediaSniffer {
                         @Nullable CookieProvider cookieProvider) {
         this.listener = listener;
         this.cookieProvider = cookieProvider;
-        probeExecutor = new ThreadPoolExecutor(1, 2, 10L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<Runnable>(64),
-                r -> {
-                    Thread t = new Thread(r, "mt-sniff-probe");
-                    t.setDaemon(true);
-                    return t;
-                },
-                new ThreadPoolExecutor.DiscardPolicy());
-        probeExecutor.allowCoreThreadTimeOut(true);
     }
 
     // ---------------------------------------------------------------------------------
@@ -265,7 +314,8 @@ public final class MediaSniffer {
     public void release() {
         enabled = false;
         generation.incrementAndGet();
-        probeExecutor.shutdownNow();
+        // Probe pool is process-shared: pending work self-discards through the
+        // generation/enabled checks instead of shutting the pool down.
         synchronized (items) {
             items.clear();
             latestUrl.clear();
@@ -280,7 +330,16 @@ public final class MediaSniffer {
             metaCache.clear();
             metaProbed.clear();
             masterOf.clear();
+            fingerprints.clear();
+            masterVariants.clear();
+            masterRenditions.clear();
+            expired.clear();
         }
+        synchronized (lastActivityAt) {
+            lastActivityAt.clear();
+        }
+        playingCanon = "";
+        playingAt = 0;
         currentMpd = "";
         currentPageUrl = "";
         pendingRawKey = "";
@@ -299,13 +358,164 @@ public final class MediaSniffer {
 
     /** Number of distinct videos, grouping quality versions of the same capture. */
     public int groupedSize() {
-        Set<String> keys = new HashSet<>();
-        synchronized (items) {
-            for (MediaItem item : items.values()) {
-                keys.add(groupKeyFor(item));
+        return groupedItems().size();
+    }
+
+    /**
+     * Items grouped into videos by union-find over every relation key an item
+     * carries: path grouping key, master/variant relationship, HLS content
+     * fingerprint (duration + segment names, sees through path tokens and
+     * CDN hosts) and MP4 size+filename key. Any one match joins a group; no
+     * single key can split what another joined. Newest items first, as
+     * {@link #getItems()}.
+     */
+    @NonNull
+    public List<List<MediaItem>> groupedItems() {
+        List<MediaItem> list = getItems();
+        List<Set<String>> keysPerItem = new ArrayList<>(list.size());
+        synchronized (metaCache) {
+            for (MediaItem item : list) {
+                String canon = canonicalKey(item.url);
+                Set<String> keys = new HashSet<>();
+                keys.add(MediaGrouper.groupKey(item.url, item.type, item.title));
+                // Every item carries its own master key; a variant additionally
+                // carries its master's, which is what joins them.
+                keys.add("master:" + canon);
+                String master = masterOf.get(canon);
+                if (master != null) {
+                    keys.add("master:" + master);
+                }
+                String fingerprint = fingerprints.get(canon);
+                if (fingerprint != null) {
+                    keys.add(fingerprint);
+                }
+                if (MediaItem.TYPE_MP4.equals(item.type)) {
+                    MediaMeta meta = metaCache.get(canon);
+                    if (meta != null) {
+                        String mp4Key = MediaDedupe.mp4MergeKey(
+                                item.url, meta.sizeBytes, meta.durationSec);
+                        if (mp4Key != null) {
+                            keys.add(mp4Key);
+                        }
+                    }
+                }
+                keysPerItem.add(keys);
             }
         }
-        return keys.size();
+        List<List<MediaItem>> groups = new ArrayList<>();
+        for (List<Integer> indices : MediaDedupe.unionGroups(keysPerItem)) {
+            List<MediaItem> group = new ArrayList<>(indices.size());
+            for (int index : indices) {
+                group.add(list.get(index));
+            }
+            groups.add(group);
+        }
+        return groups;
+    }
+
+    /** True when a probe got a definitive 403/404/410 for this item. */
+    public boolean isExpired(@NonNull MediaItem item) {
+        synchronized (metaCache) {
+            return expired.containsKey(canonicalKey(item.url));
+        }
+    }
+
+    /** True when this item is a parsed HLS master (or looks like one). */
+    public boolean isMaster(@NonNull MediaItem item) {
+        synchronized (metaCache) {
+            List<HlsPlaylist.Variant> variants =
+                    masterVariants.get(canonicalKey(item.url));
+            if (variants != null && variants.size() > 1) {
+                return true;
+            }
+        }
+        return cachedMeta(item).variantCount > 1;
+    }
+
+    /** Audio/I-frame renditions of the master this item belongs to. */
+    @NonNull
+    public List<HlsPlaylist.Rendition> renditionsFor(@NonNull MediaItem item) {
+        synchronized (metaCache) {
+            String canon = canonicalKey(item.url);
+            List<HlsPlaylist.Rendition> own = masterRenditions.get(canon);
+            if (own != null) {
+                return new ArrayList<>(own);
+            }
+            String master = masterOf.get(canon);
+            List<HlsPlaylist.Rendition> fromMaster =
+                    master == null ? null : masterRenditions.get(master);
+            return fromMaster == null ? Collections.<HlsPlaylist.Rendition>emptyList()
+                    : new ArrayList<>(fromMaster);
+        }
+    }
+
+    /**
+     * Quality variants parsed from this item's master playlist, as playable
+     * items carrying the master's headers. Empty until the master is parsed
+     * (which now happens eagerly on detection) or for non-masters. The sheet
+     * merges these into the version chooser; Play still defaults to the
+     * master itself so the player can adapt.
+     */
+    @NonNull
+    public List<MediaItem> masterVariantItems(@NonNull MediaItem item) {
+        List<HlsPlaylist.Variant> variants;
+        synchronized (metaCache) {
+            variants = masterVariants.get(canonicalKey(item.url));
+            if (variants == null) {
+                String master = masterOf.get(canonicalKey(item.url));
+                variants = master == null ? null : masterVariants.get(master);
+            }
+            if (variants == null || variants.isEmpty()) {
+                return Collections.emptyList();
+            }
+            variants = new ArrayList<>(variants);
+        }
+        List<MediaItem> out = new ArrayList<>(variants.size());
+        for (HlsPlaylist.Variant variant : variants) {
+            out.add(new MediaItem(variant.url, MediaItem.TYPE_HLS,
+                    deriveTitle(variant.url, MediaItem.TYPE_HLS), item.headers));
+        }
+        return out;
+    }
+
+    /**
+     * True for the video most likely playing in the page. Signal, strongest
+     * first: an explicit {@code play} report from the page script
+     * ({@link #onPlayingReport}); when the page never reported one (MSE/blob
+     * players), a manifest/file request within the last 20 seconds.
+     */
+    public boolean isPlaying(@NonNull MediaItem item) {
+        String canon = canonicalKey(item.url);
+        String playing = playingCanon;
+        if (!playing.isEmpty()) {
+            return canon.equals(playing)
+                    && System.currentTimeMillis() - playingAt < 10 * 60 * 1000L;
+        }
+        synchronized (lastActivityAt) {
+            Long at = lastActivityAt.get(canon);
+            return at != null && System.currentTimeMillis() - at < 20 * 1000L;
+        }
+    }
+
+    /** Page script saw a video start playing with this currentSrc. */
+    public void onPlayingReport(@Nullable String url) {
+        if (!enabled || url == null || url.isEmpty() || url.length() > MAX_URL_LENGTH
+                || !(url.startsWith("http://") || url.startsWith("https://"))) {
+            return;
+        }
+        playingCanon = canonicalKey(url);
+        playingAt = System.currentTimeMillis();
+        markActivity(playingCanon);
+        notifyChanged();
+    }
+
+    private void markActivity(@NonNull String canon) {
+        synchronized (lastActivityAt) {
+            if (lastActivityAt.size() > MAX_ITEMS * 2) {
+                lastActivityAt.clear();
+            }
+            lastActivityAt.put(canon, System.currentTimeMillis());
+        }
     }
 
     /** Group key for the media sheet: manifest relationship wins over path rules. */
@@ -349,7 +559,16 @@ public final class MediaSniffer {
             metaCache.clear();
             metaProbed.clear();
             masterOf.clear();
+            fingerprints.clear();
+            masterVariants.clear();
+            masterRenditions.clear();
+            expired.clear();
         }
+        synchronized (lastActivityAt) {
+            lastActivityAt.clear();
+        }
+        playingCanon = "";
+        playingAt = 0;
         boolean changed;
         synchronized (items) {
             changed = !items.isEmpty();
@@ -409,8 +628,23 @@ public final class MediaSniffer {
 
         String type = classify(uri);
         if (type != null) {
+            // A manifest/file actually being requested is the fallback
+            // "playing" signal for MSE players with a blob: currentSrc.
+            markActivity(canonicalKey(uri.toString()));
             add(uri.toString(), type, headers, gen);
             return;
+        }
+        String path = uri.getPath();
+        if (path != null) {
+            String lower = path.toLowerCase(Locale.ROOT);
+            if (lower.endsWith(".ts") || lower.endsWith(".m4s")) {
+                // Segments flowing: keep the playing item's activity fresh.
+                String playing = playingCanon;
+                if (!playing.isEmpty()) {
+                    markActivity(playing);
+                    playingAt = System.currentTimeMillis();
+                }
+            }
         }
         if (allowProbe && probeEnabled
                 && (method == null || "GET".equalsIgnoreCase(method))
@@ -658,8 +892,11 @@ public final class MediaSniffer {
             if (existing == null) {
                 evictItemsLocked();
             }
-            items.put(canon, new MediaItem(mpdUrl, type, title, headers, kids, effectiveKey));
+            MediaItem attached =
+                    new MediaItem(mpdUrl, type, title, headers, kids, effectiveKey);
+            items.put(canon, attached);
             latestUrl.put(canon, mpdUrl);
+            scheduleEagerMeta(attached);
         }
     }
 
@@ -673,6 +910,8 @@ public final class MediaSniffer {
             return;
         }
         String canon = canonicalKey(url);
+        MediaItem added = null;
+        boolean freshUrl = false;
         synchronized (items) {
             if (gen != generation.get()) {
                 return; // page changed while this report was in flight
@@ -689,19 +928,73 @@ public final class MediaSniffer {
                     return; // nothing new
                 }
                 String title = sameType ? existing.title : deriveTitle(url, type);
-                items.put(canon, new MediaItem(url, type, title, merged,
-                        existing.kids, existing.clearKey));
+                freshUrl = !sameUrl;
+                added = new MediaItem(url, type, title, merged,
+                        existing.kids, existing.clearKey);
+                items.put(canon, added);
                 latestUrl.put(canon, url); // newest URL carries the freshest token
             } else {
                 evictItemsLocked();
-                items.put(canon, new MediaItem(url, type, deriveTitle(url, type), merged,
-                        Collections.<String>emptyList(), null));
+                freshUrl = true;
+                added = new MediaItem(url, type, deriveTitle(url, type), merged,
+                        Collections.<String>emptyList(), null);
+                items.put(canon, added);
                 latestUrl.put(canon, url);
                 if (DEBUG_CAPTURE) Log.d(TAG, "add: " + type + " " + url
                         + " total=" + items.size());
             }
         }
+        // A fresh URL for a known video (new token) replaces the old one in
+        // place and clears any Expired mark. Mere rediscovery of the same
+        // URL proves nothing and must not clear it.
+        if (freshUrl) {
+            synchronized (metaCache) {
+                expired.remove(canon);
+            }
+        }
+        if (added != null) {
+            scheduleEagerMeta(added);
+        }
         notifyChanged();
+    }
+
+    /**
+     * Parses a master playlist / fetches size metadata as soon as an item is
+     * detected, on the metadata pool, so variants, audio renditions,
+     * fingerprint, duration and size are already known when the sheet opens
+     * instead of only after it asks. Bounded by the same per-page meta cap
+     * and the probeEnabled opt-out as every other probe; detection itself
+     * never waits for this.
+     */
+    private void scheduleEagerMeta(@NonNull MediaItem item) {
+        if (!probeEnabled || !enabled
+                || !(item.url.startsWith("http://") || item.url.startsWith("https://"))) {
+            return;
+        }
+        String key = canonicalKey(item.url);
+        synchronized (metaCache) {
+            if (metaCache.containsKey(key) || metaProbed.size() >= MAX_META_PROBES_PER_PAGE
+                    || !metaProbed.add(key)) {
+                return;
+            }
+        }
+        final int gen = generation.get();
+        boolean accepted = META_GATE.submit(probeHost(item.url), () -> {
+            MediaMeta meta = fetchMeta(item, MediaMeta.fromUrl(item.url, item.type));
+            synchronized (metaCache) {
+                if (gen == generation.get()) {
+                    metaCache.put(key, meta);
+                }
+            }
+            if (gen == generation.get() && enabled) {
+                notifyChanged();
+            }
+        });
+        if (!accepted) {
+            synchronized (metaCache) {
+                metaProbed.remove(key);
+            }
+        }
     }
 
     /** Caller must hold the items lock. */
@@ -758,75 +1051,34 @@ public final class MediaSniffer {
         final int gen = generation.get();
         final Map<String, String> probeHeaders =
                 mergeHeaders(Collections.<String, String>emptyMap(), sanitize(headers), "probe");
-        try {
-            probeExecutor.execute(() -> runProbe(url, probeHeaders, gen));
-        } catch (RejectedExecutionException ignored) {
-            // Executor released: tab is gone.
-        }
+        CONTENT_GATE.submit(probeHost(url), () -> runProbe(url, probeHeaders, gen));
     }
 
     private void runProbe(@NonNull String url, @NonNull Map<String, String> headers, int gen) {
         if (gen != generation.get() || !enabled || !probeEnabled) {
             return;
         }
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL(url).openConnection();
-            c.setConnectTimeout(5000);
-            c.setReadTimeout(6000);
-            c.setInstanceFollowRedirects(true);
-            c.setUseCaches(false);
-            c.setRequestProperty("User-Agent", userAgent);
-            c.setRequestProperty("Accept", "*/*");
-            // Magic-byte detection needs the raw bytes, never a gzip wrapper.
-            c.setRequestProperty("Accept-Encoding", "identity");
-            for (Map.Entry<String, String> e : headers.entrySet()) {
-                String k = e.getKey();
-                if (k != null && !"range".equalsIgnoreCase(k)
-                        && !"user-agent".equalsIgnoreCase(k)) {
-                    c.setRequestProperty(k, e.getValue());
-                }
-            }
-            if (getIgnoreCase(headers, "Cookie") == null) {
-                try {
-                    // A private tab supplies its profile-scoped cookie provider. Even
-                    // when it returns null, never fall back to the default profile's
-                    // global CookieManager for those tabs.
-                    String cookie = cookieProvider != null
-                            ? cookieProvider.getCookie(url)
-                            : CookieManager.getInstance().getCookie(url);
-                    if (cookie != null && !cookie.isEmpty()) {
-                        c.setRequestProperty("Cookie", cookie);
-                    }
-                } catch (Exception ignored) {
-                    // No cookie available.
-                }
-            }
-            c.setRequestProperty("Range", "bytes=0-" + (PROBE_BYTES - 1));
-
-            int code = c.getResponseCode();
+        try (okhttp3.Response response = HttpClients.shared()
+                .newCall(probeRequest(url, headers, "bytes=0-" + (PROBE_BYTES - 1), false))
+                .execute()) {
+            int code = response.code();
             if (code >= 400) {
                 return;
             }
-            String contentType = c.getContentType();
-            long total = totalLength(c, code);
-
+            String contentType = response.header("Content-Type");
+            long total = totalLength(response, code);
             byte[] buf = new byte[PROBE_BYTES];
             int n = 0;
-            InputStream in = c.getInputStream();
-            try {
+            okhttp3.ResponseBody body = response.body();
+            if (body != null) {
+                InputStream in = body.byteStream();
                 int r;
                 while (n < buf.length && (r = in.read(buf, n, buf.length - n)) > 0) {
                     n += r;
                 }
-            } finally {
-                try {
-                    in.close();
-                } catch (Exception ignored) {
-                    // Closing a partially read stream may throw; irrelevant.
-                }
             }
-
+            // Closing the response returns the connection to the shared pool
+            // (fully when the server honoured the Range, as most do).
             String type = detectType(buf, n, contentType);
             if (type == null) {
                 return;
@@ -841,28 +1093,85 @@ public final class MediaSniffer {
             add(url, type, headers, gen);
         } catch (Exception e) {
             if (DEBUG_CAPTURE) Log.d(TAG, "probe failed: " + url + " " + e);
-        } finally {
-            if (c != null) {
-                c.disconnect();
-            }
         }
     }
 
-    private static long totalLength(@NonNull HttpURLConnection c, int code) {
-        String range = c.getHeaderField("Content-Range");
+    /**
+     * Builds a probe/meta request on the shared OkHttp client. The tag carries
+     * the original host so captured Cookie/Authorization headers are stripped
+     * if a redirect leaves that host (see {@link HttpClients}).
+     */
+    @NonNull
+    private okhttp3.Request probeRequest(@NonNull String url,
+                                         @NonNull Map<String, String> headers,
+                                         @Nullable String range, boolean head) {
+        okhttp3.Request.Builder builder = new okhttp3.Request.Builder()
+                .url(url)
+                .tag(probeHost(url))
+                .header("User-Agent", userAgent)
+                .header("Accept", "*/*")
+                // Magic-byte/manifest detection needs raw bytes, never gzip.
+                .header("Accept-Encoding", "identity")
+                .header("Cache-Control", "no-cache");
+        if (head) {
+            builder.head();
+        }
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            String k = e.getKey();
+            if (k != null && !"range".equalsIgnoreCase(k)
+                    && !"user-agent".equalsIgnoreCase(k)) {
+                builder.header(k, e.getValue());
+            }
+        }
+        if (getIgnoreCase(headers, "Cookie") == null) {
+            try {
+                // A private tab supplies its profile-scoped cookie provider. Even
+                // when it returns null, never fall back to the default profile's
+                // global CookieManager for those tabs.
+                String cookie = cookieProvider != null
+                        ? cookieProvider.getCookie(url)
+                        : CookieManager.getInstance().getCookie(url);
+                if (cookie != null && !cookie.isEmpty()) {
+                    builder.header("Cookie", cookie);
+                }
+            } catch (Exception ignored) {
+                // No cookie available.
+            }
+        }
         if (range != null) {
-            int slash = range.lastIndexOf('/');
-            if (slash >= 0 && slash + 1 < range.length()) {
-                try {
-                    return Long.parseLong(range.substring(slash + 1).trim());
-                } catch (NumberFormatException ignored) {
-                    return -1;
+            builder.header("Range", range);
+        }
+        return builder.build();
+    }
+
+    private static long totalLength(@NonNull okhttp3.Response response, int code) {
+        return totalLength(response.header("Content-Range"),
+                response.header("Content-Length"), code);
+    }
+
+    /** Pure header parsing, unit-tested. */
+    static long totalLength(@Nullable String contentRange,
+                            @Nullable String contentLength, int code) {
+        if (contentRange != null) {
+            int slash = contentRange.lastIndexOf('/');
+            if (slash >= 0 && slash + 1 < contentRange.length()) {
+                String total = contentRange.substring(slash + 1).trim();
+                if (!"*".equals(total)) {
+                    try {
+                        return Long.parseLong(total);
+                    } catch (NumberFormatException ignored) {
+                        return -1;
+                    }
                 }
             }
             return -1;
         }
-        if (code == 200) {
-            return c.getContentLengthLong();
+        if (code == 200 && contentLength != null) {
+            try {
+                return Long.parseLong(contentLength.trim());
+            } catch (NumberFormatException ignored) {
+                return -1;
+            }
         }
         return -1;
     }
@@ -1086,7 +1395,7 @@ public final class MediaSniffer {
     // Quality / size / format metadata for the media sheet
     // ---------------------------------------------------------------------------------
 
-    private static final int MAX_META_PROBES_PER_PAGE = 30;
+    private static final int MAX_META_PROBES_PER_PAGE = 40;
     private static final int META_MANIFEST_BYTES = 256 * 1024;
 
     /** Best metadata known right now without any network work. */
@@ -1111,6 +1420,15 @@ public final class MediaSniffer {
     public void requestMeta(@NonNull MediaItem item,
                             @NonNull java.util.function.Consumer<MediaMeta> callback) {
         String key = canonicalKey(item.url);
+        synchronized (metaCache) {
+            // An Expired item is rechecked when the sheet asks again: a
+            // transient 403 must not stick for the whole page, and a link
+            // that works again clears its badge.
+            if (expired.containsKey(key)) {
+                metaCache.remove(key);
+                metaProbed.remove(key);
+            }
+        }
         MediaMeta cached;
         synchronized (metaCache) {
             cached = metaCache.get(key);
@@ -1132,100 +1450,195 @@ public final class MediaSniffer {
             }
         }
         final int gen = generation.get();
-        try {
-            probeExecutor.execute(() -> {
-                MediaMeta meta = fetchMeta(item, fromUrl);
-                synchronized (metaCache) {
-                    if (gen == generation.get()) {
-                        metaCache.put(key, meta);
-                    }
+        boolean accepted = META_GATE.submit(probeHost(item.url), () -> {
+            MediaMeta meta = fetchMeta(item, fromUrl);
+            synchronized (metaCache) {
+                if (gen == generation.get()) {
+                    metaCache.put(key, meta);
                 }
-                if (gen == generation.get() && enabled) {
-                    mainHandler.post(() -> callback.accept(meta));
-                }
-            });
-        } catch (RejectedExecutionException ignored) {
+            }
+            if (gen == generation.get() && enabled) {
+                mainHandler.post(() -> callback.accept(meta));
+            }
+        });
+        if (!accepted) {
+            // Gate queue full: answer with URL-derived metadata, never hang.
+            synchronized (metaCache) {
+                metaProbed.remove(key);
+            }
             mainHandler.post(() -> callback.accept(fromUrl));
         }
     }
 
+    /**
+     * One bounded metadata fetch. Manifests are parsed structurally: a master
+     * yields its variants + audio/I-frame renditions immediately, plus a
+     * fingerprint/duration from its cheapest variant playlist; a media
+     * playlist yields its own fingerprint. Definitive 403/404/410 marks the
+     * item Expired (timeouts/5xx/network errors never do); any success
+     * clears the mark.
+     */
     @NonNull
     private MediaMeta fetchMeta(@NonNull MediaItem item, @NonNull MediaMeta fromUrl) {
-        HttpURLConnection c = null;
-        try {
-            c = openMetaConnection(item);
-            boolean manifest = MediaItem.TYPE_HLS.equals(item.type)
-                    || MediaItem.TYPE_DASH.equals(item.type);
-            if (!manifest) {
-                c.setRequestMethod("HEAD");
-            }
-            int code = c.getResponseCode();
-            if (code >= 400) {
+        boolean manifest = MediaItem.TYPE_HLS.equals(item.type)
+                || MediaItem.TYPE_DASH.equals(item.type);
+        String canon = canonicalKey(item.url);
+        if (manifest) {
+            FetchResult result = fetchManifestText(item.url, item.headers);
+            if (result.code >= 400) {
+                if (MediaDedupe.isExpiredStatus(result.code)) {
+                    markExpired(canon, result.code);
+                }
                 return fromUrl;
             }
-            if (manifest) {
-                String text = readBounded(c.getInputStream(), META_MANIFEST_BYTES);
-                if (text == null || text.isEmpty()) {
-                    return fromUrl;
-                }
-                if (MediaItem.TYPE_HLS.equals(item.type)) {
-                    rememberVariants(item, text);
-                    return fromUrl.merge(MediaMeta.parseHls(text, item.url));
-                }
-                return fromUrl.merge(MediaMeta.parseDash(text, item.url));
+            if (result.code > 0) {
+                clearExpired(canon);
             }
-            long total = totalLength(c, code);
-            if (total <= 0) {
-                // Some servers refuse HEAD or omit length; a 1-byte range probe
-                // reveals the total through Content-Range without downloading.
-                c.disconnect();
-                c = openMetaConnection(item);
-                c.setRequestProperty("Range", "bytes=0-0");
-                code = c.getResponseCode();
-                if (code < 400) {
-                    total = totalLength(c, code);
-                }
+            if (result.text == null || result.text.isEmpty()) {
+                return fromUrl;
             }
-            return total > 0 ? fromUrl.withSize(total, false) : fromUrl;
-        } catch (Exception e) {
+            if (MediaItem.TYPE_DASH.equals(item.type)) {
+                return fromUrl.merge(MediaMeta.parseDash(result.text, item.url));
+            }
+            MediaMeta meta = fromUrl.merge(MediaMeta.parseHls(result.text, item.url));
+            HlsPlaylist.Parsed parsed = HlsPlaylist.parse(result.text, item.url);
+            if (parsed.isMaster()) {
+                storeMaster(item, parsed);
+                // Duration/fingerprint live in a variant playlist; the
+                // cheapest one is the smallest fetch that proves identity.
+                HlsPlaylist.Variant cheapest = parsed.cheapestVariant();
+                if (cheapest != null) {
+                    FetchResult variant =
+                            fetchManifestText(cheapest.url, item.headers);
+                    if (variant.text != null && !variant.text.isEmpty()) {
+                        HlsPlaylist.Parsed media =
+                                HlsPlaylist.parse(variant.text, cheapest.url);
+                        storeFingerprint(canon, media);
+                        if (media.durationSec > 0) {
+                            meta = meta.withDuration(media.durationSec);
+                            if (meta.sizeBytes <= 0 && meta.bitrateBps > 0) {
+                                meta = meta.withSize(Math.round(
+                                        media.durationSec * meta.bitrateBps / 8.0),
+                                        true);
+                            }
+                        }
+                    }
+                }
+            } else {
+                storeFingerprint(canon, parsed);
+            }
+            return meta;
+        }
+        // Progressive file: HEAD first, 1-byte range as fallback. Some servers
+        // refuse HEAD but serve GET, so Expired is only marked when the range
+        // GET also returns a definitive status.
+        int expiredCode = 0;
+        try (okhttp3.Response response = HttpClients.shared()
+                .newCall(probeRequest(item.url, item.headers, null, true))
+                .execute()) {
+            int code = response.code();
+            if (code < 400) {
+                clearExpired(canon);
+                long total = totalLength(response, code);
+                if (total > 0) {
+                    return fromUrl.withSize(total, false);
+                }
+            } else if (MediaDedupe.isExpiredStatus(code)) {
+                expiredCode = code;
+            }
+        } catch (Exception ignored) {
+            // Fall through to the range probe.
+        }
+        try (okhttp3.Response response = HttpClients.shared()
+                .newCall(probeRequest(item.url, item.headers, "bytes=0-0", false))
+                .execute()) {
+            int code = response.code();
+            if (code < 400) {
+                clearExpired(canon);
+                long total = totalLength(response, code);
+                if (total > 0) {
+                    return fromUrl.withSize(total, false);
+                }
+                return fromUrl;
+            }
+            if (MediaDedupe.isExpiredStatus(code)) {
+                expiredCode = code;
+            }
+        } catch (Exception ignored) {
+            // Network error: never marks Expired.
             return fromUrl;
-        } finally {
-            if (c != null) {
-                c.disconnect();
+        }
+        if (expiredCode > 0) {
+            markExpired(canon, expiredCode);
+        }
+        return fromUrl;
+    }
+
+    private void markExpired(@NonNull String canon, int code) {
+        synchronized (metaCache) {
+            expired.put(canon, code);
+        }
+    }
+
+    private void clearExpired(@NonNull String canon) {
+        synchronized (metaCache) {
+            expired.remove(canon);
+        }
+    }
+
+    private void storeFingerprint(@NonNull String canon,
+                                  @NonNull HlsPlaylist.Parsed media) {
+        String fingerprint = MediaDedupe.hlsFingerprint(media.durationSec,
+                media.segmentCount, media.firstSegment, media.lastSegment,
+                media.hasEndList);
+        if (fingerprint != null) {
+            synchronized (metaCache) {
+                fingerprints.put(canon, fingerprint);
             }
         }
     }
 
+    /** Records a parsed master: variant relationships, variants, renditions. */
+    private void storeMaster(@NonNull MediaItem master,
+                             @NonNull HlsPlaylist.Parsed parsed) {
+        String masterKey = canonicalKey(master.url);
+        synchronized (metaCache) {
+            masterVariants.put(masterKey, new ArrayList<>(parsed.variants));
+            masterRenditions.put(masterKey, new ArrayList<>(parsed.renditions));
+            for (HlsPlaylist.Variant variant : parsed.variants) {
+                masterOf.put(canonicalKey(variant.url), masterKey);
+            }
+        }
+    }
+
+    private static final class FetchResult {
+        final int code; // 0 when the request never got a response
+        @Nullable final String text;
+
+        FetchResult(int code, @Nullable String text) {
+            this.code = code;
+            this.text = text;
+        }
+    }
+
+    /** Bounded manifest GET on the shared client; body always closed. */
     @NonNull
-    private HttpURLConnection openMetaConnection(@NonNull MediaItem item) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(item.url).openConnection();
-        c.setConnectTimeout(5000);
-        c.setReadTimeout(6000);
-        c.setInstanceFollowRedirects(true);
-        c.setUseCaches(false);
-        c.setRequestProperty("User-Agent", userAgent);
-        c.setRequestProperty("Accept", "*/*");
-        c.setRequestProperty("Accept-Encoding", "identity");
-        for (Map.Entry<String, String> e : item.headers.entrySet()) {
-            String k = e.getKey();
-            if (k != null && !"range".equalsIgnoreCase(k)
-                    && !"user-agent".equalsIgnoreCase(k)) {
-                c.setRequestProperty(k, e.getValue());
+    private FetchResult fetchManifestText(@NonNull String url,
+                                          @NonNull Map<String, String> headers) {
+        try (okhttp3.Response response = HttpClients.shared()
+                .newCall(probeRequest(url, headers, null, false))
+                .execute()) {
+            int code = response.code();
+            if (code >= 400) {
+                return new FetchResult(code, null);
             }
+            okhttp3.ResponseBody body = response.body();
+            String text = body == null ? null
+                    : readBounded(body.byteStream(), META_MANIFEST_BYTES);
+            return new FetchResult(code, text);
+        } catch (Exception e) {
+            return new FetchResult(0, null);
         }
-        if (getIgnoreCase(item.headers, "Cookie") == null) {
-            try {
-                String cookie = cookieProvider != null
-                        ? cookieProvider.getCookie(item.url)
-                        : CookieManager.getInstance().getCookie(item.url);
-                if (cookie != null && !cookie.isEmpty()) {
-                    c.setRequestProperty("Cookie", cookie);
-                }
-            } catch (Exception ignored) {
-                // No cookie available.
-            }
-        }
-        return c;
     }
 
     @Nullable
@@ -1248,28 +1661,6 @@ public final class MediaSniffer {
             try {
                 in.close();
             } catch (Exception ignored) {
-            }
-        }
-    }
-
-    /** Records which variant playlists belong to this master, for sheet grouping. */
-    private void rememberVariants(@NonNull MediaItem master, @NonNull String playlist) {
-        String masterKey = canonicalKey(master.url);
-        boolean variantNext = false;
-        synchronized (metaCache) {
-            for (String raw : playlist.split("\\r?\\n")) {
-                String line = raw.trim();
-                if (line.startsWith("#EXT-X-STREAM-INF")) {
-                    variantNext = true;
-                } else if (variantNext && !line.isEmpty() && !line.startsWith("#")) {
-                    variantNext = false;
-                    try {
-                        String resolved = new URL(new URL(master.url), line).toString();
-                        masterOf.put(canonicalKey(resolved), masterKey);
-                    } catch (Exception ignored) {
-                        // Unresolvable variant line: path grouping still applies.
-                    }
-                }
             }
         }
     }

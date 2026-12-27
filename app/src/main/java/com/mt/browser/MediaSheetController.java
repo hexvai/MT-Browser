@@ -116,13 +116,10 @@ final class MediaSheetController {
             return;
         }
 
-        // One row per captured video: quality versions of the same video are grouped
-        // (see MediaGrouper + manifest relationships learned by the sniffer).
-        final Map<String, List<MediaItem>> groups = new LinkedHashMap<>();
-        for (MediaItem item : items) {
-            groups.computeIfAbsent(sniffer.groupKeyFor(item),
-                    k -> new ArrayList<>()).add(item);
-        }
+        // One row per captured video: quality versions of the same video are
+        // grouped by union-find over path keys, master/variant relationships,
+        // HLS content fingerprints and MP4 size+filename (see MediaDedupe).
+        final List<List<MediaItem>> grouped = sniffer.groupedItems();
 
         BottomSheetDialog dialog = new MTBottomSheetDialog(host);
         View content = host.getLayoutInflater().inflate(R.layout.dialog_media_list, null);
@@ -131,7 +128,27 @@ final class MediaSheetController {
         TextView clearAllBtn = content.findViewById(R.id.btnClearAll);
 
         // Matched ClearKeys live inside their MPD card and are not double-counted.
-        List<List<MediaItem>> groupList = new ArrayList<>(groups.values());
+        // Order: playing first, then masters, then larger files; junk
+        // (tiny MP4 / short HLS) goes to a collapsed Others section. Sorted
+        // once at open from cached metadata (eager parsing means most facts
+        // are already known); late metadata refreshes the meta line only, so
+        // cards never jump around under the user's finger.
+        List<List<MediaItem>> groupList = new ArrayList<>(grouped);
+        groupList.sort((a, b) -> MediaDedupe.compareRank(
+                groupPlaying(a, sniffer), groupMaster(a, sniffer),
+                groupSize(a, sniffer), groupJunk(a, sniffer),
+                groupPlaying(b, sniffer), groupMaster(b, sniffer),
+                groupSize(b, sniffer), groupJunk(b, sniffer)));
+        final List<Boolean> groupIsJunk = new ArrayList<>();
+        int junkCount = 0;
+        for (List<MediaItem> versions : groupList) {
+            boolean junk = groupJunk(versions, sniffer);
+            groupIsJunk.add(junk);
+            if (junk) {
+                junkCount++;
+            }
+        }
+        final int othersCount = junkCount;
         List<ClearKeyMatcher.GroupInfo> groupInfos = new ArrayList<>();
         for (List<MediaItem> versions : groupList) {
             ClearKeyMatcher.GroupInfo info = new ClearKeyMatcher.GroupInfo();
@@ -147,7 +164,7 @@ final class MediaSheetController {
         }
         ClearKeyMatcher.Result keyMatch = ClearKeyMatcher.match(groupInfos, keyInfos);
         titleView.setText(host.getString(R.string.media_title,
-                groups.size() + keyMatch.unmatched.size()));
+                groupList.size() + keyMatch.unmatched.size()));
 
         clearAllBtn.setOnClickListener(v -> {
             sniffer.reset();
@@ -189,8 +206,38 @@ final class MediaSheetController {
             mediaList.addView(itemView);
         }
 
+        LinearLayout othersContainer = null;
         for (int groupIndex = 0; groupIndex < groupList.size(); groupIndex++) {
             final List<MediaItem> versions = groupList.get(groupIndex);
+            final boolean junkGroup = groupIsJunk.get(groupIndex);
+            if (junkGroup && othersContainer == null) {
+                // Collapsed Others section: junk is demoted, never deleted.
+                TextView othersHeader = new TextView(host);
+                othersHeader.setText(host.getString(
+                        R.string.media_others, othersCount) + "  \u25B8");
+                othersHeader.setTextSize(14);
+                othersHeader.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                othersHeader.setTextColor(host.resolveThemeColor(
+                        com.google.android.material.R.attr.colorOnSurfaceVariant));
+                othersHeader.setPadding(host.dp(16), host.dp(14), host.dp(16), host.dp(6));
+                othersHeader.setMinHeight(host.dp(48));
+                othersHeader.setGravity(Gravity.CENTER_VERTICAL);
+                othersContainer = new LinearLayout(host);
+                othersContainer.setOrientation(LinearLayout.VERTICAL);
+                othersContainer.setVisibility(View.GONE);
+                final LinearLayout containerRef = othersContainer;
+                othersHeader.setOnClickListener(v -> {
+                    boolean show = containerRef.getVisibility() != View.VISIBLE;
+                    containerRef.setVisibility(show ? View.VISIBLE : View.GONE);
+                    othersHeader.setText(host.getString(
+                            R.string.media_others, othersCount)
+                            + (show ? "  \u25BE" : "  \u25B8"));
+                });
+                mediaList.addView(othersHeader);
+                mediaList.addView(othersContainer);
+            }
+            final LinearLayout cardParent =
+                    junkGroup && othersContainer != null ? othersContainer : mediaList;
             View itemView = host.getLayoutInflater().inflate(R.layout.item_media, mediaList, false);
             TextView mediaType = itemView.findViewById(R.id.mediaType);
             TextView mediaTitle = itemView.findViewById(android.R.id.text1);
@@ -254,16 +301,18 @@ final class MediaSheetController {
                     }
                     startMediaDownload(chosen, downloadRow);
                 };
-                if (versions.size() > 1) {
-                    showVersionChooser(versions, sniffer, start);
+                List<MediaItem> choosable = chooserVersions(versions, sniffer);
+                if (choosable.size() > 1) {
+                    showVersionChooser(choosable, sniffer, start);
                 } else {
                     start.accept(defaultItem[0]);
                 }
             });
             playBtn.setOnClickListener(v -> playMedia(defaultItem[0], dialog));
             copyBtn.setOnClickListener(v -> {
-                if (versions.size() > 1) {
-                    showVersionChooser(versions, sniffer,
+                List<MediaItem> choosable = chooserVersions(versions, sniffer);
+                if (choosable.size() > 1) {
+                    showVersionChooser(choosable, sniffer,
                             chosen -> host.copyToClipboard(chosen.url));
                 } else {
                     host.copyToClipboard(defaultItem[0].url);
@@ -271,8 +320,9 @@ final class MediaSheetController {
             });
             itemView.setOnClickListener(v -> playMedia(defaultItem[0], dialog));
             itemView.setOnLongClickListener(v -> {
-                if (versions.size() > 1) {
-                    showVersionChooser(versions, sniffer,
+                List<MediaItem> choosable = chooserVersions(versions, sniffer);
+                if (choosable.size() > 1) {
+                    showVersionChooser(choosable, sniffer,
                             chosen -> host.copyToClipboard(chosen.url));
                 } else {
                     host.copyToClipboard(defaultItem[0].url);
@@ -320,7 +370,7 @@ final class MediaSheetController {
                 keySection.addView(buttons);
                 drmIndicator.setVisibility(View.VISIBLE);
             }
-            mediaList.addView(itemView);
+            cardParent.addView(itemView);
         }
 
         dialog.setContentView(content);
@@ -380,6 +430,11 @@ final class MediaSheetController {
             if (master) {
                 score += 100000;
             }
+            if (sniffer.isExpired(item)) {
+                // A fresh-token duplicate of the same video replaces the
+                // expired URL as the group's representative.
+                score -= 200000;
+            }
             if (score > bestScore) {
                 bestScore = score;
                 best = item;
@@ -410,8 +465,16 @@ final class MediaSheetController {
     @NonNull
     String groupMetaLine(@NonNull List<MediaItem> versions,
                          @NonNull MediaSniffer sniffer) {
+        String badges = groupBadges(versions, sniffer);
         if (versions.size() == 1) {
-            return sniffer.cachedMeta(versions.get(0)).displayLine();
+            MediaMeta meta = sniffer.cachedMeta(versions.get(0));
+            String line = meta.displayLine();
+            String duration = MediaMeta.formatDuration(meta.durationSec);
+            if (!duration.isEmpty()) {
+                line += " \u00B7 " + duration;
+            }
+            line += renditionSuffix(versions.get(0), sniffer);
+            return badges.isEmpty() ? line : badges + " \u00B7 " + line;
         }
         List<MediaItem> sorted = sortedVersions(versions, sniffer);
         List<String> parts = new ArrayList<>();
@@ -434,7 +497,165 @@ final class MediaSheetController {
             parts.add((defaultMeta.sizeEstimated ? "~" : "")
                     + MediaMeta.formatSize(defaultMeta.sizeBytes));
         }
-        return String.join(" \u00B7 ", parts);
+        String duration = MediaMeta.formatDuration(defaultMeta.durationSec);
+        if (!duration.isEmpty()) {
+            parts.add(duration);
+        }
+        String line = String.join(" \u00B7 ", parts)
+                + renditionSuffix(pickDefaultVersion(versions, sniffer), sniffer);
+        return badges.isEmpty() ? line : badges + " \u00B7 " + line;
+    }
+
+    /** "Playing" / "Expired" badge text for a group, or "". Expired shows
+     *  only when every version is expired: one fresh URL clears it. */
+    @NonNull
+    private String groupBadges(@NonNull List<MediaItem> versions,
+                               @NonNull MediaSniffer sniffer) {
+        List<String> badges = new ArrayList<>();
+        if (groupPlaying(versions, sniffer)) {
+            badges.add("\u25B6 " + host.getString(R.string.media_playing));
+        }
+        boolean allExpired = !versions.isEmpty();
+        for (MediaItem version : versions) {
+            allExpired &= sniffer.isExpired(version);
+        }
+        if (allExpired) {
+            badges.add(host.getString(R.string.media_expired));
+        }
+        return String.join(" \u00B7 ", badges);
+    }
+
+    /** " · 2 Audio · 1 I-frame" suffix from parsed master renditions. */
+    @NonNull
+    private String renditionSuffix(@NonNull MediaItem item,
+                                   @NonNull MediaSniffer sniffer) {
+        int audio = 0;
+        int iframe = 0;
+        for (HlsPlaylist.Rendition rendition : sniffer.renditionsFor(item)) {
+            if (rendition.isAudio()) {
+                audio++;
+            } else {
+                iframe++;
+            }
+        }
+        StringBuilder out = new StringBuilder();
+        if (audio > 0) {
+            out.append(" \u00B7 ").append(audio).append(' ')
+                    .append(host.getString(R.string.media_audio));
+        }
+        if (iframe > 0) {
+            out.append(" \u00B7 ").append(host.getString(
+                    R.string.media_iframe_count, iframe));
+        }
+        return out.toString();
+    }
+
+    // ---- group rank facts for sheet ordering (see MediaDedupe.compareRank) ----
+
+    static boolean groupPlaying(@NonNull List<MediaItem> versions,
+                                @NonNull MediaSniffer sniffer) {
+        for (MediaItem version : versions) {
+            if (sniffer.isPlaying(version)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean groupMaster(@NonNull List<MediaItem> versions,
+                               @NonNull MediaSniffer sniffer) {
+        for (MediaItem version : versions) {
+            if (sniffer.isMaster(version)) {
+                return true;
+            }
+            String path = version.url.toLowerCase(Locale.ROOT);
+            if ((MediaItem.TYPE_HLS.equals(version.type)
+                    || MediaItem.TYPE_DASH.equals(version.type))
+                    && (path.contains("master") || path.contains("playlist")
+                    || path.contains("manifest"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static long groupSize(@NonNull List<MediaItem> versions,
+                          @NonNull MediaSniffer sniffer) {
+        long best = -1;
+        for (MediaItem version : versions) {
+            best = Math.max(best, sniffer.cachedMeta(version).sizeBytes);
+        }
+        return best;
+    }
+
+    /** Junk only on known facts: at least one version known-junk and no
+     *  version known to be a real (non-junk) file. Unknown never demotes. */
+    static boolean groupJunk(@NonNull List<MediaItem> versions,
+                             @NonNull MediaSniffer sniffer) {
+        boolean anyJunk = false;
+        for (MediaItem version : versions) {
+            MediaMeta meta = sniffer.cachedMeta(version);
+            boolean known = MediaItem.TYPE_MP4.equals(version.type)
+                    ? meta.sizeBytes > 0
+                    : MediaItem.TYPE_HLS.equals(version.type) && meta.durationSec > 0;
+            if (!known) {
+                continue;
+            }
+            if (MediaDedupe.isJunk(version.type, meta.sizeBytes, meta.durationSec)) {
+                anyJunk = true;
+            } else {
+                return false;
+            }
+        }
+        return anyJunk;
+    }
+
+    /**
+     * Versions offered in the quality chooser: captured versions, plus
+     * variants parsed from the master playlist that were never captured
+     * separately, plus audio renditions (labelled in the chooser). I-frame
+     * playlists are counted in the meta line but not offered: they are not
+     * playable standalone. Play always defaults to the master itself.
+     */
+    @NonNull
+    List<MediaItem> chooserVersions(@NonNull List<MediaItem> versions,
+                                    @NonNull MediaSniffer sniffer) {
+        List<MediaItem> out = new ArrayList<>(versions);
+        Set<String> seenFiles = new HashSet<>();
+        for (MediaItem version : versions) {
+            seenFiles.add(MediaDedupe.filenameOf(version.url));
+        }
+        for (MediaItem version : versions) {
+            for (MediaItem variant : sniffer.masterVariantItems(version)) {
+                if (seenFiles.add(MediaDedupe.filenameOf(variant.url))) {
+                    out.add(variant);
+                }
+            }
+            for (HlsPlaylist.Rendition rendition : sniffer.renditionsFor(version)) {
+                if (rendition.isAudio()
+                        && seenFiles.add(MediaDedupe.filenameOf(rendition.url))) {
+                    out.add(new MediaItem(rendition.url, MediaItem.TYPE_HLS,
+                            audioLabel(rendition), version.headers));
+                }
+            }
+        }
+        return out;
+    }
+
+    @NonNull
+    private String audioLabel(@NonNull HlsPlaylist.Rendition rendition) {
+        StringBuilder label = new StringBuilder(host.getString(R.string.media_audio));
+        if (!rendition.name.isEmpty()) {
+            label.append(" \u00B7 ").append(rendition.name);
+        }
+        if (!rendition.language.isEmpty()) {
+            label.append(" \u00B7 ").append(rendition.language);
+        }
+        if (rendition.bandwidthBps > 0) {
+            label.append(" \u00B7 ").append(Math.round(rendition.bandwidthBps / 1000.0))
+                    .append(" kbps");
+        }
+        return label.toString();
     }
 
     @NonNull
@@ -455,8 +676,11 @@ final class MediaSheetController {
         String[] labels = new String[sorted.size()];
         for (int i = 0; i < sorted.size(); i++) {
             MediaItem item = sorted.get(i);
-            labels[i] = sniffer.cachedMeta(item).displayLine()
-                    + " \u00B7 " + mediaName(item.url);
+            boolean audio = item.title != null && item.title.startsWith(
+                    host.getString(R.string.media_audio));
+            labels[i] = audio ? item.title + " \u00B7 " + mediaName(item.url)
+                    : sniffer.cachedMeta(item).displayLine()
+                            + " \u00B7 " + mediaName(item.url);
         }
         new com.google.android.material.dialog.MaterialAlertDialogBuilder(host)
                 .setTitle(R.string.media_choose_quality)

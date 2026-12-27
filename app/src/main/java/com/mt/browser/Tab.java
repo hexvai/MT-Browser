@@ -26,6 +26,14 @@ final class Tab {
     String pendingUrl; // lazy-restore: loaded on first select
     Bitmap preview; // cached screenshot for the tab overview
     boolean previewUnavailable;
+    /** True when the WebView was destroyed to save RAM; wakes on select. */
+    boolean hibernated;
+    /** WebView back/forward state saved at hibernation (in memory only). */
+    android.os.Bundle savedWebState;
+    /** Last time this tab was selected/created, for LRU hibernation. */
+    long lastUsedAt = System.currentTimeMillis();
+    /** Last preview capture time, to throttle screenshot work. */
+    long lastPreviewAt;
     /** Tab whose page opened this popup (window.open / target=_blank), if any. */
     Tab opener;
     /** True when this tab was created as a popup/window by another page. */

@@ -50,6 +50,18 @@ public final class MediaBridge {
         }
     }
 
+    /** Page video started playing; currentSrc identifies the real video. */
+    @JavascriptInterface
+    public void reportPlaying(String url) {
+        if (url == null || url.length() > 4096) {
+            return;
+        }
+        MediaSniffer current = sniffer;
+        if (current != null) {
+            current.onPlayingReport(url);
+        }
+    }
+
     /** Mirrors the extension's 'MPD' message. */
     @JavascriptInterface
     public void reportMpd(String mpdUrl) {
@@ -91,9 +103,11 @@ public final class MediaBridge {
      * Idempotent hook script. Runs at document start in every frame.
      *
      * <p>Kept deliberately small and bounded: URL discovery only scans
-     * {@code <script>} text/src and {@code <video>} elements, the DOM observer
-     * disconnects after a minute, and the MPD poll stops after ~30 seconds. This
-     * keeps the script cheap on long-lived pages and avoids a permanent timer.
+     * {@code <script>} text/src and {@code <video>} elements, already-scanned
+     * elements are skipped through a WeakMap signature, scans run in
+     * requestIdleCallback, and observers disconnect after a minute — but restart
+     * on SPA navigation or video play so late videos are caught without reload.
+     * Each restart re-arms the same bounded window; nothing runs permanently.
      */
     @NonNull
     public static String script() {
@@ -143,13 +157,21 @@ public final class MediaBridge {
                 + "document.addEventListener(n,function(e){media(e.target);},true);});"
                 + "function norm(t){return t.replace(/\\\\\\//g,'/').replace(/\\\\u0026/g,'&').replace(/&amp;/g,'&');}"
 
-                // ---- URL scan: only <script> text/src and <video>/<source> elements ----
+                // ---- URL scan: only <script> text/src and <video>/<source> ----
+                // WeakMap signatures: an element is re-scanned only when its src
+                // or text actually changed, so repeat scans on script-heavy pages
+                // skip the regex over megabytes of already-seen script text.
+                + "var scanned=(typeof WeakMap!=='undefined')?new WeakMap():null;"
+                + "function sigOf(el){var t=el.textContent||'';"
+                + "return (el.src||'')+'|'+t.length+'|'+t.slice(0,64)+'|'+t.slice(-64);}"
                 + "function scan(){"
                 + "if(cnt>=MAX){return;}"
                 + "try{"
                 + "var ss=document.getElementsByTagName('script');"
                 + "for(var i=0;i<ss.length&&cnt<MAX;i++){"
-                + "var el=ss[i];"
+                + "var el=ss[i];var sig=sigOf(el);"
+                + "if(scanned&&scanned.get(el)===sig){continue;}"
+                + "if(scanned){scanned.set(el,sig);}"
                 + "if(el.src){inspect(el.src,'');}"
                 + "var t=el.textContent;"
                 + "if(!t||t.length>2000000){continue;}"
@@ -159,24 +181,28 @@ public final class MediaBridge {
                 + "}"
                 + "var vs=document.getElementsByTagName('video');"
                 + "for(var j=0;j<vs.length&&cnt<MAX;j++){"
-                + "media(vs[j]);"
-                + "var srcs=vs[j].getElementsByTagName('source');"
-                + "for(var k=0;k<srcs.length;k++){inspect(srcs[k].src,'');}"
+                + "var v=vs[j];var vsig=(v.currentSrc||v.src||'');"
+                + "var srcs=v.getElementsByTagName('source');"
+                + "for(var k=0;k<srcs.length;k++){vsig+='|'+(srcs[k].src||'');}"
+                + "if(scanned&&scanned.get(v)===vsig){continue;}"
+                + "if(scanned){scanned.set(v,vsig);}"
+                + "media(v);"
+                + "for(var k2=0;k2<srcs.length;k2++){inspect(srcs[k2].src,'');}"
                 + "}"
                 + "}catch(e){}}"
-                + "window.__mtmScan=scan;"
-                + "var scans=0,timer=0;"
-                + "function later(ms){setTimeout(scan,ms);}"
-                + "document.addEventListener('DOMContentLoaded',scan);"
-                + "window.addEventListener('load',function(){scan();later(1500);later(4000);});"
-                + "try{"
-                + "var mo=new MutationObserver(function(){"
-                + "if(timer||scans>12){return;}"
-                + "timer=setTimeout(function(){timer=0;scans++;scan();},1200);"
-                + "});"
-                + "mo.observe(document,{childList:true,subtree:true});"
-                + "setTimeout(function(){try{mo.disconnect();}catch(e){}},60000);"
-                + "}catch(e){}"
+                // Idle-time scheduling: scanning never competes with page work.
+                + "var scanQueued=0;"
+                + "function queueScan(){"
+                + "if(scanQueued||cnt>=MAX){return;}"
+                + "scanQueued=1;"
+                + "var run=function(){scanQueued=0;scan();};"
+                + "if(window.requestIdleCallback){"
+                + "try{requestIdleCallback(run,{timeout:2000});return;}catch(e){}}"
+                + "setTimeout(run,50);}"
+                + "window.__mtmScan=queueScan;"
+                + "function later(ms){setTimeout(queueScan,ms);}"
+                + "document.addEventListener('DOMContentLoaded',queueScan);"
+                + "window.addEventListener('load',function(){queueScan();later(1500);later(4000);});"
 
                 // ---- MPD capture: PerformanceObserver (non-invasive), bounded polling ----
                 + "var seenMpd={},mpdCnt=0;"
@@ -189,24 +215,73 @@ public final class MediaBridge {
                 + "var e=performance.getEntriesByType('resource');"
                 + "for(var i=0;i<e.length;i++){var n=e[i]&&e[i].name;"
                 + "if(n&&/\\.mpd(\\?|$)/i.test(n)){sendMpd(n);}}}catch(e){}}"
-                + "var mpdRuns=0;"
+                + "var mpdRuns=0,mpdTimer=0;"
                 + "function pollMpd(){"
+                + "mpdTimer=0;"
                 + "if(mpdRuns>=12){return;}"
                 + "mpdRuns++;scanMpdPerf();"
-                + "setTimeout(pollMpd,2500);}"
+                + "mpdTimer=setTimeout(pollMpd,2500);}"
+                + "function startMpdPoll(){"
+                + "if(mpdTimer){return;}"
+                + "mpdRuns=0;pollMpd();}"
+
+                // ---- Observer lifecycle: bounded 60s windows, restarted on
+                // SPA navigation / video play so late videos need no reload ----
+                + "var scans=0,moTimer=0,mo=null,po=null,windowTimer=0,lastRestart=0;"
+                + "function stopObservers(){"
+                + "if(mo){try{mo.disconnect();}catch(e){}mo=null;}"
+                + "if(po){try{po.disconnect();}catch(e){}po=null;}"
+                + "if(windowTimer){clearTimeout(windowTimer);windowTimer=0;}}"
+                + "function startObservers(){"
+                + "if(mo||po){return;}"
+                + "scans=0;"
                 + "try{"
-                + "setTimeout(scanMpdPerf,500);pollMpd();"
+                + "mo=new MutationObserver(function(){"
+                + "if(moTimer||scans>12){return;}"
+                + "moTimer=setTimeout(function(){moTimer=0;scans++;queueScan();},1200);"
+                + "});"
+                + "mo.observe(document,{childList:true,subtree:true,"
+                + "attributes:true,attributeFilter:['src']});"
+                + "}catch(e){mo=null;}"
+                + "try{"
                 + "if(typeof PerformanceObserver!=='undefined'){"
-                + "var po=new PerformanceObserver(function(l){"
+                + "po=new PerformanceObserver(function(l){"
                 + "try{var it=l.getEntries();"
                 + "for(var i=0;i<it.length;i++){var n=it[i]&&it[i].name;"
                 + "if(n&&/\\.mpd(\\?|$)/i.test(n)){sendMpd(n);}}}catch(e){}"
                 + "});"
                 + "try{po.observe({entryTypes:['resource']});}"
                 + "catch(e){try{po.observe({type:'resource',buffered:true});}catch(e2){}}"
-                + "setTimeout(function(){try{po.disconnect();}catch(e){}},60000);"
+                + "}}catch(e){po=null;}"
+                + "windowTimer=setTimeout(stopObservers,60000);"
+                + "startMpdPoll();"
                 + "}"
+                + "function restartObservers(){"
+                + "var now=Date.now();"
+                + "if(now-lastRestart<1000){queueScan();return;}"
+                + "lastRestart=now;"
+                + "stopObservers();startObservers();queueScan();later(1500);}"
+                + "window.__mtmRestart=restartObservers;"
+                + "try{setTimeout(scanMpdPerf,500);}catch(e){}"
+                + "startObservers();"
+                // SPA navigation hooks: pushState/replaceState are invisible to
+                // the DOM observer budget once the first window expires.
+                + "try{"
+                + "['pushState','replaceState'].forEach(function(name){"
+                + "var orig=history[name];"
+                + "if(typeof orig!=='function'||orig.__mtm){return;}"
+                + "var wrapped=function(){var r=orig.apply(this,arguments);"
+                + "restartObservers();return r;};"
+                + "wrapped.__mtm=1;history[name]=wrapped;});"
+                + "window.addEventListener('popstate',restartObservers);"
+                + "window.addEventListener('hashchange',restartObservers);"
                 + "}catch(e){}"
+                // A video starting to play is the strongest late-video signal.
+                + "document.addEventListener('play',function(e){"
+                + "media(e.target);"
+                + "try{var v=e.target;var s=v&&(v.currentSrc||v.src);"
+                + "if(s&&s.indexOf('http')===0&&B.reportPlaying){B.reportPlaying(s);}}catch(err){}"
+                + "restartObservers();},true);"
 
                 // ---- KID / KEY capture (stealth, same as extension) ----
                 + "var HX=function(b){var s='';for(var i=0;i<b.length;i++){var h=b[i].toString(16);"

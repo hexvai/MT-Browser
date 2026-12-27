@@ -281,13 +281,25 @@ final class WebViewFactory {
                     view.evaluateJavascript(userJs, null);
                 }
                 host.tabManager.scheduleSessionSave();
+                if (tab != null) {
+                    // Preview off the tab-switch path: capture once loaded.
+                    host.tabManager.schedulePreviewCapture(tab);
+                }
             }
 
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 Tab tab = host.tabManager.findTab(view);
                 if (tab != null) {
+                    boolean spaNavigation = !isReload && url != null
+                            && !url.equals(tab.url) && !tab.start;
                     tab.url = url;
+                    if (spaNavigation) {
+                        // SPA route change: re-arm the bounded media observers so
+                        // a video appearing minutes later is caught without reload.
+                        view.evaluateJavascript(
+                                "window.__mtmRestart&&window.__mtmRestart()", null);
+                    }
                     tab.pageHost = host.extractDomain(url);
                     if (!isReload && !tab.start && !tab.incognito && url != null
                             && (url.startsWith("http://") || url.startsWith("https://"))) {
@@ -856,8 +868,8 @@ final class WebViewFactory {
 
 
     void installScriptlets(@NonNull Tab tab) {
-        if (host.adBlocker == null) {
-            return;
+        if (host.adBlocker == null || tab.webView == null) {
+            return; // hibernated tab: scriptlets install when it wakes
         }
         removeScriptlets(tab);
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
