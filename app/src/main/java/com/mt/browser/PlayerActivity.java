@@ -1,11 +1,15 @@
 package com.mt.browser;
 
+import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
-import android.view.GestureDetector;
+import android.util.TypedValue;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -14,8 +18,13 @@ import android.webkit.CookieManager;
 import android.webkit.WebSettings;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageButton;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -28,9 +37,14 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
+import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
+import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
+import androidx.media3.common.TrackSelectionOverride;
+import androidx.media3.common.TrackSelectionParameters;
+import androidx.media3.common.Tracks;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
@@ -67,6 +81,11 @@ import okhttp3.OkHttpClient;
  * - Falls back automatically across header profiles on 401/403/406.
  * - Falls back automatically across MIME candidates on format/parsing errors.
  * - DASH streams with a captured ClearKey KID+key are decrypted via ClearKey DRM.
+ * - Custom controls overlay (PlayerView controller disabled): quality / audio /
+ *   subtitle / speed / aspect sheets, lock, rotate, PiP, seek bar with buffered
+ *   progress, and one gesture state machine (tap, double-tap seek, long-press
+ *   2x, horizontal swipe seek, vertical brightness/volume). Pure decision logic
+ *   lives in {@link PlayerControlsLogic}.
  */
 @OptIn(markerClass = UnstableApi.class)
 public class PlayerActivity extends AppCompatActivity {
@@ -86,9 +105,6 @@ public class PlayerActivity extends AppCompatActivity {
 
     private static final String STATE_POSITION = "state_position";
     static final String RESUME_PREFS = "player_resume";
-    private boolean swiping;
-    private boolean swipeBrightness;
-    private float swipeLevel;
     private static final String STATE_PLAY_WHEN_READY = "state_play_when_ready";
     private static final String STATE_MIME_INDEX = "state_mime_index";
     private static final String STATE_HEADER_INDEX = "state_header_index";
@@ -153,15 +169,88 @@ public class PlayerActivity extends AppCompatActivity {
     private View seekFeedback;
     private ImageView seekFeedbackIcon;
     private TextView seekFeedbackText;
-    private GestureDetector doubleTapDetector;
 
+    // Custom controls overlay views.
+    private View controlsOverlay;
+    private ImageButton playPauseBtn;
+    private ImageButton rewindBtn;
+    private ImageButton forwardBtn;
+    private ImageButton subtitleBtn;
+    private ImageButton unlockBtn;
+    private SeekBar seekBar;
+    private TextView currentTimeText;
+    private TextView durationText;
+    private TextView liveBadge;
+    private TextView speedLabel;
+    private TextView qualityLabel;
+    private TextView aspectLabel;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private boolean controlsVisible;
+    private boolean locked;
+    private boolean inPip;
+    private boolean sheetOpen;
+    private boolean scrubbing;
+    private int aspectMode = PlayerControlsLogic.ASPECT_FIT;
+    private float userSpeed = 1f;
+    @Nullable
+    private MTBottomSheetDialog optionsSheet;
+
+    private final Runnable hideControlsRunnable = this::hideControls;
+    private final Runnable progressRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!controlsVisible || inPip || !activityStarted) {
+                return;
+            }
+            updateProgressViews();
+            maybeResetRetryCounter();
+            mainHandler.postDelayed(this, 250);
+        }
+    };
+
+    // Gesture state machine: exactly one state owns each touch sequence.
+    private static final int GESTURE_NONE = 0;
+    private static final int GESTURE_TAP_CANDIDATE = 1;
+    private static final int GESTURE_CONTROL = 2;
+    private static final int GESTURE_VERTICAL = 3;
+    private static final int GESTURE_HORIZONTAL_SEEK = 4;
+    private static final int GESTURE_LONG_PRESS = 5;
+    private static final int GESTURE_SWALLOWED = 6;
+    private int gestureState = GESTURE_NONE;
+    private float gestureDownRawX;
+    private float gestureDownRawY;
+    private float gestureLastRawY;
     private long previousDownTime;
     private float previousDownRawX;
     private float previousDownRawY;
     private int doubleTapSlop;
-    private boolean controlsVisibleOnFirstTap;
-    private boolean doubleTapHandled;
-    private boolean swallowTouchUntilUp;
+    private int touchSlop;
+    private boolean controlsVisibleBeforeFirstTap;
+    private boolean firstTapHitControl;
+    private boolean swipeBrightness;
+    private float swipeLevel;
+    private long horizontalSeekStartPosition;
+    private long horizontalSeekPreviewTarget;
+    private float speedBeforeLongPress = 1f;
+
+    private final Runnable longPressRunnable = () -> {
+        if (gestureState != GESTURE_TAP_CANDIDATE) {
+            return;
+        }
+        previousDownTime = 0;
+        if (player != null && player.getPlayWhenReady()
+                && player.getPlaybackState() != Player.STATE_IDLE
+                && player.getPlaybackState() != Player.STATE_ENDED) {
+            gestureState = GESTURE_LONG_PRESS;
+            speedBeforeLongPress = userSpeed;
+            player.setPlaybackSpeed(2f);
+            showFeedbackPill("2x", R.drawable.ic_player_fast_forward, 0);
+        } else {
+            // Long hold while paused: swallow so release does not toggle controls.
+            gestureState = GESTURE_SWALLOWED;
+        }
+    };
 
     private final Runnable hideSeekFeedbackRunnable = new Runnable() {
         @Override
@@ -194,6 +283,11 @@ public class PlayerActivity extends AppCompatActivity {
     private int headerIndex = 0;
     /** Live-edge recoveries are capped so a broken stream can't loop forever. */
     private int liveRecoveryCount = 0;
+    /** Network auto-retries done since playback last made real progress. */
+    private int networkRetryCount = 0;
+    private long retryFailedPosition = -1;
+    @Nullable
+    private Runnable pendingRetryRunnable;
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -234,29 +328,14 @@ public class PlayerActivity extends AppCompatActivity {
         seekFeedback = findViewById(R.id.seekFeedback);
         seekFeedbackIcon = findViewById(R.id.seekFeedbackIcon);
         seekFeedbackText = findViewById(R.id.seekFeedbackText);
-        doubleTapSlop = ViewConfiguration.get(this).getScaledDoubleTapSlop();
-        doubleTapDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
-            @Override
-            public boolean onDown(@NonNull MotionEvent e) {
-                return true;
-            }
-
-            @Override
-            public boolean onDoubleTap(@NonNull MotionEvent e) {
-                return handleDoubleTapSeek(e);
-            }
-
-            @Override
-            public boolean onScroll(@Nullable MotionEvent start, @NonNull MotionEvent move,
-                                    float dx, float dy) {
-                return start != null && handleSwipe(start, move, dx, dy);
-            }
-        });
+        ViewConfiguration viewConfig = ViewConfiguration.get(this);
+        doubleTapSlop = viewConfig.getScaledDoubleTapSlop();
+        touchSlop = viewConfig.getScaledTouchSlop();
 
         if (currentTitle != null && !currentTitle.isEmpty()) {
             playerTitle.setText(currentTitle);
-            playerTitle.setVisibility(View.VISIBLE);
         }
+        setupControls();
 
         errorRetryBtn.setOnClickListener(v -> {
             hideErrorOverlay();
@@ -265,7 +344,11 @@ public class PlayerActivity extends AppCompatActivity {
             mimeIndex = 0;
             headerIndex = 0;
             liveRecoveryCount = 0;
+            cancelPendingRetry();
+            networkRetryCount = 0;
+            retryFailedPosition = -1;
             reload();
+            showControls();
         });
 
         buildMimeCandidates();
@@ -301,6 +384,8 @@ public class PlayerActivity extends AppCompatActivity {
             PlaybackService.attachAndStart(this, player, currentUrl, getIntent());
             requestNotificationPermissionIfNeeded();
             updateKeepScreenOn();
+            syncUserSpeedFromPlayer();
+            showControls();
             return;
         }
         if (shared != null) {
@@ -352,21 +437,23 @@ public class PlayerActivity extends AppCompatActivity {
         player.setPlayWhenReady(playWhenReady);
         loadMedia(startPosition);
         PlaybackService.attachAndStart(this, player, currentUrl, getIntent());
+        showControls();
     }
 
     private void bindPlayerView() {
         playerView.setPlayer(player);
+        // Custom overlay replaces the built-in controller; the buffering
+        // spinner is PlayerView's own and keeps working without it.
+        playerView.setUseController(false);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
-        playerView.setControllerShowTimeoutMs(3000);
-        playerView.setControllerHideOnTouch(true);
+        playerView.setResizeMode(aspectMode);
+    }
 
-        // Title follows the controller visibility.
-        playerView.setControllerVisibilityListener(
-                (PlayerView.ControllerVisibilityListener) visibility -> {
-                    boolean hasTitle = currentTitle != null && !currentTitle.isEmpty();
-                    playerTitle.setVisibility(
-                            hasTitle && visibility == View.VISIBLE ? View.VISIBLE : View.GONE);
-                });
+    /** Adopts the speed of a reused background player as the user's speed. */
+    private void syncUserSpeedFromPlayer() {
+        if (player != null) {
+            userSpeed = player.getPlaybackParameters().speed;
+        }
     }
 
     /**
@@ -718,90 +805,262 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     // ---------------------------------------------------------------------------------
-    // Double-tap seek (left half rewinds, right half forwards)
+    // Gestures (tap / double-tap seek / long-press 2x / swipe seek / brightness+volume)
     // ---------------------------------------------------------------------------------
 
+    /*
+     * One gesture state machine owns every touch sequence on the video area:
+     * tap toggles controls, double-tap seeks +/-10s, long-press holds 2x,
+     * horizontal swipe previews a seek (committed on release), vertical swipe
+     * sets brightness (left half) / volume (right half). Direction locks via
+     * PlayerControlsLogic.classifyGesture, so a diagonal swipe commits to
+     * neither axis until one dominates. Touches that land on a visible control
+     * (button, seek bar, bottom-row scroller) are passed through untouched, so
+     * gestures never fight the overlay buttons. While locked, everything but
+     * the unlock button is swallowed.
+     */
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN && playerView != null) {
-            long now = SystemClock.uptimeMillis();
-            double dx = ev.getRawX() - previousDownRawX;
-            double dy = ev.getRawY() - previousDownRawY;
-            boolean followUpTap = previousDownTime > 0
-                    && now - previousDownTime <= ViewConfiguration.getDoubleTapTimeout()
-                    && dx * dx + dy * dy <= (double) doubleTapSlop * doubleTapSlop;
-            if (!followUpTap) {
-                // Only honour controller hit areas when controls were already open before
-                // the gesture; a quick second tap after revealing controls must still seek.
-                controlsVisibleOnFirstTap =
-                        playerView.isControllerFullyVisible();
+        if (errorOverlay != null && errorOverlay.getVisibility() == View.VISIBLE) {
+            return super.dispatchTouchEvent(ev);
+        }
+        if (inPip) {
+            return super.dispatchTouchEvent(ev);
+        }
+        if (locked) {
+            if (action == MotionEvent.ACTION_DOWN) {
+                gestureState = isPointOnView(unlockBtn, ev.getRawX(), ev.getRawY())
+                        ? GESTURE_CONTROL : GESTURE_SWALLOWED;
             }
-            previousDownTime = now;
-            previousDownRawX = ev.getRawX();
-            previousDownRawY = ev.getRawY();
-        }
-        if (doubleTapDetector != null) {
-            doubleTapDetector.onTouchEvent(ev);
-        }
-        if (action == MotionEvent.ACTION_DOWN) {
-            swiping = false;
-        }
-        if (swiping && !swallowTouchUntilUp) {
-            MotionEvent cancel = MotionEvent.obtain(ev);
-            cancel.setAction(MotionEvent.ACTION_CANCEL);
-            super.dispatchTouchEvent(cancel);
-            cancel.recycle();
-            swallowTouchUntilUp = true;
-        }
-        if (doubleTapHandled) {
-            doubleTapHandled = false;
-            swallowTouchUntilUp = true;
-        }
-        if (swallowTouchUntilUp) {
-            // Consume the rest of the second tap so it cannot also click a control.
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                swallowTouchUntilUp = false;
+            if (gestureState == GESTURE_SWALLOWED) {
+                if (action == MotionEvent.ACTION_UP
+                        || action == MotionEvent.ACTION_CANCEL) {
+                    gestureState = GESTURE_NONE;
+                }
+                return true;
             }
-            return true;
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                gestureState = GESTURE_NONE;
+            }
+            return super.dispatchTouchEvent(ev);
         }
-        return super.dispatchTouchEvent(ev);
+
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                return handleGestureDown(ev);
+            case MotionEvent.ACTION_POINTER_DOWN:
+                if (gestureState == GESTURE_CONTROL) {
+                    return super.dispatchTouchEvent(ev);
+                }
+                // Second finger cancels any in-progress gesture without committing.
+                cancelActiveGesture();
+                gestureState = GESTURE_SWALLOWED;
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                return handleGestureMove(ev);
+            case MotionEvent.ACTION_UP:
+                return handleGestureUp(ev);
+            case MotionEvent.ACTION_CANCEL:
+                cancelActiveGesture();
+                boolean wasControl = gestureState == GESTURE_CONTROL;
+                gestureState = GESTURE_NONE;
+                return wasControl ? super.dispatchTouchEvent(ev) : true;
+            default:
+                return gestureState == GESTURE_CONTROL
+                        ? super.dispatchTouchEvent(ev) : true;
+        }
     }
 
-    /** Vertical swipes: left half sets brightness, right half sets volume. */
-    private boolean handleSwipe(@NonNull MotionEvent start, @NonNull MotionEvent move,
-                                float dx, float dy) {
-        if (playerView == null) {
-            return false;
-        }
-        int height = playerView.getHeight();
-        int width = playerView.getWidth();
-        if (height == 0 || move.getPointerCount() > 1
-                || (errorOverlay != null && errorOverlay.getVisibility() == View.VISIBLE)) {
-            return false;
-        }
-        if (!swiping) {
-            // Leave the top and bottom edges to system gestures and playback controls.
-            boolean atEdge = start.getY() < height * 0.1f || start.getY() > height * 0.85f;
-            float totalY = Math.abs(move.getY() - start.getY());
-            float totalX = Math.abs(move.getX() - start.getX());
-            if (atEdge || totalY < totalX * 1.5f || Math.abs(dy) < Math.abs(dx)) {
-                return false;
-            }
-            swiping = true;
-            swipeBrightness = start.getX() < width / 2f;
-            if (swipeBrightness) {
-                float current = getWindow().getAttributes().screenBrightness;
-                swipeLevel = current < 0 ? 0.5f : current;
+    /** Returns true when the DOWN is consumed by the gesture machine. */
+    private boolean handleGestureDown(@NonNull MotionEvent ev) {
+        long now = SystemClock.uptimeMillis();
+        float rawX = ev.getRawX();
+        float rawY = ev.getRawY();
+        double dx = rawX - previousDownRawX;
+        double dy = rawY - previousDownRawY;
+        boolean followUpTap = previousDownTime > 0
+                && now - previousDownTime <= ViewConfiguration.getDoubleTapTimeout()
+                && dx * dx + dy * dy <= (double) doubleTapSlop * doubleTapSlop;
+
+        gestureDownRawX = rawX;
+        gestureDownRawY = rawY;
+        gestureLastRawY = rawY;
+        previousDownTime = now;
+        previousDownRawX = rawX;
+        previousDownRawY = rawY;
+
+        if (followUpTap && !firstTapHitControl) {
+            // Second tap of a double-tap (or third, continuing): seek, and undo
+            // the controls toggle the first tap caused. This also applies when
+            // the tap lands on controls the first tap just revealed, matching
+            // the previous controller behaviour.
+            gestureState = GESTURE_SWALLOWED;
+            if (controlsVisibleBeforeFirstTap) {
+                showControls();
             } else {
-                AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
-                int max = audio == null ? 0
-                        : audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-                swipeLevel = max <= 0 ? 0f
-                        : (float) audio.getStreamVolume(AudioManager.STREAM_MUSIC) / max;
+                hideControls();
             }
+            handleDoubleTapSeek(rawX);
+            return true;
         }
-        swipeLevel = Math.max(0f, Math.min(1f, swipeLevel + dy / (height * 0.7f)));
+
+        controlsVisibleBeforeFirstTap = controlsVisible;
+        firstTapHitControl = controlsVisible && isPointOnControls(rawX, rawY);
+        if (firstTapHitControl) {
+            gestureState = GESTURE_CONTROL;
+            return super.dispatchTouchEvent(ev);
+        }
+        gestureState = GESTURE_TAP_CANDIDATE;
+        mainHandler.removeCallbacks(longPressRunnable);
+        mainHandler.postDelayed(longPressRunnable,
+                ViewConfiguration.getLongPressTimeout());
+        return true;
+    }
+
+    private boolean handleGestureMove(@NonNull MotionEvent ev) {
+        if (gestureState == GESTURE_CONTROL) {
+            return super.dispatchTouchEvent(ev);
+        }
+        if (gestureState == GESTURE_VERTICAL) {
+            applyVerticalSwipe(ev.getRawY());
+            return true;
+        }
+        if (gestureState == GESTURE_HORIZONTAL_SEEK) {
+            updateHorizontalSeekPreview(ev.getRawX());
+            return true;
+        }
+        if (gestureState != GESTURE_TAP_CANDIDATE) {
+            return true;
+        }
+        float dx = ev.getRawX() - gestureDownRawX;
+        float dy = ev.getRawY() - gestureDownRawY;
+        if (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop) {
+            mainHandler.removeCallbacks(longPressRunnable);
+        }
+        float threshold = Math.max(touchSlop * 2f, dp(24));
+        PlayerControlsLogic.GestureDirection direction =
+                PlayerControlsLogic.classifyGesture(dx, dy, threshold);
+        if (direction == PlayerControlsLogic.GestureDirection.NONE) {
+            return true;
+        }
+        previousDownTime = 0;
+        if (direction == PlayerControlsLogic.GestureDirection.VERTICAL) {
+            if (!startVerticalSwipe()) {
+                gestureState = GESTURE_SWALLOWED;
+                return true;
+            }
+            gestureState = GESTURE_VERTICAL;
+            applyVerticalSwipe(ev.getRawY());
+        } else {
+            if (!startHorizontalSeek()) {
+                gestureState = GESTURE_SWALLOWED;
+                return true;
+            }
+            gestureState = GESTURE_HORIZONTAL_SEEK;
+            updateHorizontalSeekPreview(ev.getRawX());
+        }
+        return true;
+    }
+
+    private boolean handleGestureUp(@NonNull MotionEvent ev) {
+        mainHandler.removeCallbacks(longPressRunnable);
+        int state = gestureState;
+        gestureState = GESTURE_NONE;
+        switch (state) {
+            case GESTURE_CONTROL:
+                return super.dispatchTouchEvent(ev);
+            case GESTURE_TAP_CANDIDATE: {
+                float dx = ev.getRawX() - gestureDownRawX;
+                float dy = ev.getRawY() - gestureDownRawY;
+                if (dx * dx + dy * dy <= (float) touchSlop * touchSlop * 4f) {
+                    if (controlsVisible) {
+                        hideControls();
+                    } else {
+                        showControls();
+                    }
+                }
+                return true;
+            }
+            case GESTURE_HORIZONTAL_SEEK:
+                if (player != null) {
+                    player.seekTo(horizontalSeekPreviewTarget);
+                    updateProgressViews();
+                }
+                hideFeedbackPillDelayed(SEEK_FEEDBACK_VISIBLE_MS);
+                scheduleHideControls();
+                return true;
+            case GESTURE_VERTICAL:
+                hideFeedbackPillDelayed(800);
+                scheduleHideControls();
+                return true;
+            case GESTURE_LONG_PRESS:
+                endLongPressSpeed();
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    /** Cancels an in-progress gesture without committing (multi-touch / cancel). */
+    private void cancelActiveGesture() {
+        mainHandler.removeCallbacks(longPressRunnable);
+        if (gestureState == GESTURE_LONG_PRESS) {
+            endLongPressSpeed();
+        } else if (gestureState == GESTURE_HORIZONTAL_SEEK
+                || gestureState == GESTURE_VERTICAL) {
+            hideFeedbackPillDelayed(0);
+            scheduleHideControls();
+        }
+    }
+
+    private void endLongPressSpeed() {
+        if (player != null) {
+            player.setPlaybackSpeed(speedBeforeLongPress);
+        }
+        hideFeedbackPillDelayed(0);
+        scheduleHideControls();
+    }
+
+    /**
+     * Vertical swipe setup: left half brightness, right half volume. The top
+     * and bottom edges stay free for system gestures and the control bars.
+     */
+    private boolean startVerticalSwipe() {
+        if (playerView == null || playerView.getHeight() == 0) {
+            return false;
+        }
+        int[] location = new int[2];
+        playerView.getLocationOnScreen(location);
+        float startY = gestureDownRawY - location[1];
+        int height = playerView.getHeight();
+        if (startY < height * 0.1f || startY > height * 0.85f) {
+            return false;
+        }
+        swipeBrightness = gestureDownRawX - location[0] < playerView.getWidth() / 2f;
+        if (swipeBrightness) {
+            float current = getWindow().getAttributes().screenBrightness;
+            swipeLevel = current < 0 ? 0.5f : current;
+        } else {
+            AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+            int max = audio == null ? 0
+                    : audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            swipeLevel = max <= 0 ? 0f
+                    : (float) audio.getStreamVolume(AudioManager.STREAM_MUSIC) / max;
+        }
+        gestureLastRawY = gestureDownRawY;
+        return true;
+    }
+
+    private void applyVerticalSwipe(float rawY) {
+        if (playerView == null || playerView.getHeight() == 0) {
+            return;
+        }
+        float delta = gestureLastRawY - rawY;
+        gestureLastRawY = rawY;
+        swipeLevel = Math.max(0f, Math.min(1f,
+                swipeLevel + delta / (playerView.getHeight() * 0.7f)));
         if (swipeBrightness) {
             WindowManager.LayoutParams params = getWindow().getAttributes();
             params.screenBrightness = Math.max(0.01f, swipeLevel);
@@ -815,24 +1074,157 @@ public class PlayerActivity extends AppCompatActivity {
                         Math.round(swipeLevel * max), 0);
             }
         }
-        if (seekFeedback != null) {
-            seekFeedback.removeCallbacks(hideSeekFeedbackRunnable);
-            seekFeedback.animate().cancel();
-            seekFeedback.setAlpha(1f);
-            seekFeedback.setScaleX(1f);
-            seekFeedback.setScaleY(1f);
-            seekFeedback.setVisibility(View.VISIBLE);
-            if (seekFeedbackIcon != null) {
+        showFeedbackPill(getString(swipeBrightness
+                        ? R.string.player_brightness : R.string.player_volume,
+                Math.round(swipeLevel * 100)), 0, 0);
+    }
+
+    private boolean startHorizontalSeek() {
+        if (player == null || !isSeekable()) {
+            return false;
+        }
+        horizontalSeekStartPosition = player.getCurrentPosition();
+        horizontalSeekPreviewTarget = horizontalSeekStartPosition;
+        cancelHideControlsTimer();
+        return true;
+    }
+
+    private void updateHorizontalSeekPreview(float rawX) {
+        if (player == null || playerView == null) {
+            return;
+        }
+        long duration = player.getDuration();
+        horizontalSeekPreviewTarget = PlayerControlsLogic.horizontalSeekTarget(
+                horizontalSeekStartPosition, rawX - gestureDownRawX,
+                playerView.getWidth(), duration);
+        long delta = horizontalSeekPreviewTarget - horizontalSeekStartPosition;
+        String text = PlayerControlsLogic.formatTime(horizontalSeekPreviewTarget)
+                + " / " + PlayerControlsLogic.formatTime(duration)
+                + " (" + PlayerControlsLogic.formatSignedDelta(delta) + ")";
+        showFeedbackPill(text, delta < 0
+                ? R.drawable.ic_player_fast_rewind
+                : R.drawable.ic_player_fast_forward, 0);
+    }
+
+    private void handleDoubleTapSeek(float rawX) {
+        if (player == null || playerView == null || !isSeekable()) {
+            return;
+        }
+        int state = player.getPlaybackState();
+        if (state == Player.STATE_IDLE) {
+            return;
+        }
+        int[] location = new int[2];
+        playerView.getLocationOnScreen(location);
+        boolean forward = rawX - location[0] >= playerView.getWidth() / 2f;
+        long target = PlayerControlsLogic.stepSeekTarget(
+                player.getCurrentPosition(),
+                forward ? DOUBLE_TAP_SEEK_MS : -DOUBLE_TAP_SEEK_MS,
+                player.getDuration());
+        player.seekTo(target);
+        if (state == Player.STATE_ENDED) {
+            player.play();
+        }
+        showSeekFeedback(forward);
+        updateProgressViews();
+    }
+
+    /** True when the point lands on an interactive control in the overlay. */
+    private boolean isPointOnControls(float rawX, float rawY) {
+        return controlsOverlay != null
+                && isPointOnControl(controlsOverlay, rawX, rawY);
+    }
+
+    private boolean isPointOnControl(@NonNull View view, float rawX, float rawY) {
+        if (view.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        boolean interactive = view.isClickable() || view.isLongClickable()
+                || view instanceof SeekBar || view instanceof HorizontalScrollView;
+        if (interactive && view != controlsOverlay
+                && isPointOnView(view, rawX, rawY)) {
+            return true;
+        }
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup) view;
+            for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                if (isPointOnControl(group.getChildAt(i), rawX, rawY)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isPointOnView(@Nullable View view, float rawX, float rawY) {
+        if (view == null || view.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        int[] location = new int[2];
+        view.getLocationOnScreen(location);
+        return rawX >= location[0] && rawX <= location[0] + view.getWidth()
+                && rawY >= location[1] && rawY <= location[1] + view.getHeight();
+    }
+
+    private void showSeekFeedback(boolean forward) {
+        showFeedbackPill((forward ? "+" : "-") + (DOUBLE_TAP_SEEK_MS / 1000L) + "s",
+                forward ? R.drawable.ic_player_fast_forward
+                        : R.drawable.ic_player_fast_rewind,
+                SEEK_FEEDBACK_VISIBLE_MS);
+    }
+
+    /**
+     * Center feedback pill. {@code iconRes} 0 hides the icon;
+     * {@code visibleMs} 0 keeps it up until {@link #hideFeedbackPillDelayed}.
+     */
+    private void showFeedbackPill(@NonNull String text, int iconRes, long visibleMs) {
+        if (seekFeedback == null) {
+            return;
+        }
+        seekFeedback.animate().cancel();
+        seekFeedback.removeCallbacks(hideSeekFeedbackRunnable);
+        if (seekFeedbackIcon != null) {
+            if (iconRes != 0) {
+                seekFeedbackIcon.setImageResource(iconRes);
+                seekFeedbackIcon.setVisibility(View.VISIBLE);
+            } else {
                 seekFeedbackIcon.setVisibility(View.GONE);
             }
-            if (seekFeedbackText != null) {
-                seekFeedbackText.setText(getString(swipeBrightness
-                        ? R.string.player_brightness : R.string.player_volume,
-                        Math.round(swipeLevel * 100)));
-            }
-            seekFeedback.postDelayed(hideSeekFeedbackRunnable, 800);
         }
-        return true;
+        if (seekFeedbackText != null) {
+            seekFeedbackText.setText(text);
+        }
+        boolean wasVisible = seekFeedback.getVisibility() == View.VISIBLE;
+        seekFeedback.setVisibility(View.VISIBLE);
+        seekFeedback.setAlpha(1f);
+        if (!wasVisible) {
+            seekFeedback.setScaleX(0.92f);
+            seekFeedback.setScaleY(0.92f);
+            seekFeedback.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+        } else {
+            seekFeedback.setScaleX(1f);
+            seekFeedback.setScaleY(1f);
+        }
+        if (visibleMs > 0) {
+            seekFeedback.postDelayed(hideSeekFeedbackRunnable, visibleMs);
+        }
+    }
+
+    private void hideFeedbackPillDelayed(long delayMs) {
+        if (seekFeedback == null) {
+            return;
+        }
+        seekFeedback.removeCallbacks(hideSeekFeedbackRunnable);
+        if (delayMs <= 0) {
+            seekFeedback.animate().cancel();
+            seekFeedback.setVisibility(View.GONE);
+        } else {
+            seekFeedback.postDelayed(hideSeekFeedbackRunnable, delayMs);
+        }
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
     /** Resume positions are keyed by a hash so signed media URLs are never stored. */
@@ -912,138 +1304,744 @@ public class PlayerActivity extends AppCompatActivity {
     public void onPictureInPictureModeChanged(boolean inPip,
                                               @NonNull android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(inPip, config);
-        if (playerView != null) {
-            playerView.setUseController(!inPip);
-        }
+        this.inPip = inPip;
         if (inPip) {
-            if (playerTitle != null) {
-                playerTitle.setVisibility(View.GONE);
+            // No custom controls in PiP; the system PiP UI owns playback there.
+            hideControls();
+            if (unlockBtn != null) {
+                unlockBtn.setVisibility(View.GONE);
             }
             if (seekFeedback != null) {
                 seekFeedback.setVisibility(View.GONE);
             }
         } else {
             enterImmersive();
+            if (locked) {
+                if (unlockBtn != null) {
+                    unlockBtn.setVisibility(View.VISIBLE);
+                }
+            } else {
+                showControls();
+            }
         }
     }
 
-    private boolean handleDoubleTapSeek(@NonNull MotionEvent e) {
-        if (player == null || playerView == null) {
-            return false;
+    // ---------------------------------------------------------------------------------
+    // Custom controls overlay
+    // ---------------------------------------------------------------------------------
+
+    private static final long CONTROLS_HIDE_DELAY_MS = 3000L;
+    private static final int SEEK_BAR_MAX = 1000;
+
+    private void setupControls() {
+        controlsOverlay = findViewById(R.id.controlsOverlay);
+        playPauseBtn = findViewById(R.id.playerPlayPauseBtn);
+        rewindBtn = findViewById(R.id.playerRewindBtn);
+        forwardBtn = findViewById(R.id.playerForwardBtn);
+        subtitleBtn = findViewById(R.id.playerSubtitleBtn);
+        unlockBtn = findViewById(R.id.playerUnlockBtn);
+        seekBar = findViewById(R.id.playerSeekBar);
+        currentTimeText = findViewById(R.id.playerCurrentTime);
+        durationText = findViewById(R.id.playerDuration);
+        liveBadge = findViewById(R.id.playerLiveBadge);
+        speedLabel = findViewById(R.id.playerSpeedLabel);
+        qualityLabel = findViewById(R.id.playerQualityLabel);
+        aspectLabel = findViewById(R.id.playerAspectLabel);
+
+        findViewById(R.id.playerBackBtn).setOnClickListener(v -> finish());
+        findViewById(R.id.playerAudioBtn).setOnClickListener(v -> showAudioSheet());
+        subtitleBtn.setOnClickListener(v -> showSubtitleSheet());
+        findViewById(R.id.playerSettingsBtn).setOnClickListener(v -> showSettingsSheet());
+        playPauseBtn.setOnClickListener(v -> togglePlayPause());
+        rewindBtn.setOnClickListener(v -> seekBy(-DOUBLE_TAP_SEEK_MS));
+        forwardBtn.setOnClickListener(v -> seekBy(DOUBLE_TAP_SEEK_MS));
+        findViewById(R.id.playerLockBtn).setOnClickListener(v -> lockControls());
+        unlockBtn.setOnClickListener(v -> unlockControls());
+        findViewById(R.id.playerSpeedBtn).setOnClickListener(v -> showSpeedSheet());
+        findViewById(R.id.playerQualityBtn).setOnClickListener(v -> showQualitySheet());
+        findViewById(R.id.playerAspectBtn).setOnClickListener(v -> cycleAspectMode());
+        findViewById(R.id.playerRotateBtn).setOnClickListener(v -> toggleOrientation());
+        findViewById(R.id.playerPipBtn).setOnClickListener(v -> enterPipManually());
+
+        seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                if (fromUser && player != null) {
+                    long target = PlayerControlsLogic.seekBarPosition(
+                            progress, SEEK_BAR_MAX, player.getDuration());
+                    currentTimeText.setText(PlayerControlsLogic.formatTime(target));
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar bar) {
+                scrubbing = true;
+                cancelHideControlsTimer();
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar bar) {
+                scrubbing = false;
+                if (player != null && isSeekable()) {
+                    player.seekTo(PlayerControlsLogic.seekBarPosition(
+                            bar.getProgress(), SEEK_BAR_MAX, player.getDuration()));
+                    if (player.getPlaybackState() == Player.STATE_ENDED) {
+                        player.play();
+                    }
+                }
+                updateProgressViews();
+                scheduleHideControls();
+            }
+        });
+        controlsVisible = true;
+        updateControls();
+    }
+
+    private void showControls() {
+        if (locked || inPip || controlsOverlay == null) {
+            return;
         }
-        if (errorOverlay != null && errorOverlay.getVisibility() == View.VISIBLE) {
-            return false;
+        controlsVisible = true;
+        controlsOverlay.setVisibility(View.VISIBLE);
+        updateControls();
+        mainHandler.removeCallbacks(progressRunnable);
+        if (activityStarted) {
+            mainHandler.post(progressRunnable);
         }
-        if (controlsVisibleOnFirstTap && isTapOnPlayerControls(e)) {
-            return false;
+        scheduleHideControls();
+    }
+
+    private void hideControls() {
+        controlsVisible = false;
+        cancelHideControlsTimer();
+        mainHandler.removeCallbacks(progressRunnable);
+        if (controlsOverlay != null) {
+            controlsOverlay.setVisibility(View.GONE);
         }
-        int state = player.getPlaybackState();
-        if (state == Player.STATE_IDLE) {
-            return false;
+    }
+
+    /** Auto-hide after 3s, but never while paused, scrubbing or a sheet is open. */
+    private void scheduleHideControls() {
+        cancelHideControlsTimer();
+        if (controlsVisible && !locked && !sheetOpen && !scrubbing
+                && player != null && player.isPlaying()) {
+            mainHandler.postDelayed(hideControlsRunnable, CONTROLS_HIDE_DELAY_MS);
+        }
+    }
+
+    private void cancelHideControlsTimer() {
+        mainHandler.removeCallbacks(hideControlsRunnable);
+    }
+
+    private boolean isSeekable() {
+        return player != null && player.isCurrentMediaItemSeekable()
+                && player.getDuration() != C.TIME_UNSET && player.getDuration() > 0;
+    }
+
+    private boolean isLive() {
+        return player != null && player.isCurrentMediaItemLive();
+    }
+
+    /** Refreshes icons, labels, live/seekable state. Cheap enough per event. */
+    private void updateControls() {
+        if (controlsOverlay == null) {
+            return;
+        }
+        boolean playing = player != null && player.isPlaying();
+        playPauseBtn.setImageResource(playing
+                ? androidx.media3.ui.R.drawable.exo_ic_pause_circle_filled
+                : androidx.media3.ui.R.drawable.exo_ic_play_circle_filled);
+        playPauseBtn.setContentDescription(
+                getString(playing ? R.string.player_pause : R.string.player_play));
+
+        boolean seekable = isSeekable();
+        rewindBtn.setEnabled(seekable);
+        forwardBtn.setEnabled(seekable);
+        rewindBtn.setAlpha(seekable ? 1f : 0.35f);
+        forwardBtn.setAlpha(seekable ? 1f : 0.35f);
+        seekBar.setEnabled(seekable);
+        seekBar.setAlpha(seekable ? 1f : 0.35f);
+
+        boolean live = isLive();
+        liveBadge.setVisibility(live ? View.VISIBLE : View.GONE);
+        durationText.setVisibility(live ? View.GONE : View.VISIBLE);
+        if (!live) {
+            long duration = player == null ? C.TIME_UNSET : player.getDuration();
+            durationText.setText(PlayerControlsLogic.formatTime(
+                    duration == C.TIME_UNSET ? -1 : duration));
         }
 
-        int[] location = new int[2];
-        playerView.getLocationOnScreen(location);
-        float tapX = e.getRawX() - location[0];
-        boolean forward = tapX >= playerView.getWidth() / 2f;
+        speedLabel.setText(PlayerControlsLogic.formatSpeed(userSpeed));
+        aspectLabel.setText(aspectModeName(aspectMode));
+        qualityLabel.setText(currentQualityLabel());
+        subtitleBtn.setImageResource(isSubtitleOff()
+                ? androidx.media3.ui.R.drawable.exo_ic_subtitle_off : androidx.media3.ui.R.drawable.exo_ic_subtitle_on);
+        updateProgressViews();
+    }
 
-        long position = player.getCurrentPosition();
+    /** Position / buffered / time texts; driven by the visible-only loop. */
+    private void updateProgressViews() {
+        if (player == null || seekBar == null) {
+            return;
+        }
         long duration = player.getDuration();
-        long target = forward ? position + DOUBLE_TAP_SEEK_MS : position - DOUBLE_TAP_SEEK_MS;
-        if (target < 0) {
-            target = 0;
+        long position = Math.max(0, player.getCurrentPosition());
+        if (!scrubbing) {
+            currentTimeText.setText(PlayerControlsLogic.formatTime(position));
+            seekBar.setProgress(PlayerControlsLogic.seekBarProgress(
+                    position, duration, SEEK_BAR_MAX));
         }
-        if (duration != C.TIME_UNSET && duration > 0 && target > duration) {
-            target = duration;
+        seekBar.setSecondaryProgress(PlayerControlsLogic.seekBarProgress(
+                Math.max(0, player.getBufferedPosition()), duration, SEEK_BAR_MAX));
+    }
+
+    private void togglePlayPause() {
+        if (player == null) {
+            return;
         }
-        player.seekTo(target);
-        if (state == Player.STATE_ENDED) {
+        if (player.isPlaying()) {
+            player.pause();
+        } else {
+            if (player.getPlaybackState() == Player.STATE_ENDED) {
+                player.seekTo(0);
+            }
             player.play();
         }
-        showSeekFeedback(forward);
-        doubleTapHandled = true;
+        updateControls();
+        scheduleHideControls();
+    }
+
+    private void seekBy(long deltaMs) {
+        if (player == null || !isSeekable()) {
+            return;
+        }
+        player.seekTo(PlayerControlsLogic.stepSeekTarget(
+                player.getCurrentPosition(), deltaMs, player.getDuration()));
+        if (player.getPlaybackState() == Player.STATE_ENDED && deltaMs < 0) {
+            player.play();
+        }
+        showSeekFeedback(deltaMs > 0);
+        updateProgressViews();
+        scheduleHideControls();
+    }
+
+    private void lockControls() {
+        locked = true;
+        hideControls();
+        unlockBtn.setVisibility(View.VISIBLE);
+        Toast.makeText(this, R.string.player_locked, Toast.LENGTH_SHORT).show();
+    }
+
+    private void unlockControls() {
+        locked = false;
+        unlockBtn.setVisibility(View.GONE);
+        showControls();
+    }
+
+    private void toggleOrientation() {
+        int orientation = getResources().getConfiguration().orientation;
+        setRequestedOrientation(orientation == Configuration.ORIENTATION_LANDSCAPE
+                ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        showControls();
+    }
+
+    private void enterPipManually() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || player == null
+                || !getPackageManager().hasSystemFeature(
+                        android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            return;
+        }
+        try {
+            enterPictureInPictureMode(new android.app.PictureInPictureParams.Builder()
+                    .setAspectRatio(pipAspectRatio())
+                    .build());
+        } catch (IllegalStateException | IllegalArgumentException ignored) {
+            // Picture-in-picture is turned off for this app.
+        }
+    }
+
+    // ------------------------------------------------------------------ aspect
+
+    private void cycleAspectMode() {
+        applyAspectMode(PlayerControlsLogic.nextAspectMode(aspectMode));
+        showFeedbackPill(aspectModeName(aspectMode), 0, SEEK_FEEDBACK_VISIBLE_MS);
+        scheduleHideControls();
+    }
+
+    private void applyAspectMode(int mode) {
+        aspectMode = mode;
+        if (playerView != null) {
+            playerView.setResizeMode(mode);
+        }
+        if (aspectLabel != null) {
+            aspectLabel.setText(aspectModeName(mode));
+        }
+    }
+
+    @NonNull
+    private String aspectModeName(int mode) {
+        if (mode == PlayerControlsLogic.ASPECT_FILL) {
+            return getString(R.string.player_aspect_fill);
+        }
+        if (mode == PlayerControlsLogic.ASPECT_ZOOM) {
+            return getString(R.string.player_aspect_zoom);
+        }
+        return getString(R.string.player_aspect_fit);
+    }
+
+    // ------------------------------------------------------------------ sheets
+
+    private static final class SheetOption {
+        final String label;
+        @Nullable
+        final String detail;
+        final boolean checked;
+        final boolean enabled;
+        @Nullable
+        final Runnable action;
+
+        SheetOption(String label, @Nullable String detail, boolean checked,
+                    boolean enabled, @Nullable Runnable action) {
+            this.label = label;
+            this.detail = detail;
+            this.checked = checked;
+            this.enabled = enabled;
+            this.action = action;
+        }
+    }
+
+    /** Bottom sheet (app style) listing options with a tick on the current one. */
+    private void showOptionsSheet(@NonNull String title,
+                                  @NonNull List<SheetOption> options) {
+        if (optionsSheet != null) {
+            optionsSheet.dismiss();
+        }
+        MTBottomSheetDialog dialog = new MTBottomSheetDialog(this);
+        View content = getLayoutInflater().inflate(
+                R.layout.bottom_sheet_player_options, null);
+        TextView titleView = content.findViewById(R.id.playerSheetTitle);
+        titleView.setText(title);
+        LinearLayout list = content.findViewById(R.id.playerSheetList);
+        int accent = resolveThemeColor(androidx.appcompat.R.attr.colorPrimary);
+        int onSurface = resolveThemeColor(
+                com.google.android.material.R.attr.colorOnSurface);
+        int onSurfaceVariant = resolveThemeColor(
+                com.google.android.material.R.attr.colorOnSurfaceVariant);
+
+        for (SheetOption option : options) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(52));
+            row.setPadding(dp(20), dp(6), dp(16), dp(6));
+            row.setAlpha(option.enabled ? 1f : 0.5f);
+
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            TextView label = new TextView(this);
+            label.setText(option.label);
+            label.setTextSize(16);
+            label.setTextColor(onSurface);
+            texts.addView(label);
+            if (option.detail != null && !option.detail.isEmpty()) {
+                TextView detail = new TextView(this);
+                detail.setText(option.detail);
+                detail.setTextSize(13);
+                detail.setTextColor(onSurfaceVariant);
+                texts.addView(detail);
+            }
+            row.addView(texts);
+
+            ImageView check = new ImageView(this);
+            check.setImageResource(androidx.media3.ui.R.drawable.exo_ic_check);
+            check.setColorFilter(accent);
+            check.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
+            check.setVisibility(option.checked ? View.VISIBLE : View.INVISIBLE);
+            row.addView(check);
+
+            if (option.enabled && option.action != null) {
+                TypedValue ripple = new TypedValue();
+                getTheme().resolveAttribute(
+                        android.R.attr.selectableItemBackground, ripple, true);
+                row.setBackgroundResource(ripple.resourceId);
+                row.setClickable(true);
+                row.setFocusable(true);
+                row.setOnClickListener(v -> {
+                    dialog.dismiss();
+                    option.action.run();
+                });
+            }
+            list.addView(row);
+        }
+
+        dialog.setContentView(content);
+        dialog.setOnDismissListener(d -> {
+            if (optionsSheet == dialog) {
+                optionsSheet = null;
+                sheetOpen = false;
+                scheduleHideControls();
+            }
+        });
+        optionsSheet = dialog;
+        sheetOpen = true;
+        cancelHideControlsTimer();
+        dialog.show();
+    }
+
+    private int resolveThemeColor(int attr) {
+        TypedValue value = new TypedValue();
+        getTheme().resolveAttribute(attr, value, true);
+        return value.data;
+    }
+
+    private void showSettingsSheet() {
+        List<SheetOption> options = new ArrayList<>();
+        options.add(new SheetOption(getString(R.string.player_quality),
+                currentQualityLabel(), false, true, this::showQualitySheet));
+        options.add(new SheetOption(getString(R.string.player_speed),
+                PlayerControlsLogic.formatSpeed(userSpeed), false, true,
+                this::showSpeedSheet));
+        options.add(new SheetOption(getString(R.string.player_aspect),
+                aspectModeName(aspectMode), false, true, this::showAspectSheet));
+        options.add(new SheetOption(getString(R.string.player_audio),
+                currentAudioLabel(), false, true, this::showAudioSheet));
+        options.add(new SheetOption(getString(R.string.player_subtitles),
+                currentSubtitleLabel(), false, true, this::showSubtitleSheet));
+        showOptionsSheet(getString(R.string.settings), options);
+    }
+
+    private void showAspectSheet() {
+        // Values mirror androidx.media3.ui.AspectRatioFrameLayout resize modes
+        // (fully qualified there; this package has its own AspectRatioFrameLayout).
+        int[] modes = {PlayerControlsLogic.ASPECT_FIT,
+                PlayerControlsLogic.ASPECT_FILL,
+                PlayerControlsLogic.ASPECT_ZOOM};
+        List<SheetOption> options = new ArrayList<>();
+        for (int mode : modes) {
+            options.add(new SheetOption(aspectModeName(mode), null,
+                    mode == aspectMode, true, () -> {
+                applyAspectMode(mode);
+                scheduleHideControls();
+            }));
+        }
+        showOptionsSheet(getString(R.string.player_aspect), options);
+    }
+
+    private void showSpeedSheet() {
+        int current = PlayerControlsLogic.nearestSpeedIndex(userSpeed);
+        List<SheetOption> options = new ArrayList<>();
+        for (int i = 0; i < PlayerControlsLogic.SPEED_OPTIONS.length; i++) {
+            float speed = PlayerControlsLogic.SPEED_OPTIONS[i];
+            options.add(new SheetOption(
+                    PlayerControlsLogic.formatSpeed(speed), null, i == current, true,
+                    () -> {
+                        userSpeed = speed;
+                        if (player != null) {
+                            player.setPlaybackSpeed(speed);
+                        }
+                        updateControls();
+                        scheduleHideControls();
+                    }));
+        }
+        showOptionsSheet(getString(R.string.player_speed), options);
+    }
+
+    // ------------------------------------------------------------- track lists
+
+    @NonNull
+    private List<PlayerControlsLogic.VideoTrackInfo> collectVideoTracks() {
+        List<PlayerControlsLogic.VideoTrackInfo> result = new ArrayList<>();
+        if (player == null) {
+            return result;
+        }
+        List<Tracks.Group> groups = player.getCurrentTracks().getGroups();
+        for (int g = 0; g < groups.size(); g++) {
+            Tracks.Group group = groups.get(g);
+            if (group.getType() != C.TRACK_TYPE_VIDEO) {
+                continue;
+            }
+            for (int t = 0; t < group.length; t++) {
+                Format format = group.getTrackFormat(t);
+                result.add(new PlayerControlsLogic.VideoTrackInfo(g, t,
+                        format.width, format.height, format.bitrate,
+                        group.isTrackSupported(t), group.isTrackSelected(t)));
+            }
+        }
+        return result;
+    }
+
+    @NonNull
+    private List<PlayerControlsLogic.TrackInfo> collectTracks(int trackType) {
+        List<PlayerControlsLogic.TrackInfo> result = new ArrayList<>();
+        if (player == null) {
+            return result;
+        }
+        List<Tracks.Group> groups = player.getCurrentTracks().getGroups();
+        for (int g = 0; g < groups.size(); g++) {
+            Tracks.Group group = groups.get(g);
+            if (group.getType() != trackType) {
+                continue;
+            }
+            for (int t = 0; t < group.length; t++) {
+                Format format = group.getTrackFormat(t);
+                result.add(new PlayerControlsLogic.TrackInfo(g, t,
+                        format.language, format.label, format.channelCount,
+                        format.bitrate, group.isTrackSupported(t),
+                        group.isTrackSelected(t)));
+            }
+        }
+        return result;
+    }
+
+    @Nullable
+    private Tracks.Group groupAt(int groupIndex) {
+        if (player == null) {
+            return null;
+        }
+        List<Tracks.Group> groups = player.getCurrentTracks().getGroups();
+        return groupIndex >= 0 && groupIndex < groups.size()
+                ? groups.get(groupIndex) : null;
+    }
+
+    @Nullable
+    private TrackSelectionOverride overrideForType(int trackType) {
+        if (player == null) {
+            return null;
+        }
+        for (TrackSelectionOverride override
+                : player.getTrackSelectionParameters().overrides.values()) {
+            if (override.getType() == trackType) {
+                return override;
+            }
+        }
+        return null;
+    }
+
+    /** Dimension cap currently forcing quality, or 0 when on Auto. */
+    private int forcedQualityDimension() {
+        TrackSelectionOverride override = overrideForType(C.TRACK_TYPE_VIDEO);
+        if (override != null && !override.trackIndices.isEmpty()) {
+            Format format = override.mediaTrackGroup.getFormat(override.trackIndices.get(0));
+            int dimension = Math.min(
+                    format.width > 0 ? format.width : format.height,
+                    format.height > 0 ? format.height : format.width);
+            if (dimension > 0) {
+                return dimension;
+            }
+        }
+        if (player != null) {
+            TrackSelectionParameters params = player.getTrackSelectionParameters();
+            if (params.maxVideoWidth != Integer.MAX_VALUE
+                    && params.maxVideoHeight != Integer.MAX_VALUE) {
+                return Math.min(params.maxVideoWidth, params.maxVideoHeight);
+            }
+        }
+        return 0;
+    }
+
+    @NonNull
+    private String currentQualityLabel() {
+        int forced = forcedQualityDimension();
+        return forced > 0 ? forced + "p" : getString(R.string.player_auto);
+    }
+
+    private void showQualitySheet() {
+        List<PlayerControlsLogic.QualityOption> qualities =
+                PlayerControlsLogic.buildQualityOptions(collectVideoTracks());
+        int forced = forcedQualityDimension();
+        List<SheetOption> options = new ArrayList<>();
+        options.add(new SheetOption(getString(R.string.player_auto), null,
+                forced == 0, true, () -> applyQuality(null)));
+        if (qualities.isEmpty()) {
+            options.add(new SheetOption(
+                    getString(R.string.player_no_quality_options), null,
+                    false, false, null));
+        }
+        for (PlayerControlsLogic.QualityOption quality : qualities) {
+            options.add(new SheetOption(quality.label,
+                    PlayerControlsLogic.qualityDetail(quality.representative),
+                    quality.dimension == forced, true,
+                    () -> applyQuality(quality)));
+        }
+        showOptionsSheet(getString(R.string.player_quality), options);
+    }
+
+    /**
+     * Applies a quality choice: Auto clears the override and size constraint;
+     * a resolution pins that exact track and also caps maxVideoSize, so the
+     * cap survives a reload where the old track group no longer matches.
+     */
+    private void applyQuality(@Nullable PlayerControlsLogic.QualityOption quality) {
+        if (player == null) {
+            return;
+        }
+        TrackSelectionParameters.Builder builder =
+                player.getTrackSelectionParameters().buildUpon();
+        if (quality == null) {
+            builder.clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                    .clearVideoSizeConstraints();
+        } else {
+            PlayerControlsLogic.VideoTrackInfo track = quality.representative;
+            Tracks.Group group = groupAt(track.groupIndex);
+            if (group != null) {
+                builder.setOverrideForType(new TrackSelectionOverride(
+                        group.getMediaTrackGroup(), track.trackIndex));
+            }
+            if (track.width > 0 && track.height > 0) {
+                builder.setMaxVideoSize(track.width, track.height);
+            }
+        }
+        player.setTrackSelectionParameters(builder.build());
+        updateControls();
+        scheduleHideControls();
+    }
+
+    private void showAudioSheet() {
+        List<PlayerControlsLogic.TrackInfo> tracks =
+                collectTracks(C.TRACK_TYPE_AUDIO);
+        List<SheetOption> options = new ArrayList<>();
+        if (tracks.isEmpty()) {
+            options.add(new SheetOption(getString(R.string.player_no_audio_tracks),
+                    null, false, false, null));
+        }
+        for (int i = 0; i < tracks.size(); i++) {
+            PlayerControlsLogic.TrackInfo track = tracks.get(i);
+            options.add(new SheetOption(
+                    PlayerControlsLogic.trackLabel(track, "Audio", i), null,
+                    track.selected, track.supported,
+                    () -> applyTrackSelection(C.TRACK_TYPE_AUDIO, track)));
+        }
+        showOptionsSheet(getString(R.string.player_audio), options);
+    }
+
+    private boolean isSubtitleOff() {
+        if (player == null) {
+            return true;
+        }
+        if (player.getTrackSelectionParameters().disabledTrackTypes
+                .contains(C.TRACK_TYPE_TEXT)) {
+            return true;
+        }
+        for (PlayerControlsLogic.TrackInfo track : collectTracks(C.TRACK_TYPE_TEXT)) {
+            if (track.selected) {
+                return false;
+            }
+        }
         return true;
     }
 
-    /** True when the touch lands on an interactive playback control. */
-    private boolean isTapOnPlayerControls(@NonNull MotionEvent e) {
-        if (playerView == null || !playerView.isControllerFullyVisible()) {
-            return false;
+    private void showSubtitleSheet() {
+        List<PlayerControlsLogic.TrackInfo> tracks =
+                collectTracks(C.TRACK_TYPE_TEXT);
+        boolean off = isSubtitleOff();
+        List<SheetOption> options = new ArrayList<>();
+        options.add(new SheetOption(getString(R.string.player_off), null, off, true,
+                () -> {
+                    if (player != null) {
+                        player.setTrackSelectionParameters(
+                                player.getTrackSelectionParameters().buildUpon()
+                                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                                        .build());
+                    }
+                    updateControls();
+                    scheduleHideControls();
+                }));
+        if (tracks.isEmpty()) {
+            options.add(new SheetOption(
+                    getString(R.string.player_no_subtitle_tracks), null,
+                    false, false, null));
         }
-        View controller = playerView.findViewById(
-                androidx.media3.ui.R.id.exo_controller);
-        if (controller == null || controller.getVisibility() != View.VISIBLE) {
-            return false;
+        for (int i = 0; i < tracks.size(); i++) {
+            PlayerControlsLogic.TrackInfo track = tracks.get(i);
+            options.add(new SheetOption(
+                    PlayerControlsLogic.trackLabel(track, "Subtitle", i), null,
+                    !off && track.selected, track.supported,
+                    () -> applyTrackSelection(C.TRACK_TYPE_TEXT, track)));
         }
-        int[] rootLoc = new int[2];
-        playerView.getLocationOnScreen(rootLoc);
-        float x = e.getRawX() - rootLoc[0];
-        float y = e.getRawY() - rootLoc[1];
-        return isPointOnControl(controller, playerView, rootLoc, x, y);
+        showOptionsSheet(getString(R.string.player_subtitles), options);
     }
 
-    private boolean isPointOnControl(@NonNull View view, @NonNull View root,
-                                     @NonNull int[] rootLoc, float x, float y) {
-        if (view.getVisibility() != View.VISIBLE) {
-            return false;
-        }
-        if (view != root) {
-            int[] loc = new int[2];
-            view.getLocationOnScreen(loc);
-            float left = loc[0] - rootLoc[0];
-            float top = loc[1] - rootLoc[1];
-            if (x < left || x > left + view.getWidth()
-                    || y < top || y > top + view.getHeight()) {
-                return false;
-            }
-            int id = view.getId();
-            if (view.isClickable() || view.isLongClickable()
-                    || id == androidx.media3.ui.R.id.exo_bottom_bar
-                    || id == androidx.media3.ui.R.id.exo_progress
-                    || id == androidx.media3.ui.R.id.exo_progress_placeholder) {
-                return true;
-            }
-        }
-        if (view instanceof android.view.ViewGroup) {
-            android.view.ViewGroup group = (android.view.ViewGroup) view;
-            for (int i = group.getChildCount() - 1; i >= 0; i--) {
-                if (isPointOnControl(group.getChildAt(i), root, rootLoc, x, y)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private void showSeekFeedback(boolean forward) {
-        if (seekFeedbackIcon != null) {
-            seekFeedbackIcon.setVisibility(View.VISIBLE);
-        }
-        if (seekFeedback == null) {
+    private void applyTrackSelection(int trackType,
+                                     @NonNull PlayerControlsLogic.TrackInfo track) {
+        if (player == null) {
             return;
         }
-        if (seekFeedbackIcon != null) {
-            seekFeedbackIcon.setImageResource(forward
-                    ? R.drawable.ic_player_fast_forward
-                    : R.drawable.ic_player_fast_rewind);
+        Tracks.Group group = groupAt(track.groupIndex);
+        if (group == null) {
+            return;
         }
-        if (seekFeedbackText != null) {
-            seekFeedbackText.setText((forward ? "+" : "-")
-                    + (DOUBLE_TAP_SEEK_MS / 1000L) + "s");
+        TrackSelectionParameters.Builder builder =
+                player.getTrackSelectionParameters().buildUpon()
+                        .setTrackTypeDisabled(trackType, false)
+                        .setOverrideForType(new TrackSelectionOverride(
+                                group.getMediaTrackGroup(), track.trackIndex));
+        // Preferred language keeps the choice across reloads where the exact
+        // track group is rebuilt (retry / header or MIME fallback).
+        if (track.language != null && !track.language.isEmpty()
+                && !"und".equalsIgnoreCase(track.language)) {
+            if (trackType == C.TRACK_TYPE_AUDIO) {
+                builder.setPreferredAudioLanguage(track.language);
+            } else if (trackType == C.TRACK_TYPE_TEXT) {
+                builder.setPreferredTextLanguage(track.language);
+            }
         }
-        seekFeedback.animate().cancel();
-        seekFeedback.removeCallbacks(hideSeekFeedbackRunnable);
-        seekFeedback.setVisibility(View.VISIBLE);
-        seekFeedback.setAlpha(0f);
-        seekFeedback.setScaleX(0.92f);
-        seekFeedback.setScaleY(0.92f);
-        seekFeedback.animate()
-                .alpha(1f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .setDuration(120)
-                .start();
-        seekFeedback.postDelayed(hideSeekFeedbackRunnable, SEEK_FEEDBACK_VISIBLE_MS);
+        player.setTrackSelectionParameters(builder.build());
+        updateControls();
+        scheduleHideControls();
+    }
+
+    @NonNull
+    private String currentAudioLabel() {
+        List<PlayerControlsLogic.TrackInfo> tracks =
+                collectTracks(C.TRACK_TYPE_AUDIO);
+        for (int i = 0; i < tracks.size(); i++) {
+            if (tracks.get(i).selected) {
+                return PlayerControlsLogic.trackLabel(tracks.get(i), "Audio", i);
+            }
+        }
+        return tracks.isEmpty() ? getString(R.string.player_no_audio_tracks) : "-";
+    }
+
+    @NonNull
+    private String currentSubtitleLabel() {
+        if (isSubtitleOff()) {
+            return getString(R.string.player_off);
+        }
+        List<PlayerControlsLogic.TrackInfo> tracks =
+                collectTracks(C.TRACK_TYPE_TEXT);
+        for (int i = 0; i < tracks.size(); i++) {
+            if (tracks.get(i).selected) {
+                return PlayerControlsLogic.trackLabel(tracks.get(i), "Subtitle", i);
+            }
+        }
+        return getString(R.string.player_off);
+    }
+
+    // ---------------------------------------------------------- network retry
+
+    private void cancelPendingRetry() {
+        if (pendingRetryRunnable != null) {
+            mainHandler.removeCallbacks(pendingRetryRunnable);
+            pendingRetryRunnable = null;
+        }
+    }
+
+    /**
+     * Resets the auto-retry counter once playback is actually progressing past
+     * the point where it failed, so a stream that dies again later gets a
+     * fresh set of retries but a reload that instantly re-fails does not loop.
+     */
+    private void maybeResetRetryCounter() {
+        if (networkRetryCount > 0 && player != null && player.isPlaying()
+                && retryFailedPosition >= 0
+                && player.getCurrentPosition() > retryFailedPosition + 5000) {
+            networkRetryCount = 0;
+            retryFailedPosition = -1;
+        }
     }
 
     // ---------------------------------------------------------------------------------
@@ -1056,6 +2054,14 @@ public class PlayerActivity extends AppCompatActivity {
         controller.setSystemBarsBehavior(
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         controller.hide(WindowInsetsCompat.Type.systemBars());
+    }
+
+    @Override
+    public void onConfigurationChanged(@NonNull Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (!locked && !inPip) {
+            showControls();
+        }
     }
 
     @Override
@@ -1094,6 +2100,13 @@ public class PlayerActivity extends AppCompatActivity {
             return;
         }
         updateKeepScreenOn();
+        if (!inPip) {
+            if (locked) {
+                unlockBtn.setVisibility(View.VISIBLE);
+            } else {
+                showControls();
+            }
+        }
     }
 
     /** Keeps the display awake while playing or buffering, not while paused/ended. */
@@ -1140,11 +2153,23 @@ public class PlayerActivity extends AppCompatActivity {
             seekFeedback.animate().cancel();
             seekFeedback.setVisibility(View.GONE);
         }
+        cancelHideControlsTimer();
+        mainHandler.removeCallbacks(progressRunnable);
+        mainHandler.removeCallbacks(longPressRunnable);
+        if (gestureState == GESTURE_LONG_PRESS) {
+            endLongPressSpeed();
+        }
+        gestureState = GESTURE_NONE;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
     @Override
     protected void onDestroy() {
+        if (optionsSheet != null) {
+            optionsSheet.dismiss();
+            optionsSheet = null;
+        }
+        mainHandler.removeCallbacksAndMessages(null);
         if (seekFeedback != null) {
             seekFeedback.removeCallbacks(hideSeekFeedbackRunnable);
             seekFeedback.animate().cancel();
@@ -1167,6 +2192,7 @@ public class PlayerActivity extends AppCompatActivity {
     // ---------------------------------------------------------------------------------
 
     private void showErrorOverlay(@NonNull String message, @Nullable String detail) {
+        cancelHideControlsTimer();
         if (errorOverlay != null && errorMessage != null) {
             errorMessage.setText(message);
             if (errorDetail != null) {
@@ -1312,6 +2338,43 @@ public class PlayerActivity extends AppCompatActivity {
                 return;
             }
 
+            // Transient network failure: auto-retry from the same position
+            // (live streams rejoin at the live edge via reload()), bounded by
+            // the policy in PlayerControlsLogic. DRM/format/decoder and
+            // permanent HTTP errors fall through to the error overlay.
+            HttpDataSource.InvalidResponseCodeException http =
+                    findCause(error, HttpDataSource.InvalidResponseCodeException.class);
+            int httpStatus = http == null ? -1 : http.responseCode;
+            if (PlayerControlsLogic.shouldAutoRetry(
+                    error.errorCode, httpStatus, networkRetryCount)) {
+                networkRetryCount++;
+                retryFailedPosition = player.getCurrentPosition();
+                if (activityStarted) {
+                    Toast.makeText(PlayerActivity.this,
+                            getString(R.string.player_retrying, networkRetryCount,
+                                    PlayerControlsLogic.MAX_AUTO_RETRIES),
+                            Toast.LENGTH_SHORT).show();
+                }
+                cancelPendingRetry();
+                final int retryAttempt = networkRetryCount;
+                pendingRetryRunnable = () -> {
+                    pendingRetryRunnable = null;
+                    if (player != null && !isFinishing()) {
+                        reload();
+                        // Reset the counter once playback has clearly moved past
+                        // the failure point, even with controls hidden/background.
+                        mainHandler.postDelayed(() -> {
+                            if (networkRetryCount == retryAttempt) {
+                                maybeResetRetryCounter();
+                            }
+                        }, 7000);
+                    }
+                };
+                mainHandler.postDelayed(pendingRetryRunnable,
+                        PlayerControlsLogic.retryBackoffMs(networkRetryCount - 1));
+                return;
+            }
+
             showMappedError(error);
         }
 
@@ -1319,13 +2382,52 @@ public class PlayerActivity extends AppCompatActivity {
         public void onPlaybackStateChanged(int state) {
             if (state == Player.STATE_READY) {
                 liveRecoveryCount = 0;
+                maybeResetRetryCounter();
+            }
+            if (state == Player.STATE_ENDED && activityStarted
+                    && !locked && !inPip) {
+                showControls();
             }
             updateKeepScreenOn();
+            updateControls();
         }
 
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             updateKeepScreenOn();
+            updateControls();
+            if (isPlaying) {
+                scheduleHideControls();
+            } else {
+                cancelHideControlsTimer();
+                if (activityStarted && !locked && !inPip
+                        && player != null
+                        && player.getPlaybackState() == Player.STATE_READY) {
+                    // Paused: controls stay up until the user hides them.
+                    showControls();
+                }
+            }
+        }
+
+        @Override
+        public void onTracksChanged(@NonNull Tracks tracks) {
+            updateControls();
+        }
+
+        @Override
+        public void onPlaybackParametersChanged(
+                @NonNull PlaybackParameters playbackParameters) {
+            if (gestureState != GESTURE_LONG_PRESS) {
+                userSpeed = playbackParameters.speed;
+            }
+            updateControls();
+        }
+
+        @Override
+        public void onPositionDiscontinuity(@NonNull Player.PositionInfo oldPosition,
+                                            @NonNull Player.PositionInfo newPosition,
+                                            int reason) {
+            updateProgressViews();
         }
 
         @Override
