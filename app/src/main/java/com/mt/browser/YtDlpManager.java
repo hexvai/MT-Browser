@@ -1,6 +1,8 @@
 package com.mt.browser;
 
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.SystemClock;
 import android.util.Log;
@@ -21,7 +23,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
+import java.util.Collections;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import kotlin.Unit;
 
@@ -50,6 +54,11 @@ final class YtDlpManager {
     final ExecutorService executor = Executors.newFixedThreadPool(2);
     private volatile boolean initialized;
     private volatile String initError;
+    /** Downloads currently executing; background update waits for zero. */
+    private final AtomicInteger activeDownloads = new AtomicInteger();
+    private final ExecutorService updateExecutor =
+            Executors.newSingleThreadExecutor();
+    private static final long AUTO_UPDATE_INTERVAL_MS = 24L * 60 * 60 * 1000;
 
     private YtDlpManager(@NonNull Context context) {
         appContext = context.getApplicationContext();
@@ -104,40 +113,141 @@ final class YtDlpManager {
     }
 
     interface InfoCallback {
-        void onInfo(@NonNull VideoInfo info, @NonNull List<YtDlpLogic.Option> options);
+        /**
+         * @param infoJsonPath saved --dump-single-json file in cache, to be
+         *                     handed to the download task (--load-info-json,
+         *                     no re-extraction). Caller owns it: pass it to
+         *                     startYtDlpDownload or delete it.
+         */
+        void onInfo(@NonNull VideoInfo info, @NonNull List<YtDlpLogic.Option> options,
+                    @Nullable String infoJsonPath);
 
         void onError(@NonNull String message);
     }
 
     /**
-     * Fetches title/thumbnail/formats for a page URL on the executor.
+     * Fetches title/thumbnail/formats for a page URL on the executor and
+     * saves the info JSON so the download needs no second extraction.
      * {@code cookieHeader} must be only that site's cookies (or null, e.g.
      * from a private tab); it is written to a temp file deleted afterwards.
+     * Cookies are only sent if the no-cookie attempt says login required
+     * (private tabs: never).
      */
     void fetchInfo(@NonNull String pageUrl, @Nullable String userAgent,
                    @Nullable String cookieHeader, @NonNull InfoCallback callback) {
         executor.execute(() -> {
+            long t0 = SystemClock.elapsedRealtime();
             String error = ensureInitialized();
             if (error != null) {
                 callback.onError(error);
                 return;
             }
+            Log.i(TAG, "timing fetchInfo initMs="
+                    + (SystemClock.elapsedRealtime() - t0));
             File cookieFile = null;
+            File infoFile = null;
             try {
-                cookieFile = writeCookieFile(pageUrl, cookieHeader);
-                YoutubeDLRequest request = baseRequest(pageUrl, userAgent, cookieFile);
-                request.addOption("--no-playlist");
-                VideoInfo info = YoutubeDL.getInstance().getInfo(request);
+                long extractStart = SystemClock.elapsedRealtime();
+                try {
+                    infoFile = extractInfoJson(pageUrl, userAgent, null);
+                } catch (Throwable first) {
+                    if (cookieHeader == null || cookieHeader.isEmpty()
+                            || !YtDlpLogic.isLoginRequiredError(
+                                    String.valueOf(first.getMessage()))) {
+                        throw first;
+                    }
+                    Log.i(TAG, "fetchInfo login required, retrying with cookies");
+                    cookieFile = writeCookieFile(pageUrl, cookieHeader);
+                    infoFile = extractInfoJson(pageUrl, userAgent, cookieFile);
+                }
+                long extractMs = SystemClock.elapsedRealtime() - extractStart;
+                VideoInfo info = YoutubeDL.getInstance().getObjectMapper()
+                        .readValue(infoFile, VideoInfo.class);
                 if (info == null) {
+                    deleteQuietly(infoFile);
                     callback.onError("No video found on this page");
                     return;
                 }
-                callback.onInfo(info, YtDlpLogic.buildOptions(rawFormats(info)));
+                Log.i(TAG, "timing fetchInfo extractionMs=" + extractMs
+                        + " totalMs=" + (SystemClock.elapsedRealtime() - t0));
+                String path = infoFile.getAbsolutePath();
+                infoFile = null; // ownership passes to the caller/task
+                callback.onInfo(info, YtDlpLogic.buildOptions(rawFormats(info)), path);
+                maybeAutoUpdate();
             } catch (Throwable e) {
                 logError("yt-dlp fetchInfo failed", e);
+                deleteQuietly(infoFile);
                 callback.onError("Could not get video info: " + shortMessage(e));
             } finally {
                 deleteQuietly(cookieFile);
+            }
+        });
+    }
+
+    /**
+     * One extraction: --dump-single-json saved to a cache file (signed URLs
+     * inside: cache only, never logged, caller deletes promptly).
+     */
+    @NonNull
+    private File extractInfoJson(@NonNull String pageUrl,
+                                 @Nullable String userAgent,
+                                 @Nullable File cookieFile) throws Exception {
+        YoutubeDLRequest request = baseRequest(pageUrl, userAgent, cookieFile);
+        request.addOption("--no-playlist");
+        request.addOption("--dump-single-json");
+        long start = SystemClock.elapsedRealtime();
+        com.yausername.youtubedl_android.YoutubeDLResponse response =
+                YoutubeDL.getInstance().execute(request);
+        String json = response.getOut();
+        if (json == null || json.trim().isEmpty()) {
+            throw new IllegalStateException("yt-dlp returned no info");
+        }
+        File dir = new File(appContext.getCacheDir(), "ytdlp");
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new IllegalStateException("Cannot create cache folder");
+        }
+        File file = File.createTempFile("info-", ".json", dir);
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+        }
+        Log.i(TAG, "timing extraction processMs="
+                + (SystemClock.elapsedRealtime() - start));
+        return file;
+    }
+
+    /**
+     * Background yt-dlp update: at most once a day, unmetered network only,
+     * never while a download is running, silent on failure. Never runs
+     * before a download (that would add its whole runtime to the delay).
+     */
+    void maybeAutoUpdate() {
+        updateExecutor.execute(() -> {
+            try {
+                if (activeDownloads.get() > 0 || !initialized) {
+                    return;
+                }
+                SharedPreferences prefs = appContext.getSharedPreferences(
+                        "ytdlp", Context.MODE_PRIVATE);
+                long last = prefs.getLong("lastAutoUpdate", 0L);
+                if (System.currentTimeMillis() - last < AUTO_UPDATE_INTERVAL_MS) {
+                    return;
+                }
+                ConnectivityManager cm = (ConnectivityManager)
+                        appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm == null || cm.isActiveNetworkMetered()) {
+                    return;
+                }
+                if (activeDownloads.get() > 0) {
+                    return;
+                }
+                YoutubeDL.getInstance().updateYoutubeDL(appContext,
+                        YoutubeDL.UpdateChannel.STABLE.INSTANCE);
+                prefs.edit().putLong("lastAutoUpdate",
+                        System.currentTimeMillis()).apply();
+                Log.i(TAG, "background yt-dlp update done");
+            } catch (Throwable e) {
+                Log.i(TAG, "background yt-dlp update skipped: "
+                        + e.getClass().getSimpleName());
             }
         });
     }
@@ -233,6 +343,7 @@ final class YtDlpManager {
         mgr.notifyChanged();
 
         File cookieFile = null;
+        activeDownloads.incrementAndGet();
         try {
             String error = ensureInitialized();
             if (error != null) {
@@ -252,55 +363,83 @@ final class YtDlpManager {
                 } catch (Exception ignored) {
                 }
             }
-            cookieFile = writeCookieFile(task.url, cookie);
-
             File dir = mgr.workDir(task);
             if (!dir.exists() && !dir.mkdirs()) {
                 mgr.fail(task, "Cannot create download folder");
                 return;
             }
-            String selector = task.formatSelector == null
-                    ? "best" : task.formatSelector;
-            String[] parts = selector.split("\\|", -1);
-            File output;
-            if (parts.length == 2) {
-                // Separate avc1 video + M4A audio: two downloads, then
-                // MediaMuxer merge (no ffmpeg). Progress: video 0-75%,
-                // audio 75-95%, merge 95-100%.
-                File videoFile = downloadPart(mgr, task, token, cookieFile, dir,
-                        parts[0], "video", task.id, 0f, 0.75f);
-                if (videoFile == null) {
-                    return; // stale/canceled; temps cleaned by cancel path
-                }
-                File audioFile = downloadPart(mgr, task, token, cookieFile, dir,
-                        parts[1], "audio", task.id + "-audio", 0.75f, 0.20f);
-                if (audioFile == null) {
-                    MediaMuxerMerge.deleteQuietly(videoFile);
-                    return;
-                }
-                if (FastDownloadManager.isStale(task, token)) {
-                    MediaMuxerMerge.deleteQuietly(videoFile);
-                    MediaMuxerMerge.deleteQuietly(audioFile);
-                    return;
-                }
-                setProgress(mgr, task, 0.95f);
-                File merged = new File(dir, safeBaseName(task) + ".mp4");
-                try {
-                    MediaMuxerMerge.merge(videoFile, audioFile, merged);
-                } finally {
-                    MediaMuxerMerge.deleteQuietly(videoFile);
-                    MediaMuxerMerge.deleteQuietly(audioFile);
-                }
-                output = merged;
-            } else {
-                File single = downloadPart(mgr, task, token, cookieFile, dir,
-                        selector, "%(title).150s", task.id, 0f, 0.98f);
-                if (single == null) {
-                    return;
-                }
-                output = maybeRemux(task, dir, single);
+            // Saved info JSON from Get video: both parts load it, so no
+            // re-extraction stands between tap and first byte. Missing file
+            // (retry after process death) falls back to URL extraction.
+            File infoFile = task.infoJsonPath == null
+                    ? null : new File(task.infoJsonPath);
+            if (infoFile != null && !infoFile.isFile()) {
+                infoFile = null;
             }
-            if (FastDownloadManager.isStale(task, token)) {
+            boolean useCookies = false;
+            boolean reExtracted = false;
+            File output = null;
+            for (int attempt = 0; attempt < 3 && output == null; attempt++) {
+                try {
+                    if (useCookies && cookieFile == null) {
+                        cookieFile = writeCookieFile(task.url, cookie);
+                    }
+                    output = downloadAll(mgr, task, token, cookieFile, infoFile, dir);
+                } catch (YoutubeDL.CanceledException e) {
+                    throw e;
+                } catch (Throwable e) {
+                    if (FastDownloadManager.isStale(task, token)) {
+                        return;
+                    }
+                    String msg = String.valueOf(e.getMessage());
+                    boolean canCookie = cookie != null && !cookie.isEmpty();
+                    if (!useCookies && canCookie
+                            && YtDlpLogic.isLoginRequiredError(msg)) {
+                        Log.i(TAG, "download login required, retrying with cookies");
+                        useCookies = true;
+                        mgr.deleteWorkDir(task);
+                        if (!dir.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            dir.mkdirs();
+                        }
+                        continue;
+                    }
+                    if (infoFile != null && !reExtracted
+                            && YtDlpLogic.isExpiredLinkError(msg)) {
+                        // Signed URLs in the saved JSON expired: extract
+                        // once more and retry once. Never a loop.
+                        Log.i(TAG, "saved info link expired, re-extracting once");
+                        reExtracted = true;
+                        deleteQuietly(infoFile);
+                        infoFile = null;
+                        task.infoJsonPath = null;
+                        mgr.deleteWorkDir(task);
+                        if (!dir.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            dir.mkdirs();
+                        }
+                        try {
+                            infoFile = extractInfoJson(task.url, task.userAgent,
+                                    useCookies ? cookieFile : null);
+                        } catch (Throwable extractError) {
+                            if (!useCookies && canCookie && YtDlpLogic
+                                    .isLoginRequiredError(String.valueOf(
+                                            extractError.getMessage()))) {
+                                useCookies = true;
+                                cookieFile = writeCookieFile(task.url, cookie);
+                                infoFile = extractInfoJson(task.url,
+                                        task.userAgent, cookieFile);
+                            } else {
+                                throw extractError;
+                            }
+                        }
+                        task.infoJsonPath = infoFile.getAbsolutePath();
+                        continue;
+                    }
+                    throw e;
+                }
+            }
+            if (output == null || FastDownloadManager.isStale(task, token)) {
                 MediaMuxerMerge.deleteQuietly(output);
                 return;
             }
@@ -309,6 +448,7 @@ final class YtDlpManager {
             task.totalBytes = output.length();
             task.downloaded.set(output.length());
             task.speedBps = 0;
+            task.preparing = false;
             Uri saved = mgr.saveToDownloads(task, token, output);
             synchronized (task) {
                 if (FastDownloadManager.isStale(task, token)) {
@@ -323,9 +463,8 @@ final class YtDlpManager {
             }
             mgr.deleteWorkDir(task);
             mgr.notifyChanged();
+            maybeAutoUpdate();
         } catch (YoutubeDL.CanceledException e) {
-            // User cancel: DownloadControls set CANCELED; make sure no
-            // partial video/audio/merge temps survive either way.
             Log.i(TAG, "yt-dlp download canceled");
             mgr.deleteWorkDir(task);
         } catch (Throwable e) {
@@ -336,6 +475,12 @@ final class YtDlpManager {
             }
         } finally {
             deleteQuietly(cookieFile);
+            if (task.infoJsonPath != null) {
+                deleteQuietly(new File(task.infoJsonPath));
+                task.infoJsonPath = null;
+            }
+            task.preparing = false;
+            activeDownloads.decrementAndGet();
             synchronized (task) {
                 task.workerRunning = false;
                 task.notifyAll();
@@ -344,6 +489,49 @@ final class YtDlpManager {
         }
     }
 
+    /** Both parts (or the single format) plus merge/remux. Null = stale. */
+    @Nullable
+    private File downloadAll(@NonNull FastDownloadManager mgr,
+                             @NonNull FastDownloadManager.Task task, int token,
+                             @Nullable File cookieFile, @Nullable File infoFile,
+                             @NonNull File dir) throws Exception {
+        String selector = task.formatSelector == null
+                ? "best" : task.formatSelector;
+        String[] parts = selector.split("\\|", -1);
+        if (parts.length == 2) {
+            File videoFile = downloadPart(mgr, task, token, cookieFile, infoFile,
+                    dir, parts[0], "video", task.id, 0f, 0.75f);
+            if (videoFile == null) {
+                return null;
+            }
+            File audioFile = downloadPart(mgr, task, token, cookieFile, infoFile,
+                    dir, parts[1], "audio", task.id + "-audio", 0.75f, 0.20f);
+            if (audioFile == null) {
+                MediaMuxerMerge.deleteQuietly(videoFile);
+                return null;
+            }
+            if (FastDownloadManager.isStale(task, token)) {
+                MediaMuxerMerge.deleteQuietly(videoFile);
+                MediaMuxerMerge.deleteQuietly(audioFile);
+                return null;
+            }
+            setProgress(mgr, task, 0.95f);
+            File merged = new File(dir, safeBaseName(task) + ".mp4");
+            try {
+                MediaMuxerMerge.merge(videoFile, audioFile, merged);
+            } finally {
+                MediaMuxerMerge.deleteQuietly(videoFile);
+                MediaMuxerMerge.deleteQuietly(audioFile);
+            }
+            return merged;
+        }
+        File single = downloadPart(mgr, task, token, cookieFile, infoFile,
+                dir, selector, "%(title).150s", task.id, 0f, 0.98f);
+        if (single == null) {
+            return null;
+        }
+        return maybeRemux(task, dir, single);
+    }
 
     /**
      * Downloads one format to {@code <baseName>.<ext>} in the work dir.
@@ -353,19 +541,37 @@ final class YtDlpManager {
     @Nullable
     private File downloadPart(@NonNull FastDownloadManager mgr,
                               @NonNull FastDownloadManager.Task task, int token,
-                              @Nullable File cookieFile, @NonNull File dir,
+                              @Nullable File cookieFile, @Nullable File infoFile,
+                              @NonNull File dir,
                               @NonNull String format, @NonNull String baseName,
                               @NonNull String processId,
                               float offset, float scale) throws Exception {
-        YoutubeDLRequest request = baseRequest(task.url, task.userAgent, cookieFile);
+        YoutubeDLRequest request = infoFile != null
+                ? loadInfoRequest(infoFile, task.userAgent, cookieFile)
+                : baseRequest(task.url, task.userAgent, cookieFile);
         request.addOption("--no-playlist");
         request.addOption("--newline");
         request.addOption("-f", format);
         request.addOption("-o", new File(dir, baseName + ".%(ext)s")
                 .getAbsolutePath());
         long[] last = {SystemClock.elapsedRealtime(), task.downloaded.get(), 0L};
+        long processStart = SystemClock.elapsedRealtime();
+        boolean[] firstByteLogged = {false};
+        Log.i(TAG, "timing download part=" + baseName
+                + " extraction=" + (infoFile != null
+                        ? "skipped(load-info-json)" : "inline(url)")
+                + " tapToProcessMs="
+                + Math.max(0, System.currentTimeMillis() - task.createdAt));
         YoutubeDL.getInstance().execute(request, processId,
                 (progress, etaSeconds, line) -> {
+                    if (!firstByteLogged[0] && progress > 0) {
+                        firstByteLogged[0] = true;
+                        task.preparing = false;
+                        Log.i(TAG, "timing download part=" + baseName
+                                + " firstByteMs="
+                                + (SystemClock.elapsedRealtime() - processStart));
+                        mgr.notifyChanged();
+                    }
                     onProgress(mgr, task, token, progress, last, offset, scale);
                     return Unit.INSTANCE;
                 });
@@ -496,7 +702,37 @@ final class YtDlpManager {
         if (cookieFile != null) {
             request.addOption("--cookies", cookieFile.getAbsolutePath());
         }
+        request.addOption("--cache-dir", cacheDir().getAbsolutePath());
         return request;
+    }
+
+    /** Download from saved info JSON: no URL, so no re-extraction. */
+    @NonNull
+    private YoutubeDLRequest loadInfoRequest(@NonNull File infoFile,
+                                             @Nullable String userAgent,
+                                             @Nullable File cookieFile) {
+        YoutubeDLRequest request =
+                new YoutubeDLRequest(Collections.emptyList());
+        request.addOption("--load-info-json", infoFile.getAbsolutePath());
+        String ua = YtDlpLogic.cleanUserAgent(userAgent);
+        if (ua != null) {
+            request.addOption("--user-agent", ua);
+        }
+        if (cookieFile != null) {
+            request.addOption("--cookies", cookieFile.getAbsolutePath());
+        }
+        request.addOption("--cache-dir", cacheDir().getAbsolutePath());
+        return request;
+    }
+
+    @NonNull
+    private File cacheDir() {
+        File dir = new File(appContext.getCacheDir(), "ytdlp-cache");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
     }
 
     /**

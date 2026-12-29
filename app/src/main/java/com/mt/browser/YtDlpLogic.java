@@ -147,6 +147,7 @@ final class YtDlpLogic {
                 }
             }
         }
+        boolean hiddenVideoOnly = false;
         Map<String, RawFormat> videoByKey = new LinkedHashMap<>();
         Map<String, RawFormat> audioByKey = new LinkedHashMap<>();
         for (RawFormat f : formats) {
@@ -158,10 +159,11 @@ final class YtDlpLogic {
                 continue; // storyboard
             }
             if (f.hasVideo()) {
-                if (f.height <= 0) {
+                if (f.height <= 0 && !f.hasAudio()) {
                     continue;
                 }
                 if (!f.hasAudio() && !(f.isAvc() && bestM4a != null)) {
+                    hiddenVideoOnly = true;
                     continue; // cannot merge on device without ffmpeg
                 }
                 String key = f.height + "|" + fpsBucket(f.fps)
@@ -192,7 +194,11 @@ final class YtDlpLogic {
                     : f.formatId;
             long approx = f.size() + (merge ? bestM4a.size() : 0);
             StringBuilder label = new StringBuilder();
-            label.append(f.height).append('p');
+            if (f.height > 0) {
+                label.append(f.height).append('p');
+            } else {
+                label.append("Video");
+            }
             if (f.fps > 30) {
                 label.append(f.fps);
             }
@@ -222,6 +228,12 @@ final class YtDlpLogic {
             if (out.size() >= 32) {
                 break;
             }
+        }
+        if (hiddenVideoOnly && !videos.isEmpty()) {
+            // Social sites often only offer non-avc1 video-only plus a
+            // combined format: "best" lets yt-dlp pick a combined file
+            // saved as-is, no merge needed.
+            out.add(new Option("Best quality (auto)", "best", false, 0, 0));
         }
         if (out.isEmpty()) {
             out.add(new Option("Best quality", "best", false, 0, 0));
@@ -387,6 +399,43 @@ final class YtDlpLogic {
      * contents must never reach the UI or logcat.
      */
     @NonNull
+    /**
+     * True when a yt-dlp failure looks like an expired signed URL (the
+     * saved info JSON went stale): HTTP 403/410, Forbidden/Gone, or an
+     * explicit expired/signature message. Used to re-extract once.
+     */
+    static boolean isExpiredLinkError(@Nullable String message) {
+        if (message == null) {
+            return false;
+        }
+        String m = message.toLowerCase(Locale.US);
+        return m.contains("http error 403") || m.contains("http error 410")
+                || m.contains("403 forbidden") || m.contains("410 gone")
+                || m.contains("forbidden") || m.contains("expired")
+                || m.contains("signature") || m.contains("url has expired")
+                || m.contains("no longer valid")
+                || m.matches("(?s).*\\b403\\b.*")
+                || m.matches("(?s).*\\b410\\b.*");
+    }
+
+    /** True when yt-dlp says the video needs a logged-in session. */
+    static boolean isLoginRequiredError(@Nullable String message) {
+        if (message == null) {
+            return false;
+        }
+        String m = message.toLowerCase(Locale.US);
+        return m.contains("login required") || m.contains("log in")
+                || m.contains("sign in") || m.contains("login_required")
+                || m.contains("--cookies")
+                || m.contains("cookies") && (m.contains("required")
+                        || m.contains("needed") || m.contains("pass"))
+                || m.contains("private video")
+                || m.contains("members-only") || m.contains("members only")
+                || m.contains("age-restricted") || m.contains("confirm your age")
+                || m.contains("this content isn't available")
+                || m.contains("requested content is not available");
+    }
+
     static String scrubForDisplay(@Nullable String message) {
         if (message == null) {
             return "";

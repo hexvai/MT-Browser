@@ -50,8 +50,10 @@ public class YtDlpLogicTest {
                 fmt("b", "mp4", "av01.0.08M.08", "none", 720, 30, 2000, 0, 12_000_000),
                 fmt("c", "webm", "vp9", "none", 1080, 30, 2500, 0, 25_000_000),
                 fmt("140", "m4a", "none", "mp4a.40.2", 0, 0, 128, 128, 3_000_000)));
-        assertEquals(2, options.size());
+        // 720p merge + audio + Best(auto) fallback for hidden vp9/av01.
+        assertEquals(3, options.size());
         assertEquals("a|140", options.get(0).selector);
+        assertEquals("best", options.get(2).selector);
         assertEquals(720, options.get(0).height);
     }
 
@@ -61,10 +63,12 @@ public class YtDlpLogicTest {
                 fmt("137", "mp4", "avc1", "none", 1080, 30, 4000, 0, 40_000_000),
                 fmt("251", "webm", "none", "opus", 0, 0, 160, 160, 4_000_000),
                 fmt("18", "mp4", "avc1", "mp4a", 360, 30, 600, 96, 10_000_000)));
-        // Combined 360p shown; opus audio shown (no M4A exists).
-        assertEquals(2, options.size());
+        // Combined 360p shown; opus audio shown (no M4A exists);
+        // Best(auto) fallback for the unmergeable 1080p.
+        assertEquals(3, options.size());
         assertEquals("18", options.get(0).selector);
         assertEquals("251", options.get(1).selector);
+        assertEquals("best", options.get(2).selector);
     }
 
     @Test
@@ -182,5 +186,31 @@ public class YtDlpLogicTest {
         assertTrue(YtDlpLogic.isSupportedPage("http://192.168.1.1/"));
         assertFalse(YtDlpLogic.isSupportedPage("about:blank"));
         assertFalse(YtDlpLogic.isSupportedPage(null));
+    }
+
+    @Test
+    public void expiredLinkDetection() {
+        assertTrue(YtDlpLogic.isExpiredLinkError(
+                "ERROR: unable to download video data: HTTP Error 403: Forbidden"));
+        assertTrue(YtDlpLogic.isExpiredLinkError("HTTP Error 410: Gone"));
+        assertTrue(YtDlpLogic.isExpiredLinkError(
+                "The provided YouTube account cookies are no longer valid"));
+        assertTrue(YtDlpLogic.isExpiredLinkError("Signature extraction failed"));
+        assertFalse(YtDlpLogic.isExpiredLinkError("ERROR: Video unavailable"));
+        assertFalse(YtDlpLogic.isExpiredLinkError("HTTP Error 404: Not Found"));
+        assertFalse(YtDlpLogic.isExpiredLinkError(null));
+    }
+
+    @Test
+    public void loginRequiredDetection() {
+        assertTrue(YtDlpLogic.isLoginRequiredError(
+                "ERROR: Sign in to confirm your age"));
+        assertTrue(YtDlpLogic.isLoginRequiredError(
+                "ERROR: This video is only available for registered users; "
+                        + "login required"));
+        assertTrue(YtDlpLogic.isLoginRequiredError(
+                "Use --cookies-from-browser or --cookies for the authentication"));
+        assertFalse(YtDlpLogic.isLoginRequiredError("ERROR: Video unavailable"));
+        assertFalse(YtDlpLogic.isLoginRequiredError(null));
     }
 }

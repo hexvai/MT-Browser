@@ -163,6 +163,14 @@ public final class FastDownloadManager {
         public volatile String formatSelector;
         /** yt-dlp audio-only choice; persisted with the selector. */
         public volatile boolean audioOnly;
+        /**
+         * Saved yt-dlp info JSON in cache (--load-info-json, no
+         * re-extraction). Memory-only: contains signed URLs, never
+         * persisted; deleted when the download ends.
+         */
+        public volatile String infoJsonPath;
+        /** yt-dlp: tapped, waiting for first byte ("Preparing..."). */
+        public volatile boolean preparing;
         public volatile int connections = 8;
         public volatile boolean cancelRequested;
         public volatile boolean pauseRequested;
@@ -519,7 +527,8 @@ public final class FastDownloadManager {
                                    @NonNull String selector, boolean audioOnly,
                                    long approxBytes, @Nullable String userAgent,
                                    @Nullable String cookie,
-                                   boolean allowGlobalCookieFallback) {
+                                   boolean allowGlobalCookieFallback,
+                                   @Nullable String infoJsonPath) {
         if (!isHttpUrl(pageUrl)) {
             return null;
         }
@@ -532,6 +541,8 @@ public final class FastDownloadManager {
         task.totalBytes = approxBytes > 0 ? approxBytes : -1;
         task.keepFileName = true;
         task.allowGlobalCookieFallback = allowGlobalCookieFallback;
+        task.infoJsonPath = infoJsonPath;
+        task.preparing = true;
         synchronized (tasks) {
             pruneLocked();
             tasks.put(task.id, task);
