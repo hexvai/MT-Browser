@@ -39,5 +39,9 @@
 -keep class kotlin.** { *; }
 -keep interface kotlin.** { *; }
 -dontwarn kotlin.**
+# commons-compress is used reflectively (archive factories / service
+# loading) during yt-dlp payload extraction; R8 stripping/obfuscating it
+# crashed "Get video" on first use. Keep it whole.
+-keep class org.apache.commons.compress.** { *; }
 -dontwarn org.apache.commons.compress.**
 -dontwarn org.apache.commons.io.**

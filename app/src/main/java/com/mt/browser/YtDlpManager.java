@@ -74,7 +74,7 @@ final class YtDlpManager {
     static void destroyProcess(@NonNull String taskId) {
         try {
             YoutubeDL.getInstance().destroyProcessById(taskId);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         }
     }
 
@@ -94,8 +94,10 @@ final class YtDlpManager {
             initialized = true;
             initError = null;
             return null;
-        } catch (Exception e) {
-            Log.w(TAG, "yt-dlp init failed", e);
+        } catch (Throwable e) {
+            // Throwable, not Exception: R8-stripped reflective deps surface
+            // as NoClassDefFoundError etc. and must not crash the app.
+            Log.e(TAG, "yt-dlp init failed", e);
             initError = "Could not start yt-dlp: " + shortMessage(e);
             return initError;
         }
@@ -131,7 +133,8 @@ final class YtDlpManager {
                     return;
                 }
                 callback.onInfo(info, YtDlpLogic.buildOptions(rawFormats(info)));
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                Log.e(TAG, "yt-dlp fetchInfo failed", e);
                 callback.onError("Could not get video info: " + shortMessage(e));
             } finally {
                 deleteQuietly(cookieFile);
@@ -178,7 +181,8 @@ final class YtDlpManager {
                         ? "yt-dlp updated" + (version == null ? "" : " to " + version)
                         : "yt-dlp is already up to date"
                                 + (version == null ? "" : " (" + version + ")"));
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                Log.e(TAG, "yt-dlp update failed", e);
                 callback.onResult("yt-dlp update failed: " + shortMessage(e));
             }
         });
@@ -190,7 +194,8 @@ final class YtDlpManager {
         try {
             String v = YoutubeDL.getInstance().versionName(appContext);
             return v == null || v.trim().isEmpty() ? null : v.trim();
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            Log.e(TAG, "yt-dlp version check failed", e);
             return null;
         }
     }
@@ -301,7 +306,8 @@ final class YtDlpManager {
         } catch (YoutubeDL.CanceledException e) {
             // User cancel: DownloadControls already set CANCELED + cleaned up.
             Log.i(TAG, "yt-dlp download canceled");
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            Log.e(TAG, "yt-dlp download failed", e);
             if (!FastDownloadManager.isStale(task, token)) {
                 mgr.fail(task, shortMessage(e));
             }
