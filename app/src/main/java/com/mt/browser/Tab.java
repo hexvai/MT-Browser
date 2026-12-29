@@ -52,6 +52,13 @@ final class Tab {
     boolean picking;
     /** Original http URL while an HTTPS-first upgrade attempt is in flight. */
     String httpsUpgradeFrom;
+    /**
+     * URL of the main page being loaded, including redirects. Tracked so an
+     * SSL error can be told apart: matching this URL is a main-frame failure
+     * (error page), anything else is a subresource (cancel silently).
+     * Written from shouldInterceptRequest (off UI thread) too, hence volatile.
+     */
+    volatile String mainPageUrl;
     /** Tab group id, or null when ungrouped. Private tabs are never grouped. */
     String groupId;
     /** Requests blocked on the current page. */

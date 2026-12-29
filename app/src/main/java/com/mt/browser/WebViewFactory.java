@@ -134,6 +134,9 @@ final class WebViewFactory {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri target = request.getUrl();
+                if (request.isForMainFrame()) {
+                    trackMainPage(view, target.toString());
+                }
                 if (request.isForMainFrame() && blockRedirect(view, request)) {
                     return true;
                 }
@@ -149,6 +152,7 @@ final class WebViewFactory {
             @SuppressWarnings("deprecation")
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                trackMainPage(view, url);
                 if (upgradeNavigation(view, url)) {
                     return true;
                 }
@@ -170,6 +174,9 @@ final class WebViewFactory {
                     return host.adBlocker.emptyResponse();
                 }
                 if (tab != null && request.isForMainFrame()) {
+                    // Main-frame request in flight, redirects included: this is
+                    // the URL an SSL error must match to count as a page failure.
+                    tab.mainPageUrl = request.getUrl().toString();
                     // Cache the host once per navigation instead of parsing tab.url for
                     // every subresource request on host page.
                     tab.pageHost = host.extractDomain(request.getUrl().toString());
@@ -226,6 +233,7 @@ final class WebViewFactory {
                 Tab tab = host.tabManager.findTab(view);
                 if (tab != null) {
                     tab.url = url;
+                    tab.mainPageUrl = url;
                     tab.title = "";
                     tab.cosmeticInjected = false;
                     tab.pageHost = host.extractDomain(url);
@@ -302,6 +310,7 @@ final class WebViewFactory {
                     boolean spaNavigation = !isReload && url != null
                             && !url.equals(tab.url) && !tab.start;
                     tab.url = url;
+                    tab.mainPageUrl = url;
                     if (spaNavigation) {
                         // SPA route change: re-arm the bounded media observers so
                         // a video appearing minutes later is caught without reload.
@@ -440,22 +449,34 @@ final class WebViewFactory {
             @Override
             public void onReceivedSslError(WebView view, android.webkit.SslErrorHandler handler,
                                            android.net.http.SslError error) {
-                // Only handle main-frame SSL errors
-                if (view != host.webView) {
-                    handler.cancel();
+                // Always cancel, never proceed automatically.
+                handler.cancel();
+                // SslError has no main-frame flag. Match the failing URL
+                // against the tracked main-page URL (redirects included);
+                // view.getUrl() can still be the old page, so never use it.
+                String errorUrl = error.getUrl();
+                Tab tab = host.tabManager.findTab(view);
+                if (tab == null
+                        || !SslErrorLogic.matchesMainPage(errorUrl, tab.mainPageUrl)) {
+                    // Subresource (or unknown tab): cancel silently and
+                    // leave the page open.
                     return;
                 }
-                // Cancel first (never proceed), then show our error page.
-                String errorUrl = view.getUrl();
-                handler.cancel();
-                Tab tab = host.tabManager.findTab(view);
-                if (tab != null && tab.httpsUpgradeFrom != null) {
+                String message = sslErrorMessage(errorUrl, error.getPrimaryError());
+                if (view != host.webView) {
+                    // Background tab main-frame failure: put the error page
+                    // in that tab without hijacking the active tab's UI.
+                    tab.httpsUpgradeFrom = null;
+                    host.showErrorPageInTab(view, errorUrl, message);
+                    return;
+                }
+                if (tab.httpsUpgradeFrom != null && errorUrl.startsWith("https://")) {
                     String original = tab.httpsUpgradeFrom;
                     tab.httpsUpgradeFrom = null;
                     host.browserController.showHttpsWarning(view, tab, original, true);
                     return;
                 }
-                host.showErrorPage(view, errorUrl, host.getString(R.string.error_ssl));
+                host.showErrorPage(view, errorUrl, message);
             }
         });
 
@@ -822,6 +843,49 @@ final class WebViewFactory {
     }
 
 
+    /** Records the main page being loaded, for SSL-error matching. */
+    private void trackMainPage(@NonNull WebView view, String url) {
+        if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            return;
+        }
+        Tab tab = host.tabManager.findTab(view);
+        if (tab != null) {
+            tab.mainPageUrl = url;
+        }
+    }
+
+    /** "Certificate problem: host (reason)" for the SSL error page. */
+    @NonNull
+    private String sslErrorMessage(String errorUrl, int primaryError) {
+        int reasonRes;
+        switch (SslErrorLogic.reasonKey(primaryError)) {
+            case "expired":
+                reasonRes = R.string.ssl_reason_expired;
+                break;
+            case "not_yet_valid":
+                reasonRes = R.string.ssl_reason_not_yet_valid;
+                break;
+            case "wrong_host":
+                reasonRes = R.string.ssl_reason_wrong_host;
+                break;
+            case "untrusted":
+                reasonRes = R.string.ssl_reason_untrusted;
+                break;
+            case "bad_date":
+                reasonRes = R.string.ssl_reason_bad_date;
+                break;
+            default:
+                reasonRes = R.string.ssl_reason_invalid;
+                break;
+        }
+        String failingHost = SslErrorLogic.hostOf(errorUrl);
+        if (failingHost.isEmpty()) {
+            return host.getString(R.string.error_ssl);
+        }
+        return host.getString(R.string.ssl_error_detail,
+                failingHost, host.getString(reasonRes));
+    }
+
     /**
      * HTTPS-first: upgrade a public http main-frame navigation to https and
      * remember the original, so a failure can offer the warning choice instead
@@ -842,6 +906,9 @@ final class WebViewFactory {
             upgraded = host.adBlocker.cleanUrl(upgraded,
                     tab == null ? null : tab.pageHost);
         }
+        if (tab != null) {
+            tab.mainPageUrl = upgraded;
+        }
         view.loadUrl(upgraded);
         return true;
     }
@@ -860,6 +927,9 @@ final class WebViewFactory {
         String cleaned = host.adBlocker.cleanUrl(url, tab == null ? null : tab.pageHost);
         if (cleaned.equals(url)) {
             return false;
+        }
+        if (tab != null) {
+            tab.mainPageUrl = cleaned;
         }
         view.loadUrl(cleaned);
         return true;

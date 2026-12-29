@@ -127,6 +127,13 @@
     <string name="error_dns_failed">Site cannot be reached</string>
     <string name="error_timeout">Connection timed out</string>
     <string name="error_ssl">Certificate problem</string>
+    <string name="ssl_error_detail">Certificate problem: %1$s (%2$s)</string>
+    <string name="ssl_reason_expired">certificate expired</string>
+    <string name="ssl_reason_not_yet_valid">certificate not yet valid</string>
+    <string name="ssl_reason_wrong_host">certificate is for a different host</string>
+    <string name="ssl_reason_untrusted">certificate is not trusted</string>
+    <string name="ssl_reason_bad_date">certificate date is invalid</string>
+    <string name="ssl_reason_invalid">certificate is invalid</string>
     <string name="error_too_many_requests">Too many requests</string>
     <string name="error_404">Page not found</string>
     <string name="error_403">Access denied</string>

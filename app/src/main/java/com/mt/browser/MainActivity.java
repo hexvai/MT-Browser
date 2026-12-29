@@ -1063,6 +1063,21 @@ public class MainActivity extends AppCompatActivity {
 
     void showErrorPage(@NonNull WebView view, @NonNull String url, @NonNull String message) {
         if (view != webView || url == null) return;
+        loadErrorPage(view, url, message);
+    }
+
+    /**
+     * Error page inside a background tab: the tab shows the failure when the
+     * user switches to it, without hijacking the active tab's UI.
+     */
+    void showErrorPageInTab(@NonNull WebView view, @NonNull String url,
+                            @NonNull String message) {
+        if (url == null) return;
+        loadErrorPage(view, url, message);
+    }
+
+    private void loadErrorPage(@NonNull WebView view, @NonNull String url,
+                               @NonNull String message) {
         String errorHtml = buildErrorPage(url, message);
         // Null base: the error page must not run in the failing site's origin
         // (no site cookies, no bridge trust). Retry/Home are plain links.
