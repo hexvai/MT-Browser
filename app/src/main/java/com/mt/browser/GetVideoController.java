@@ -55,6 +55,25 @@ final class GetVideoController {
             Toast.makeText(host, R.string.get_video_no_page, Toast.LENGTH_SHORT).show();
             return;
         }
+        if (FloatingButtonLogic.isSocialFeedPage(pageUrl)
+                && tab.webView != null) {
+            // Feed: resolve the on-screen video's permalink; never send
+            // the feed URL to yt-dlp.
+            tab.webView.evaluateJavascript(FEED_PERMALINK_JS, value -> {
+                String link = unquoteJs(value);
+                if (link == null || !FloatingButtonLogic.isSocialVideoPage(link)) {
+                    Toast.makeText(host, R.string.get_video_open_video_first,
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                startFlow(tab, link);
+            });
+            return;
+        }
+        startFlow(tab, pageUrl);
+    }
+
+    private void startFlow(@NonNull Tab tab, @NonNull String pageUrl) {
         String userAgent = tab.webView != null
                 ? tab.webView.getSettings().getUserAgentString() : null;
         // Only this site's cookies; private tabs pass none (safest: a private
@@ -81,13 +100,16 @@ final class GetVideoController {
                 new YtDlpManager.InfoCallback() {
                     @Override
                     public void onInfo(@NonNull VideoInfo info,
-                                       @NonNull List<YtDlpLogic.Option> options) {
+                                       @NonNull List<YtDlpLogic.Option> options,
+                                       @Nullable String infoJsonPath) {
                         mainHandler.post(() -> {
                             if (!dialog.isShowing() || host.isFinishing()) {
+                                deleteInfoFile(infoJsonPath);
                                 return;
                             }
                             showOptions(dialog, content, info, options, pageUrl,
-                                    userAgent, cookie, allowCookieFallback);
+                                    userAgent, cookie, allowCookieFallback,
+                                    infoJsonPath);
                         });
                     }
 
@@ -99,6 +121,21 @@ final class GetVideoController {
                             }
                             progress.setVisibility(View.GONE);
                             status.setText(message);
+                            Tab active = host.getActiveTab();
+                            int detected = active != null ? active.mediaCount : 0;
+                            if (detected > 0) {
+                                TextView media = label(host.getString(
+                                        R.string.get_video_detected_media,
+                                        detected), 16, false);
+                                media.setPadding(host.dp(8), host.dp(14),
+                                        host.dp(8), host.dp(14));
+                                media.setClickable(true);
+                                media.setOnClickListener(v -> {
+                                    dialog.dismiss();
+                                    host.browserController.showMediaListDialog();
+                                });
+                                content.addView(media);
+                            }
                         });
                     }
                 });
@@ -111,7 +148,14 @@ final class GetVideoController {
                              @NonNull String pageUrl,
                              @Nullable String userAgent,
                              @Nullable String cookie,
-                             boolean allowCookieFallback) {
+                             boolean allowCookieFallback,
+                             @Nullable String infoJsonPath) {
+        boolean[] chosen = {false};
+        dialog.setOnDismissListener(d -> {
+            if (!chosen[0]) {
+                deleteInfoFile(infoJsonPath);
+            }
+        });
         content.removeAllViews();
         String title = info.getTitle();
         if (title == null || title.trim().isEmpty()) {
@@ -153,10 +197,14 @@ final class GetVideoController {
             row.setClickable(true);
             row.setFocusable(true);
             row.setOnClickListener(v -> {
+                chosen[0] = true;
                 FastDownloadManager.Task task = FastDownloadManager.get(host)
                         .startYtDlpDownload(pageUrl, videoTitle, option.selector,
                                 option.audioOnly, option.approxBytes, userAgent,
-                                cookie, allowCookieFallback);
+                                cookie, allowCookieFallback, infoJsonPath);
+                if (task == null) {
+                    deleteInfoFile(infoJsonPath);
+                }
                 dialog.dismiss();
                 Toast.makeText(host, task != null
                                 ? R.string.get_video_started
@@ -173,6 +221,53 @@ final class GetVideoController {
             divider.setBackgroundColor(host.resolveThemeColor(
                     com.google.android.material.R.attr.colorOutlineVariant));
             list.addView(divider);
+        }
+    }
+
+    /**
+     * Finds the playing / most-visible <video> in a feed and walks its
+     * ancestors for a permalink href matching social video patterns.
+     * Returns the absolute URL or null.
+     */
+    private static final String FEED_PERMALINK_JS =
+            "(function(){try{"
+            + "var vids=[].slice.call(document.querySelectorAll('video'));"
+            + "var best=null,bestScore=-1;"
+            + "vids.forEach(function(v){var r=v.getBoundingClientRect();"
+            + "var vis=Math.max(0,Math.min(r.bottom,innerHeight)"
+            + "-Math.max(r.top,0))*Math.max(0,Math.min(r.right,innerWidth)"
+            + "-Math.max(r.left,0));"
+            + "var score=vis+((!v.paused&&!v.ended)?1e12:0);"
+            + "if(score>bestScore){bestScore=score;best=v;}});"
+            + "if(!best)return null;"
+            + "var pat=/(\\/@[^/]+\\/video\\/|\\/watch|\\/reel\\/|\\/videos\\/"
+            + "|\\/p\\/|\\/tv\\/|\\/status\\/|\\/video\\/)/;"
+            + "var el=best;"
+            + "for(var i=0;i<12&&el;i++){"
+            + "var a=el.querySelectorAll?el.querySelectorAll('a[href]'):[];"
+            + "for(var j=0;j<a.length;j++){"
+            + "if(pat.test(a[j].href))return a[j].href;}"
+            + "if(el.tagName==='A'&&pat.test(el.href))return el.href;"
+            + "el=el.parentElement;}"
+            + "return null;}catch(e){return null;}})()";
+
+    @Nullable
+    private static String unquoteJs(@Nullable String value) {
+        if (value == null || "null".equals(value)) {
+            return null;
+        }
+        String v = value.trim();
+        if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+            v = v.substring(1, v.length() - 1)
+                    .replace("\\\\/", "/").replace("\\\"", "\"");
+        }
+        return v.isEmpty() ? null : v;
+    }
+
+    private static void deleteInfoFile(@Nullable String path) {
+        if (path != null) {
+            //noinspection ResultOfMethodCallIgnored
+            new java.io.File(path).delete();
         }
     }
 

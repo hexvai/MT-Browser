@@ -1,6 +1,8 @@
 package com.mt.browser;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -79,5 +81,58 @@ public class FloatingButtonLogicTest {
                 watch, false, false, 0, true, 99999, false, false));
         assertEquals(FloatingButtonLogic.Mode.HIDDEN, FloatingButtonLogic.decide(
                 null, false, true, 3, true, 99999, false, false));
+    }
+
+    @Test
+    public void socialVideoPagesGetVideo() {
+        String[] urls = {
+                "https://www.tiktok.com/@user/video/7234567890",
+                "https://vm.tiktok.com/ZMabc/",
+                "https://vt.tiktok.com/ZSxyz/",
+                "https://www.facebook.com/watch/?v=123",
+                "https://www.facebook.com/reel/123456",
+                "https://www.facebook.com/somepage/videos/123456/",
+                "https://fb.watch/abc123/",
+                "https://www.instagram.com/reel/Cabc123/",
+                "https://www.instagram.com/p/Cabc123/",
+                "https://www.instagram.com/tv/Cabc123/",
+                "https://x.com/user/status/1234567890",
+                "https://twitter.com/user/status/1234567890",
+                "https://vimeo.com/123456789",
+                "https://player.vimeo.com/video/123456789",
+                "https://www.dailymotion.com/video/x8abcde",
+        };
+        for (String url : urls) {
+            assertTrue(url, FloatingButtonLogic.isSocialVideoPage(url));
+            // Even when the sniffer captured something.
+            assertEquals(url, FloatingButtonLogic.Mode.GET_VIDEO,
+                    decide(url, 3, true, 0));
+        }
+    }
+
+    @Test
+    public void socialFeedsAndHome() {
+        assertTrue(FloatingButtonLogic.isSocialFeedPage(
+                "https://www.tiktok.com/foryou"));
+        assertTrue(FloatingButtonLogic.isSocialFeedPage(
+                "https://www.instagram.com/"));
+        assertTrue(FloatingButtonLogic.isSocialFeedPage(
+                "https://x.com/home"));
+        assertTrue(FloatingButtonLogic.isSocialFeedPage(
+                "https://www.facebook.com/"));
+        // Feed with a video on screen: Get video (permalink resolved).
+        assertEquals(FloatingButtonLogic.Mode.GET_VIDEO,
+                decide("https://www.tiktok.com/foryou", 0, true, 0));
+        // Feed without video, profile, search: hidden.
+        assertEquals(FloatingButtonLogic.Mode.HIDDEN,
+                decide("https://www.tiktok.com/foryou", 0, false, 9999));
+        assertEquals(FloatingButtonLogic.Mode.HIDDEN,
+                decide("https://www.instagram.com/someuser/", 2, true, 9999));
+        assertEquals(FloatingButtonLogic.Mode.HIDDEN,
+                decide("https://x.com/search?q=video", 2, true, 9999));
+        assertFalse(FloatingButtonLogic.isSocialVideoPage(
+                "https://www.tiktok.com/@user"));
+        assertFalse(FloatingButtonLogic.isSocialVideoPage(
+                "https://vimeo.com/channels/staffpicks"));
     }
 }
