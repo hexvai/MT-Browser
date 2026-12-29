@@ -104,6 +104,9 @@ dependencies {
     // yt-dlp "Get video": library only. No ffmpeg artifact (35 MB native
     // payload); separate video+audio merge via Android MediaMuxer instead.
     implementation 'io.github.junkfood02.youtubedl-android:library:0.18.1'
+    // Already transitive via youtubedl-android; declared because
+    // YtDlpManager calls YoutubeDL.getObjectMapper() directly.
+    implementation 'com.fasterxml.jackson.core:jackson-databind:2.11.1'
 
     testImplementation 'junit:junit:4.13.2'
 
