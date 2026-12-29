@@ -47,7 +47,6 @@
                 android:ellipsize="end"
                 android:includeFontPadding="false"
                 android:maxLines="1"
-                android:text="@string/menu_subtitle"
                 android:textColor="@color/menu_subtitle"
                 android:textSize="12.5sp" />
         </LinearLayout>

@@ -45,10 +45,13 @@ final class MenuController {
         View content = host.getLayoutInflater().inflate(R.layout.dialog_main_menu, null);
         TextView subtitle = content.findViewById(R.id.menuSubtitle);
         if (subtitle != null) {
+            // Host only; no generic subtitle clutter on the start page.
             String hostName = browsing ? host.extractDomain(activeMenuTab.url) : "";
-            subtitle.setText(hostName == null || hostName.isEmpty()
-                    ? host.getString(R.string.menu_subtitle)
-                    : host.getString(R.string.menu_subtitle_host, hostName));
+            if (hostName == null || hostName.isEmpty()) {
+                subtitle.setVisibility(View.GONE);
+            } else {
+                subtitle.setText(hostName);
+            }
         }
         View closeBtn = content.findViewById(R.id.menuClose);
         if (closeBtn != null) {
