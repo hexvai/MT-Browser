@@ -241,6 +241,7 @@ final class WebViewFactory {
                     tab.previewUnavailable = false;
                     host.tabManager.refreshTabCard(tab);
                 }
+                host.onFloatingUrlChanged(tab);
                 if (view == host.webView) {
                     host.showProgress();
                     host.browserController.updateUrlBar(url);
@@ -283,6 +284,7 @@ final class WebViewFactory {
                         host.historyStore.addVisit(title, url, false);
                     }
                 }
+                host.onFloatingUrlChanged(tab);
                 view.evaluateJavascript("window.__mtmScan&&window.__mtmScan()", null);
                 if (tab == null || !tab.cosmeticInjected) {
                     injectCosmeticCss(view);
@@ -325,6 +327,7 @@ final class WebViewFactory {
                     }
                     host.tabManager.refreshTabCard(tab);
                 }
+                host.onFloatingUrlChanged(tab);
                 if (view == host.webView) {
                     host.browserController.updateUrlBar(url);
                     host.browserController.updateGoButton();
@@ -376,6 +379,7 @@ final class WebViewFactory {
                     if (bridge instanceof MediaBridge) {
                         ((MediaBridge) bridge).setSniffer(tab.sniffer);
                         ((MediaBridge) bridge).setResourceLog(tab.resources);
+                        host.bindVideoPresence(tab, (MediaBridge) bridge);
                     }
                 } else {
                     tab.sniffer = host.createSniffer(tab);
@@ -670,11 +674,8 @@ final class WebViewFactory {
                         ViewGroup.LayoutParams.MATCH_PARENT));
                 host.fullscreenContainer.setVisibility(View.VISIBLE);
                 host.browserRoot.setVisibility(View.GONE);
-                // Keep the media-sniffer button visible over fullscreen video.
+                // Floating button hides in fullscreen video.
                 host.updateFloatingMediaVisibility();
-                if (host.floatingMedia != null) {
-                    host.floatingMedia.bringToFront();
-                }
                 host.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
                 WindowInsetsControllerCompat controller =

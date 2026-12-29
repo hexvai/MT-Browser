@@ -42,6 +42,33 @@ public final class MediaBridge {
         resourceLog = value;
     }
 
+    /** Notified (binder thread) when the page has a <video> element. */
+    public interface VideoPresenceListener {
+        void onVideoPresence(@Nullable String pageUrl);
+    }
+
+    @Nullable
+    private volatile VideoPresenceListener videoPresenceListener;
+
+    public void setVideoPresenceListener(@Nullable VideoPresenceListener value) {
+        videoPresenceListener = value;
+    }
+
+    /**
+     * Additive signal for the floating button only: page contains a
+     * <video> element. Does not affect sniffer detection.
+     */
+    @JavascriptInterface
+    public void reportVideoPresence(String pageUrl) {
+        if (pageUrl != null && pageUrl.length() > 4096) {
+            return;
+        }
+        VideoPresenceListener listener = videoPresenceListener;
+        if (listener != null) {
+            listener.onVideoPresence(pageUrl);
+        }
+    }
+
     /** fetch/XHR seen by the page hook; deduped against intercept entries. */
     @JavascriptInterface
     public void reportAjax(String url) {
@@ -209,6 +236,9 @@ public final class MediaBridge {
                 + "while(cnt<MAX&&(m=r.exec(t))){inspect(m[0],'');}"
                 + "}"
                 + "var vs=document.getElementsByTagName('video');"
+                + "if(vs.length&&window.__mtmVidUrl!==location.href){"
+                + "window.__mtmVidUrl=location.href;"
+                + "try{B.reportVideoPresence(location.href);}catch(e){}}"
                 + "for(var j=0;j<vs.length&&cnt<MAX;j++){"
                 + "var v=vs[j];var vsig=(v.currentSrc||v.src||'');"
                 + "var srcs=v.getElementsByTagName('source');"
@@ -307,6 +337,7 @@ public final class MediaBridge {
                 + "}catch(e){}"
                 // A video starting to play is the strongest late-video signal.
                 + "document.addEventListener('play',function(e){"
+                + "try{B.reportVideoPresence(location.href);}catch(err){}"
                 + "media(e.target);"
                 + "try{var v=e.target;var s=v&&(v.currentSrc||v.src);"
                 + "if(s&&s.indexOf('http')===0&&B.reportPlaying){B.reportPlaying(s);}}catch(err){}"
