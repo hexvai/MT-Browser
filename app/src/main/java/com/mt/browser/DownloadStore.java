@@ -96,7 +96,7 @@ final class DownloadStore extends SQLiteOpenHelper {
     @Override
     public void onUpgrade(@NonNull SQLiteDatabase db, int oldVersion, int newVersion) {
         if (oldVersion < 2) {
-            // yt-dlp tasks join the same table; existing rows are HTTP (kind 0).
+            // Legacy columns from a removed feature; kept so old DBs open.
             try {
                 db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN " + COL_KIND
                         + " INTEGER NOT NULL DEFAULT 0");
@@ -209,9 +209,10 @@ final class DownloadStore extends SQLiteOpenHelper {
         values.put(COL_PARTS_COUNT, task.partsCount);
         values.put(COL_KEEP_FILE_NAME, task.keepFileName ? 1 : 0);
         values.put(COL_COOKIE_FALLBACK, task.allowGlobalCookieFallback ? 1 : 0);
-        values.put(COL_KIND, task.kind);
-        values.put(COL_FORMAT_SELECTOR, task.formatSelector);
-        values.put(COL_AUDIO_ONLY, task.audioOnly ? 1 : 0);
+        // Legacy columns (removed feature): always written back as defaults.
+        values.put(COL_KIND, 0);
+        values.put(COL_FORMAT_SELECTOR, (String) null);
+        values.put(COL_AUDIO_ONLY, 0);
         return values;
     }
 
@@ -249,13 +250,17 @@ final class DownloadStore extends SQLiteOpenHelper {
         task.partsCount = Math.max(0, Math.min(16, getInt(cursor, COL_PARTS_COUNT, 0)));
         task.keepFileName = getInt(cursor, COL_KEEP_FILE_NAME, 0) != 0;
         task.allowGlobalCookieFallback = getInt(cursor, COL_COOKIE_FALLBACK, 1) != 0;
-        task.kind = getInt(cursor, COL_KIND, FastDownloadManager.KIND_HTTP)
-                == FastDownloadManager.KIND_YTDLP
-                ? FastDownloadManager.KIND_YTDLP : FastDownloadManager.KIND_HTTP;
-        task.formatSelector = emptyToNull(getString(cursor, COL_FORMAT_SELECTOR));
-        task.audioOnly = getInt(cursor, COL_AUDIO_ONLY, 0) != 0;
+        // Rows from the removed video-download feature (kind != 0) cannot
+        // run any more: unfinished ones load as failed, completed stay.
+        boolean legacyKind = getInt(cursor, COL_KIND, 0) != 0;
 
         int restoredStatus = getInt(cursor, COL_STATUS, FastDownloadManager.STATUS_FAILED);
+        if (legacyKind && restoredStatus != FastDownloadManager.STATUS_COMPLETED
+                && restoredStatus != FastDownloadManager.STATUS_CANCELED) {
+            restoredStatus = FastDownloadManager.STATUS_FAILED;
+            task.error = FastDownloadManager.ERROR_INTERRUPTED;
+            task.speedBps = 0;
+        }
         // Unfinished work survives a process restart: running/queued tasks are
         // auto-resumed from their part files, paused tasks stay paused, and
         // completed/failed/canceled remain in their terminal state.

@@ -129,12 +129,7 @@ final class DownloadEngine {
         mgr.ensureService();
         mgr.notifyChanged();
         try {
-            if (task.kind == FastDownloadManager.KIND_YTDLP) {
-                // Same gate/service/list, but yt-dlp runs the transfer.
-                YtDlpManager.get(mgr.appContext).enqueue(mgr, task, token);
-            } else {
-                mgr.controlPool.execute(() -> awaitWorkerAndRun(task, token));
-            }
+            mgr.controlPool.execute(() -> awaitWorkerAndRun(task, token));
         } catch (RejectedExecutionException e) {
             fail(task, "Too many downloads");
         }

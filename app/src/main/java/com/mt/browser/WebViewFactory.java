@@ -379,7 +379,6 @@ final class WebViewFactory {
                     if (bridge instanceof MediaBridge) {
                         ((MediaBridge) bridge).setSniffer(tab.sniffer);
                         ((MediaBridge) bridge).setResourceLog(tab.resources);
-                        host.bindVideoPresence(tab, (MediaBridge) bridge);
                     }
                 } else {
                     tab.sniffer = host.createSniffer(tab);

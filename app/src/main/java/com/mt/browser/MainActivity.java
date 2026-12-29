@@ -125,9 +125,6 @@ public class MainActivity extends AppCompatActivity {
     private ImageView floatingMediaIcon;
     private FloatingButtonLogic.Mode floatingMode = FloatingButtonLogic.Mode.HIDDEN;
     private boolean keyboardOpen;
-    private final android.os.Handler floatingHandler =
-            new android.os.Handler(android.os.Looper.getMainLooper());
-    private final Runnable floatingRecheck = this::updateFloatingMediaVisibility;
     private View incognitoChip;
     private float floatingDownRawX, floatingDownRawY, floatingStartX, floatingStartY;
     private boolean floatingMoved;
@@ -135,7 +132,6 @@ public class MainActivity extends AppCompatActivity {
     private int lastMediaBadgeCount;
     final BrowserSettings browserSettings = new BrowserSettings(this);
     final MenuController menuController = new MenuController(this);
-    final GetVideoController getVideoController = new GetVideoController(this);
     final SettingsExtras settingsExtras = new SettingsExtras(this);
     private String lastClipboardHash;
     AdBlocker adBlocker;
@@ -987,7 +983,6 @@ public class MainActivity extends AppCompatActivity {
         if (bridge instanceof MediaBridge) {
             ((MediaBridge) bridge).setSniffer(sniffer);
             ((MediaBridge) bridge).setResourceLog(tab.resources);
-            bindVideoPresence(tab, (MediaBridge) bridge);
         }
         return sniffer;
     }
@@ -1000,47 +995,10 @@ public class MainActivity extends AppCompatActivity {
         updateFloatingMediaVisibility();
     }
 
-    void bindVideoPresence(@NonNull Tab tab, @NonNull MediaBridge bridge) {
-        bridge.setVideoPresenceListener(pageUrl ->
-                runOnUiThread(() -> onVideoPresence(tab, pageUrl)));
-    }
-
-    /** Page reported a <video> element; start the sniffer grace timer. */
-    void onVideoPresence(@NonNull Tab tab, @Nullable String pageUrl) {
-        if (pageUrl == null || !pageUrl.equals(tab.url)) {
-            return; // stale report from a previous page/frame
-        }
-        if (!pageUrl.equals(tab.videoPresentUrl)) {
-            tab.videoPresentUrl = pageUrl;
-            tab.videoSeenAtMs = System.currentTimeMillis();
-        }
-        if (tab == getActiveTab()) {
-            scheduleFloatingRecheck(tab);
-            updateFloatingMediaVisibility();
-        }
-    }
-
-    /** URL changed (navigation, SPA, back/forward): reset per-page state. */
+    /** URL changed (navigation, SPA, back/forward): recompute the button. */
     void onFloatingUrlChanged(@Nullable Tab tab) {
-        if (tab == null) {
-            return;
-        }
-        if (tab.videoPresentUrl != null && !tab.videoPresentUrl.equals(tab.url)) {
-            tab.videoPresentUrl = null;
-            tab.videoSeenAtMs = 0;
-        }
-        if (tab == getActiveTab()) {
-            floatingHandler.removeCallbacks(floatingRecheck);
+        if (tab != null && tab == getActiveTab()) {
             updateFloatingMediaVisibility();
-        }
-    }
-
-    private void scheduleFloatingRecheck(@NonNull Tab tab) {
-        floatingHandler.removeCallbacks(floatingRecheck);
-        long elapsed = System.currentTimeMillis() - tab.videoSeenAtMs;
-        long delay = FloatingButtonLogic.SNIFFER_GRACE_MS - elapsed;
-        if (delay > 0) {
-            floatingHandler.postDelayed(floatingRecheck, delay + 50);
         }
     }
 
@@ -1408,9 +1366,7 @@ public class MainActivity extends AppCompatActivity {
         updateFloatingMediaVisibility();
         floatingMedia.post(this::restoreFloatingPosition);
         floatingMedia.setOnClickListener(v -> {
-            if (floatingMode == FloatingButtonLogic.Mode.GET_VIDEO) {
-                getVideoController.showGetVideo();
-            } else if (floatingMode == FloatingButtonLogic.Mode.SNIFFER) {
+            if (floatingMode == FloatingButtonLogic.Mode.SNIFFER) {
                 browserController.showMediaListDialog();
             }
         });
@@ -1470,31 +1426,20 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         Tab tab = getActiveTab();
-        long elapsed = tab != null && tab.videoPresentUrl != null
-                && tab.videoPresentUrl.equals(tab.url)
-                ? System.currentTimeMillis() - tab.videoSeenAtMs : 0;
         floatingMode = FloatingButtonLogic.decide(
                 tab != null ? tab.url : null,
                 tab != null && tab.start,
                 browserSettings.isFloatingMediaEnabled(),
                 tab != null ? tab.mediaCount : 0,
-                tab != null && tab.videoPresentUrl != null
-                        && tab.videoPresentUrl.equals(tab.url),
-                elapsed,
                 fullscreenView != null,
                 keyboardOpen);
         boolean show = floatingMode != FloatingButtonLogic.Mode.HIDDEN;
         floatingMedia.setVisibility(show ? View.VISIBLE : View.GONE);
         if (floatingMediaIcon != null) {
-            floatingMediaIcon.setImageResource(
-                    floatingMode == FloatingButtonLogic.Mode.GET_VIDEO
-                            ? R.drawable.ic_lucide_download
-                            : R.drawable.ic_media_sniffer);
+            floatingMediaIcon.setImageResource(R.drawable.ic_media_sniffer);
         }
         floatingMedia.setContentDescription(
-                floatingMode == FloatingButtonLogic.Mode.GET_VIDEO
-                        ? getString(R.string.get_video)
-                        : getString(R.string.media_found, tab != null ? tab.mediaCount : 0));
+                getString(R.string.media_found, tab != null ? tab.mediaCount : 0));
         updateFloatingMediaBadge(
                 floatingMode == FloatingButtonLogic.Mode.SNIFFER && tab != null
                         ? tab.mediaCount : 0);

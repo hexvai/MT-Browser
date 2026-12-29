@@ -107,11 +107,6 @@ public final class FastDownloadManager {
     public static final int STATUS_FAILED = 4;
     public static final int STATUS_CANCELED = 5;
 
-    /** Normal multi-connection HTTP download. */
-    public static final int KIND_HTTP = 0;
-    /** yt-dlp download ("Get video"); run by YtDlpManager, shown in the same list. */
-    public static final int KIND_YTDLP = 1;
-
     /** Why a task is {@link #STATUS_PAUSED}. */
     public static final int PAUSE_NONE = 0;
     /** Paused by the user (per-task or pause all); never auto-resumes. */
@@ -157,20 +152,6 @@ public final class FastDownloadManager {
         public volatile long createdAt;
         public volatile long finishedAt;
         public volatile int status = STATUS_QUEUED;
-        /** KIND_HTTP or KIND_YTDLP. */
-        public volatile int kind = KIND_HTTP;
-        /** yt-dlp -f selector (KIND_YTDLP only); persisted so Retry works. */
-        public volatile String formatSelector;
-        /** yt-dlp audio-only choice; persisted with the selector. */
-        public volatile boolean audioOnly;
-        /**
-         * Saved yt-dlp info JSON in cache (--load-info-json, no
-         * re-extraction). Memory-only: contains signed URLs, never
-         * persisted; deleted when the download ends.
-         */
-        public volatile String infoJsonPath;
-        /** yt-dlp: tapped, waiting for first byte ("Preparing..."). */
-        public volatile boolean preparing;
         public volatile int connections = 8;
         public volatile boolean cancelRequested;
         public volatile boolean pauseRequested;
@@ -293,9 +274,6 @@ public final class FastDownloadManager {
                 o.put("keepFileName", keepFileName);
                 o.put("cookieFallback", allowGlobalCookieFallback);
                 o.put("pauseReason", pauseReason);
-                o.put("kind", kind);
-                o.put("formatSelector", formatSelector == null ? "" : formatSelector);
-                o.put("audioOnly", audioOnly);
                 o.put("scheduledAt", scheduledAt);
             } catch (Exception ignored) {
             }
@@ -322,14 +300,20 @@ public final class FastDownloadManager {
             t.partsCount = Math.max(0, Math.min(16, o.optInt("partsCount", 0)));
             t.fileUri = emptyToNull(o.optString("fileUri", ""));
             t.error = emptyToNull(o.optString("error", ""));
-            t.kind = o.optInt("kind", KIND_HTTP) == KIND_YTDLP ? KIND_YTDLP : KIND_HTTP;
-            t.formatSelector = emptyToNull(o.optString("formatSelector", ""));
-            t.audioOnly = o.optBoolean("audioOnly", false);
+            // Legacy rows from the removed video-download feature (kind 1)
+            // cannot run any more: unfinished ones load as failed below.
+            boolean legacyKind = o.optInt("kind", 0) != 0;
             t.totalBytes = o.optLong("totalBytes", -1);
             t.downloaded.set(o.optLong("downloaded", 0));
             t.createdAt = o.optLong("createdAt", System.currentTimeMillis());
             t.finishedAt = o.optLong("finishedAt", 0);
             int restoredStatus = o.optInt("status", STATUS_FAILED);
+            if (legacyKind && restoredStatus != STATUS_COMPLETED
+                    && restoredStatus != STATUS_CANCELED) {
+                restoredStatus = STATUS_FAILED;
+                t.error = ERROR_INTERRUPTED;
+                t.speedBps = 0;
+            }
             // Unfinished work survives a process restart: partial part files stay
             // on disk, so running/queued tasks are auto-resumed and paused tasks
             // stay paused for the user to resume. A finished/canceled status is kept.
@@ -515,40 +499,6 @@ public final class FastDownloadManager {
         synchronized (tasks) {
             return tasks.get(id);
         }
-    }
-
-    /**
-     * Registers a yt-dlp ("Get video") task in the same list/store/service as
-     * HTTP downloads and queues it through the normal Wi-Fi/schedule gate.
-     * The cookie (if any) stays memory-only like every other task cookie.
-     */
-    @Nullable
-    public Task startYtDlpDownload(@NonNull String pageUrl, @NonNull String title,
-                                   @NonNull String selector, boolean audioOnly,
-                                   long approxBytes, @Nullable String userAgent,
-                                   @Nullable String cookie,
-                                   boolean allowGlobalCookieFallback,
-                                   @Nullable String infoJsonPath) {
-        if (!isHttpUrl(pageUrl)) {
-            return null;
-        }
-        String name = title == null || title.trim().isEmpty() ? "video" : title.trim();
-        Task task = new Task(UUID.randomUUID().toString(), pageUrl, name,
-                audioOnly ? "audio/*" : "video/*", userAgent, cookie, pageUrl, 1);
-        task.kind = KIND_YTDLP;
-        task.formatSelector = selector;
-        task.audioOnly = audioOnly;
-        task.totalBytes = approxBytes > 0 ? approxBytes : -1;
-        task.keepFileName = true;
-        task.allowGlobalCookieFallback = allowGlobalCookieFallback;
-        task.infoJsonPath = infoJsonPath;
-        task.preparing = true;
-        synchronized (tasks) {
-            pruneLocked();
-            tasks.put(task.id, task);
-        }
-        enqueueRun(task);
-        return task;
     }
 
     /** Number of downloads that need the foreground service right now (queued/running). */

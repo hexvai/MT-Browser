@@ -543,8 +543,6 @@ public class DownloadActivity extends AppCompatActivity {
         row.error = task.error;
         row.date = task.createdAt;
         row.waitingForWifi = task.isWaitingForWifi();
-        row.ytdlp = task.kind == FastDownloadManager.KIND_YTDLP;
-        row.preparing = task.preparing && task.getDownloadedBytes() == 0;
         row.scheduledAt = task.isScheduled() ? task.scheduledAt : 0L;
         switch (task.status) {
             case FastDownloadManager.STATUS_RUNNING:
@@ -991,8 +989,6 @@ public class DownloadActivity extends AppCompatActivity {
         /** Fast: createdAt. System: last-modified. Used by date sorts. */
         long date;
         boolean waitingForWifi;
-        boolean ytdlp;
-        boolean preparing;
         long scheduledAt;
         boolean canceled;
         String error;
@@ -1030,8 +1026,6 @@ public class DownloadActivity extends AppCompatActivity {
                     && speedBps == o.speedBps
                     && connections == o.connections
                     && waitingForWifi == o.waitingForWifi
-                    && ytdlp == o.ytdlp
-                    && preparing == o.preparing
                     && canceled == o.canceled
                     && eq(fileName, o.fileName)
                     && eq(mimeType, o.mimeType)
@@ -1185,8 +1179,7 @@ public class DownloadActivity extends AppCompatActivity {
                 }
 
                 // Fast downloads can be paused/resumed without losing saved bytes.
-                // yt-dlp downloads cannot pause: only Cancel is offered.
-                boolean fastActive = item.fast && !item.ytdlp
+                boolean fastActive = item.fast
                         && (item.status == DownloadManager.STATUS_RUNNING
                         || item.status == DownloadManager.STATUS_PENDING);
                 boolean fastPaused = item.fast
@@ -1240,10 +1233,6 @@ public class DownloadActivity extends AppCompatActivity {
                 int color = R.color.mt_on_surface_variant;
                 switch (item.status) {
                     case DownloadManager.STATUS_RUNNING:
-                        if (item.preparing) {
-                            status = ctx.getString(R.string.download_preparing);
-                            break;
-                        }
                         int percent = item.totalBytes > 0
                                 ? (int) Math.min(100,
                                 item.downloadedBytes * 100 / item.totalBytes)
@@ -1285,9 +1274,7 @@ public class DownloadActivity extends AppCompatActivity {
                         color = R.color.mt_error;
                         break;
                     default:
-                        status = ctx.getString(item.preparing
-                                ? R.string.download_preparing
-                                : R.string.download_pending);
+                        status = ctx.getString(R.string.download_pending);
                         break;
                 }
                 if (text.length() > 0) {

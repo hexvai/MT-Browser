@@ -23,9 +23,6 @@ final class Tab {
     MediaSniffer sniffer;
     /** Playable media count from this tab's sniffer (floating button badge). */
     volatile int mediaCount;
-    /** Page URL a <video> element was reported on, and when (floating button). */
-    volatile String videoPresentUrl;
-    volatile long videoSeenAtMs;
     /**
      * Current page's resources for the Page resources screen. Memory only
      * (private tabs included), cleared on main-frame navigation, kept

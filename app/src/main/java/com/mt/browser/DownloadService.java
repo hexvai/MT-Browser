@@ -208,9 +208,6 @@ public final class DownloadService extends Service {
             text = getString(R.string.download_waiting_for_wifi_count, waitingForWifi);
         } else if (active <= 0) {
             text = getString(R.string.download_notification_preparing);
-        } else if (primary != null && primary.preparing
-                && primary.getDownloadedBytes() == 0) {
-            text = getString(R.string.download_preparing);
         } else {
             text = active + " " + getString(active == 1
                     ? R.string.download_notification_one : R.string.download_notification_many);
