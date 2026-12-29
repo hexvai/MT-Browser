@@ -89,27 +89,83 @@ public class YtDlpLogicTest {
     }
 
     @Test
-    public void netscapeCookiesOnlyForPageHost() {
-        String file = YtDlpLogic.netscapeCookies(
-                "https://www.youtube.com/watch?v=x", "SID=abc; HSID=def=ghi; empty=");
-        assertTrue(file.contains("www.youtube.com\tTRUE\t/\tTRUE\t"));
-        assertTrue(file.contains("\tSID\tabc\n"));
-        assertTrue(file.contains("\tHSID\tdef=ghi\n"));
+    public void cookieFileMobileYoutubeHostOnlyAndDomain() {
+        // m.youtube.com page: cookies may be .youtube.com cookies, and
+        // yt-dlp may request www.youtube.com, so both forms are written and
+        // the leading dot always matches the includeSubdomains flag.
+        long expiry = 2_000_000_000L;
+        String file = YtDlpLogic.cookieFileContent(
+                "m.youtube.com", "SID=fake1; HSID=fake2", true, expiry);
+        String[] lines = file.split("\n");
+        assertEquals("# Netscape HTTP Cookie File", lines[0]);
+        assertEquals(5, lines.length); // header + 2 cookies x 2 domain forms
+        assertTrue(file.contains(
+                "m.youtube.com\tFALSE\t/\tTRUE\t" + expiry + "\tSID\tfake1\n"));
+        assertTrue(file.contains(
+                ".youtube.com\tTRUE\t/\tTRUE\t" + expiry + "\tSID\tfake1\n"));
+        assertTrue(file.contains(
+                "m.youtube.com\tFALSE\t/\tTRUE\t" + expiry + "\tHSID\tfake2\n"));
+        assertTrue(file.contains(
+                ".youtube.com\tTRUE\t/\tTRUE\t" + expiry + "\tHSID\tfake2\n"));
+        for (int i = 1; i < lines.length; i++) {
+            assertEquals(6, lines[i].split("\t", -1).length - 1); // 6 tabs, 7 fields
+            String[] f = lines[i].split("\t", -1);
+            assertEquals(f[0].startsWith("."), "TRUE".equals(f[1]));
+        }
         assertFalse(file.contains("google.com"));
     }
 
     @Test
-    public void netscapeCookiesRejectsGarbage() {
-        assertNull(YtDlpLogic.netscapeCookies("https://example.com/", null));
-        assertNull(YtDlpLogic.netscapeCookies("https://example.com/", "  "));
-        assertNull(YtDlpLogic.netscapeCookies("about:blank", "a=b"));
-        assertNull(YtDlpLogic.netscapeCookies(null, "a=b"));
-        // Control characters in a value drop that cookie, not the file.
-        String file = YtDlpLogic.netscapeCookies("http://example.com/",
-                "bad=va\tl; good=ok");
+    public void cookieFileApexDomainAndHttp() {
+        String file = YtDlpLogic.cookieFileContent(
+                "youtube.com", "SID=fake", false, 2_000_000_000L);
+        assertTrue(file.startsWith("# Netscape HTTP Cookie File\n"));
+        // Apex host: only the .domain/TRUE form; http page: secure FALSE.
+        assertTrue(file.contains(".youtube.com\tTRUE\t/\tFALSE\t2000000000\tSID\tfake\n"));
+        assertFalse(file.contains("\nyoutube.com\t"));
+    }
+
+    @Test
+    public void cookieFileSkipsBadCookies() {
+        String file = YtDlpLogic.cookieFileContent("m.youtube.com",
+                "=noname; bad=va\tl; nl=va\nlue; cr=va\rlue; good=ok; empty=",
+                true, 2_000_000_000L);
         assertTrue(file.contains("\tgood\tok\n"));
+        assertTrue(file.contains("\tempty\t\n")); // empty value is allowed
+        assertFalse(file.contains("noname"));
         assertFalse(file.contains("bad"));
-        assertTrue(file.contains("\tFALSE\t")); // http page: not secure-only
+        assertFalse(file.contains("nl"));
+        assertFalse(file.contains("cr"));
+        assertNull(YtDlpLogic.cookieFileContent("m.youtube.com", "=x", true, 1));
+        assertNull(YtDlpLogic.cookieFileContent(null, "a=b", true, 1));
+        assertNull(YtDlpLogic.cookieFileContent("m.youtube.com", null, true, 1));
+    }
+
+    @Test
+    public void netscapeCookiesWrapperExpiryAndSecure() {
+        long before = System.currentTimeMillis() / 1000L;
+        String file = YtDlpLogic.netscapeCookies(
+                "https://www.youtube.com/watch?v=x", "SID=fake");
+        assertTrue(file.contains("www.youtube.com\tFALSE\t/\tTRUE\t"));
+        assertTrue(file.contains(".youtube.com\tTRUE\t/\tTRUE\t"));
+        String[] f = file.split("\n")[1].split("\t", -1);
+        long expiry = Long.parseLong(f[4]);
+        assertTrue(expiry > before + 300L * 24 * 3600);
+        assertTrue(expiry < before + 400L * 24 * 3600);
+        assertNull(YtDlpLogic.netscapeCookies("https://example.com/", null));
+        assertNull(YtDlpLogic.netscapeCookies("about:blank", "a=b"));
+    }
+
+    @Test
+    public void scrubRemovesCookieContents() {
+        assertEquals("ERROR: failed Cookie: [redacted]",
+                YtDlpLogic.scrubForDisplay("ERROR: failed Cookie: SID=secret; HSID=x"));
+        assertFalse(YtDlpLogic.scrubForDisplay(
+                "cmd --cookies /cache/cookies-123.txt url").contains("cookies-123"));
+        assertFalse(YtDlpLogic.scrubForDisplay(
+                "Set-Cookie: SID=secret; Path=/").contains("secret"));
+        assertEquals("ERROR: Video unavailable",
+                YtDlpLogic.scrubForDisplay("ERROR: Video unavailable"));
     }
 
     @Test

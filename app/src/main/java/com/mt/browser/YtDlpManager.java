@@ -97,7 +97,7 @@ final class YtDlpManager {
         } catch (Throwable e) {
             // Throwable, not Exception: R8-stripped reflective deps surface
             // as NoClassDefFoundError etc. and must not crash the app.
-            Log.e(TAG, "yt-dlp init failed", e);
+            logError("yt-dlp init failed", e);
             initError = "Could not start yt-dlp: " + shortMessage(e);
             return initError;
         }
@@ -134,7 +134,7 @@ final class YtDlpManager {
                 }
                 callback.onInfo(info, YtDlpLogic.buildOptions(rawFormats(info)));
             } catch (Throwable e) {
-                Log.e(TAG, "yt-dlp fetchInfo failed", e);
+                logError("yt-dlp fetchInfo failed", e);
                 callback.onError("Could not get video info: " + shortMessage(e));
             } finally {
                 deleteQuietly(cookieFile);
@@ -184,7 +184,7 @@ final class YtDlpManager {
                         : "yt-dlp is already up to date"
                                 + (version == null ? "" : " (" + version + ")"));
             } catch (Throwable e) {
-                Log.e(TAG, "yt-dlp update failed", e);
+                logError("yt-dlp update failed", e);
                 callback.onResult("yt-dlp update failed: " + shortMessage(e));
             }
         });
@@ -197,7 +197,7 @@ final class YtDlpManager {
             String v = YoutubeDL.getInstance().versionName(appContext);
             return v == null || v.trim().isEmpty() ? null : v.trim();
         } catch (Throwable e) {
-            Log.e(TAG, "yt-dlp version check failed", e);
+            logError("yt-dlp version check failed", e);
             return null;
         }
     }
@@ -329,7 +329,7 @@ final class YtDlpManager {
             Log.i(TAG, "yt-dlp download canceled");
             mgr.deleteWorkDir(task);
         } catch (Throwable e) {
-            Log.e(TAG, "yt-dlp download failed", e);
+            logError("yt-dlp download failed", e);
             mgr.deleteWorkDir(task);
             if (!FastDownloadManager.isStale(task, token)) {
                 mgr.fail(task, shortMessage(e));
@@ -431,7 +431,7 @@ final class YtDlpManager {
             MediaMuxerMerge.deleteQuietly(single);
             return out;
         } catch (Exception e) {
-            Log.w(TAG, "remux failed, keeping original file", e);
+            logError("remux failed, keeping original file", e);
             MediaMuxerMerge.deleteQuietly(out);
             return single;
         }
@@ -522,7 +522,7 @@ final class YtDlpManager {
             }
             return file;
         } catch (Exception e) {
-            Log.w(TAG, "Could not write cookie file", e);
+            logError("Could not write cookie file", e);
             deleteQuietly(file);
             return null;
         }
@@ -535,13 +535,24 @@ final class YtDlpManager {
         }
     }
 
+
+    /**
+     * Logs the full stack trace with cookie contents scrubbed out: yt-dlp
+     * stderr (carried in exception messages) can echo request headers, and
+     * cookie values must never reach logcat.
+     */
+    private static void logError(@NonNull String what, @NonNull Throwable e) {
+        Log.e(TAG, what + "\n"
+                + YtDlpLogic.scrubForDisplay(Log.getStackTraceString(e)));
+    }
+
     /** Last meaningful line of a yt-dlp error, capped for the UI. */
     @NonNull
     static String shortMessage(@Nullable Throwable e) {
         if (e == null) {
             return "Unknown error";
         }
-        String message = e.getMessage();
+        String message = YtDlpLogic.scrubForDisplay(e.getMessage());
         if (message == null || message.trim().isEmpty()) {
             return e.getClass().getSimpleName();
         }

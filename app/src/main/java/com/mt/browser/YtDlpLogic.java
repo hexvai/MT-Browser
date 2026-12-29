@@ -276,11 +276,9 @@ final class YtDlpLogic {
     /**
      * Builds a Netscape cookie file containing only the cookies the WebView
      * reported for {@code pageUrl} (a {@code name=value; name2=value2} header
-     * string). CookieManager does not expose per-cookie attributes, so every
-     * cookie is written for the page host (subdomains included, which media
-     * CDNs under the same site need), path {@code /}, secure when the page is
-     * https, with a far-future expiry. Returns null when there is nothing
-     * usable to write.
+     * string). CookieManager does not expose per-cookie attributes (domain,
+     * path, expiry), so the domain is derived from the page host; see
+     * {@link #cookieFileContent}. Returns null when nothing usable.
      */
     @Nullable
     static String netscapeCookies(@Nullable String pageUrl,
@@ -300,6 +298,50 @@ final class YtDlpLogic {
         if (host == null || host.isEmpty()) {
             return null;
         }
+        // Session cookies have no known expiry; one year out is sane and
+        // keeps yt-dlp from treating them as already expired.
+        long expiry = System.currentTimeMillis() / 1000L + 365L * 24 * 3600;
+        return cookieFileContent(host, cookieHeader, secure, expiry);
+    }
+
+    /**
+     * Pure Netscape cookie-file content for one site.
+     *
+     * <p>Format: first line {@code # Netscape HTTP Cookie File}, then one
+     * cookie per line, seven fields separated by real tabs: domain,
+     * includeSubdomains, path, secure, expiry, name, value.
+     *
+     * <p>Domain choice: WebView returns cookies for the page URL without
+     * saying which domain set them (e.g. an m.youtube.com page receives
+     * .youtube.com cookies), and yt-dlp may request sibling hosts
+     * (www.youtube.com). So each cookie is written twice when the page host
+     * is a subdomain: host-only ({@code m.youtube.com}, FALSE) and
+     * registrable-domain ({@code .youtube.com}, TRUE). The leading dot and
+     * the TRUE/FALSE flag always match, as the format requires. For an apex
+     * host only the {@code .domain}/TRUE form is written; IPs and
+     * single-label hosts get host-only/FALSE only.
+     */
+    @Nullable
+    static String cookieFileContent(@Nullable String host,
+                                    @Nullable String cookieHeader,
+                                    boolean secure, long expiryEpochSeconds) {
+        if (host == null || host.trim().isEmpty()
+                || cookieHeader == null || cookieHeader.trim().isEmpty()) {
+            return null;
+        }
+        host = host.trim().toLowerCase(Locale.US);
+        if (host.startsWith(".")) {
+            host = host.substring(1);
+        }
+        if (host.isEmpty() || containsControl(host)) {
+            return null;
+        }
+        String registrable = PublicSuffix.registrableDomain(host);
+        // IPs / localhost / single labels come back unchanged and must stay
+        // host-only; a dotted registrable domain gets the .domain/TRUE form.
+        boolean domainForm = registrable != null && registrable.indexOf('.') > 0
+                && !registrable.matches("[0-9.]+");
+        boolean apexOrIp = !domainForm || registrable.equals(host);
         StringBuilder out = new StringBuilder("# Netscape HTTP Cookie File\n");
         boolean any = false;
         for (String pair : cookieHeader.split(";")) {
@@ -312,16 +354,48 @@ final class YtDlpLogic {
             if (name.isEmpty() || containsControl(name) || containsControl(value)) {
                 continue;
             }
-            out.append(host).append('\t')
-                    .append("TRUE").append('\t')
-                    .append('/').append('\t')
-                    .append(secure ? "TRUE" : "FALSE").append('\t')
-                    .append(4102444800L).append('\t') // 2100-01-01
-                    .append(name).append('\t')
-                    .append(value).append('\n');
+            if (!apexOrIp) {
+                appendCookie(out, host, false, secure, expiryEpochSeconds, name, value);
+            }
+            if (domainForm) {
+                appendCookie(out, "." + registrable, true, secure,
+                        expiryEpochSeconds, name, value);
+            } else {
+                appendCookie(out, host, false, secure, expiryEpochSeconds, name, value);
+            }
             any = true;
         }
         return any ? out.toString() : null;
+    }
+
+    private static void appendCookie(@NonNull StringBuilder out,
+                                     @NonNull String domain, boolean includeSubdomains,
+                                     boolean secure, long expiry,
+                                     @NonNull String name, @NonNull String value) {
+        out.append(domain).append('\t')
+                .append(includeSubdomains ? "TRUE" : "FALSE").append('\t')
+                .append('/').append('\t')
+                .append(secure ? "TRUE" : "FALSE").append('\t')
+                .append(expiry).append('\t')
+                .append(name).append('\t')
+                .append(value).append('\n');
+    }
+
+    /**
+     * Removes anything cookie-shaped from an error message before it is
+     * shown or logged: yt-dlp stderr can echo request headers. Cookie
+     * contents must never reach the UI or logcat.
+     */
+    @NonNull
+    static String scrubForDisplay(@Nullable String message) {
+        if (message == null) {
+            return "";
+        }
+        String scrubbed = message
+                .replaceAll("(?i)(--cookies\\s+)\\S+", "$1[redacted]")
+                .replaceAll("(?i)(\\bcookies?\\s*[:=]\\s*).*", "$1[redacted]")
+                .replaceAll("(?i)(\\bset-cookie\\s*:\\s*).*", "$1[redacted]");
+        return scrubbed;
     }
 
     private static boolean containsControl(@NonNull String s) {
