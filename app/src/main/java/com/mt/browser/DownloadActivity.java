@@ -543,6 +543,7 @@ public class DownloadActivity extends AppCompatActivity {
         row.error = task.error;
         row.date = task.createdAt;
         row.waitingForWifi = task.isWaitingForWifi();
+        row.ytdlp = task.kind == FastDownloadManager.KIND_YTDLP;
         row.scheduledAt = task.isScheduled() ? task.scheduledAt : 0L;
         switch (task.status) {
             case FastDownloadManager.STATUS_RUNNING:
@@ -989,6 +990,7 @@ public class DownloadActivity extends AppCompatActivity {
         /** Fast: createdAt. System: last-modified. Used by date sorts. */
         long date;
         boolean waitingForWifi;
+        boolean ytdlp;
         long scheduledAt;
         boolean canceled;
         String error;
@@ -1026,6 +1028,7 @@ public class DownloadActivity extends AppCompatActivity {
                     && speedBps == o.speedBps
                     && connections == o.connections
                     && waitingForWifi == o.waitingForWifi
+                    && ytdlp == o.ytdlp
                     && canceled == o.canceled
                     && eq(fileName, o.fileName)
                     && eq(mimeType, o.mimeType)
@@ -1179,7 +1182,8 @@ public class DownloadActivity extends AppCompatActivity {
                 }
 
                 // Fast downloads can be paused/resumed without losing saved bytes.
-                boolean fastActive = item.fast
+                // yt-dlp downloads cannot pause: only Cancel is offered.
+                boolean fastActive = item.fast && !item.ytdlp
                         && (item.status == DownloadManager.STATUS_RUNNING
                         || item.status == DownloadManager.STATUS_PENDING);
                 boolean fastPaused = item.fast

@@ -25,3 +25,19 @@
 -dontwarn org.openjsse.**
 -keepattributes Signature
 -keepattributes *Annotation*
+
+# yt-dlp (youtubedl-android): no consumer rules ship in the AARs. The mapper
+# classes are filled by Jackson reflection from yt-dlp JSON, and the library
+# entry points are called from Java, so keep them whole.
+-keep class com.yausername.youtubedl_android.** { *; }
+-keep class com.yausername.youtubedl_common.** { *; }
+-keep class com.yausername.ffmpeg.** { *; }
+# Jackson databind (VideoInfo mapping) + Kotlin stdlib used by the library.
+-keep class com.fasterxml.jackson.** { *; }
+-keep interface com.fasterxml.jackson.** { *; }
+-dontwarn com.fasterxml.jackson.**
+-keep class kotlin.** { *; }
+-keep interface kotlin.** { *; }
+-dontwarn kotlin.**
+-dontwarn org.apache.commons.compress.**
+-dontwarn org.apache.commons.io.**

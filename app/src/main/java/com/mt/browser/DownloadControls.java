@@ -192,7 +192,8 @@ final class DownloadControls {
      */
     public boolean pause(@Nullable String id) {
         FastDownloadManager.Task task = mgr.getTask(id);
-        if (task == null) {
+        if (task == null || task.kind == FastDownloadManager.KIND_YTDLP) {
+            // yt-dlp has no pause; the Downloads UI hides the button for it.
             return false;
         }
         List<Call> calls;
@@ -289,6 +290,9 @@ final class DownloadControls {
         int paused = 0;
         boolean changed = false;
         for (FastDownloadManager.Task task : mgr.getTasks()) {
+            if (task.kind == FastDownloadManager.KIND_YTDLP) {
+                continue; // no pause for yt-dlp; cancel still works
+            }
             synchronized (task) {
                 if (task.isRunningOrQueued()) {
                     task.runToken++;
@@ -348,6 +352,9 @@ final class DownloadControls {
         }
         mgr.setWifiWaitingPersisted(task.id, false);
         mgr.cancelCalls(calls);
+        if (task.kind == FastDownloadManager.KIND_YTDLP) {
+            YtDlpManager.destroyProcess(task.id);
+        }
         // Safe even while a worker is unwinding: the worker sees the bumped token,
         // stops touching state, and its finally block cleans the directory again.
         mgr.deleteWorkDir(task);
@@ -387,6 +394,9 @@ final class DownloadControls {
         }
         mgr.cancelCalls(calls);
         for (FastDownloadManager.Task task : active) {
+            if (task.kind == FastDownloadManager.KIND_YTDLP) {
+                YtDlpManager.destroyProcess(task.id);
+            }
             mgr.deleteWorkDir(task);
         }
         if (!active.isEmpty()) {

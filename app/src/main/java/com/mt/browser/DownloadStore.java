@@ -29,7 +29,7 @@ final class DownloadStore extends SQLiteOpenHelper {
 
     private static final String TAG = "DownloadStore";
     private static final String DB_NAME = "fast_downloads.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
     private static final String TABLE = "downloads";
 
     private static final String COL_ID = "id";
@@ -53,6 +53,9 @@ final class DownloadStore extends SQLiteOpenHelper {
     private static final String COL_KEEP_FILE_NAME = "keep_file_name";
     /** Whether the engine may look up the default profile cookie on retry/resume. */
     private static final String COL_COOKIE_FALLBACK = "cookie_fallback";
+    private static final String COL_KIND = "kind";
+    private static final String COL_FORMAT_SELECTOR = "format_selector";
+    private static final String COL_AUDIO_ONLY = "audio_only";
 
     DownloadStore(@NonNull Context context) {
         super(context.getApplicationContext(), DB_NAME, null, DB_VERSION);
@@ -81,7 +84,10 @@ final class DownloadStore extends SQLiteOpenHelper {
                 + COL_CONNECTIONS + " INTEGER NOT NULL DEFAULT 8, "
                 + COL_PARTS_COUNT + " INTEGER NOT NULL DEFAULT 0, "
                 + COL_KEEP_FILE_NAME + " INTEGER NOT NULL DEFAULT 0, "
-                + COL_COOKIE_FALLBACK + " INTEGER NOT NULL DEFAULT 1"
+                + COL_COOKIE_FALLBACK + " INTEGER NOT NULL DEFAULT 1, "
+                + COL_KIND + " INTEGER NOT NULL DEFAULT 0, "
+                + COL_FORMAT_SELECTOR + " TEXT, "
+                + COL_AUDIO_ONLY + " INTEGER NOT NULL DEFAULT 0"
                 + ")");
         db.execSQL("CREATE INDEX idx_downloads_created_at ON " + TABLE
                 + " (" + COL_CREATED_AT + ")");
@@ -89,6 +95,19 @@ final class DownloadStore extends SQLiteOpenHelper {
 
     @Override
     public void onUpgrade(@NonNull SQLiteDatabase db, int oldVersion, int newVersion) {
+        if (oldVersion < 2) {
+            // yt-dlp tasks join the same table; existing rows are HTTP (kind 0).
+            try {
+                db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN " + COL_KIND
+                        + " INTEGER NOT NULL DEFAULT 0");
+                db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN " + COL_FORMAT_SELECTOR
+                        + " TEXT");
+                db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN " + COL_AUDIO_ONLY
+                        + " INTEGER NOT NULL DEFAULT 0");
+            } catch (Exception ignored) {
+                // Columns may already exist on a partially migrated install.
+            }
+        }
         if (oldVersion < 1) {
             db.execSQL("DROP TABLE IF EXISTS " + TABLE);
             onCreate(db);
@@ -190,6 +209,9 @@ final class DownloadStore extends SQLiteOpenHelper {
         values.put(COL_PARTS_COUNT, task.partsCount);
         values.put(COL_KEEP_FILE_NAME, task.keepFileName ? 1 : 0);
         values.put(COL_COOKIE_FALLBACK, task.allowGlobalCookieFallback ? 1 : 0);
+        values.put(COL_KIND, task.kind);
+        values.put(COL_FORMAT_SELECTOR, task.formatSelector);
+        values.put(COL_AUDIO_ONLY, task.audioOnly ? 1 : 0);
         return values;
     }
 
@@ -227,6 +249,11 @@ final class DownloadStore extends SQLiteOpenHelper {
         task.partsCount = Math.max(0, Math.min(16, getInt(cursor, COL_PARTS_COUNT, 0)));
         task.keepFileName = getInt(cursor, COL_KEEP_FILE_NAME, 0) != 0;
         task.allowGlobalCookieFallback = getInt(cursor, COL_COOKIE_FALLBACK, 1) != 0;
+        task.kind = getInt(cursor, COL_KIND, FastDownloadManager.KIND_HTTP)
+                == FastDownloadManager.KIND_YTDLP
+                ? FastDownloadManager.KIND_YTDLP : FastDownloadManager.KIND_HTTP;
+        task.formatSelector = emptyToNull(getString(cursor, COL_FORMAT_SELECTOR));
+        task.audioOnly = getInt(cursor, COL_AUDIO_ONLY, 0) != 0;
 
         int restoredStatus = getInt(cursor, COL_STATUS, FastDownloadManager.STATUS_FAILED);
         // Unfinished work survives a process restart: running/queued tasks are

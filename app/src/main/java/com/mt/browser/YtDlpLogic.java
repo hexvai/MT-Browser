@@ -1,0 +1,313 @@
+package com.mt.browser;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Pure helpers for the yt-dlp "Get video" feature: format grouping into a
+ * quality list, Netscape cookie-file generation for one site, and header
+ * sanitising. No Android or library types here so it stays unit-testable.
+ */
+final class YtDlpLogic {
+
+    private YtDlpLogic() {
+    }
+
+    /** One raw format as reported by yt-dlp (subset of fields we use). */
+    static final class RawFormat {
+        final String formatId;
+        final String ext;
+        final String vcodec;
+        final String acodec;
+        final int width;
+        final int height;
+        final int fps;
+        final int tbrKbps;
+        final int abrKbps;
+        final long fileSize;
+        final long fileSizeApprox;
+
+        RawFormat(@Nullable String formatId, @Nullable String ext,
+                  @Nullable String vcodec, @Nullable String acodec,
+                  int width, int height, int fps, int tbrKbps, int abrKbps,
+                  long fileSize, long fileSizeApprox) {
+            this.formatId = formatId;
+            this.ext = ext;
+            this.vcodec = vcodec;
+            this.acodec = acodec;
+            this.width = width;
+            this.height = height;
+            this.fps = fps;
+            this.tbrKbps = tbrKbps;
+            this.abrKbps = abrKbps;
+            this.fileSize = fileSize;
+            this.fileSizeApprox = fileSizeApprox;
+        }
+
+        boolean hasVideo() {
+            return vcodec != null && !vcodec.isEmpty() && !"none".equalsIgnoreCase(vcodec);
+        }
+
+        boolean hasAudio() {
+            return acodec != null && !acodec.isEmpty() && !"none".equalsIgnoreCase(acodec);
+        }
+
+        long size() {
+            return fileSize > 0 ? fileSize : Math.max(0, fileSizeApprox);
+        }
+    }
+
+    /** One row in the quality sheet. */
+    static final class Option {
+        final String label;
+        /** yt-dlp -f selector. */
+        final String selector;
+        final boolean audioOnly;
+        /** Approximate total bytes (video + merged audio), 0 when unknown. */
+        final long approxBytes;
+        final int height;
+
+        Option(@NonNull String label, @NonNull String selector, boolean audioOnly,
+               long approxBytes, int height) {
+            this.label = label;
+            this.selector = selector;
+            this.audioOnly = audioOnly;
+            this.approxBytes = approxBytes;
+            this.height = height;
+        }
+    }
+
+    /**
+     * Groups raw formats into a short quality list: one entry per
+     * height/fps/ext for video (best bitrate wins), video-only formats get a
+     * {@code +bestaudio} merge selector, then audio-only entries by bitrate.
+     * Storyboards and codec-less entries are dropped. When nothing usable is
+     * reported (direct media file), a single "Best" option is returned.
+     */
+    @NonNull
+    static List<Option> buildOptions(@Nullable List<RawFormat> formats) {
+        List<Option> out = new ArrayList<>();
+        if (formats == null || formats.isEmpty()) {
+            out.add(new Option("Best quality", "best", false, 0, 0));
+            return out;
+        }
+        long bestAudioSize = 0;
+        int bestAudioAbr = -1;
+        for (RawFormat f : formats) {
+            if (!f.hasVideo() && f.hasAudio() && f.abrKbps > bestAudioAbr) {
+                bestAudioAbr = f.abrKbps;
+                bestAudioSize = f.size();
+            }
+        }
+        Map<String, RawFormat> videoByKey = new LinkedHashMap<>();
+        Map<String, RawFormat> audioByKey = new LinkedHashMap<>();
+        for (RawFormat f : formats) {
+            if (f.formatId == null || f.formatId.isEmpty()) {
+                continue;
+            }
+            String ext = f.ext == null ? "" : f.ext.toLowerCase(Locale.ROOT);
+            if ("mhtml".equals(ext)) {
+                continue; // storyboard
+            }
+            if (f.hasVideo()) {
+                if (f.height <= 0) {
+                    continue;
+                }
+                String key = f.height + "|" + fpsBucket(f.fps) + "|" + ext
+                        + "|" + (f.hasAudio() ? "av" : "v");
+                RawFormat prev = videoByKey.get(key);
+                if (prev == null || f.tbrKbps > prev.tbrKbps) {
+                    videoByKey.put(key, f);
+                }
+            } else if (f.hasAudio()) {
+                String key = ext + "|" + abrBucket(f.abrKbps);
+                RawFormat prev = audioByKey.get(key);
+                if (prev == null || f.abrKbps > prev.abrKbps) {
+                    audioByKey.put(key, f);
+                }
+            }
+        }
+        List<RawFormat> videos = new ArrayList<>(videoByKey.values());
+        videos.sort(Comparator.comparingInt((RawFormat f) -> f.height).reversed()
+                .thenComparing(Comparator.comparingInt((RawFormat f) -> f.fps).reversed())
+                .thenComparing(Comparator.comparingInt((RawFormat f) -> f.tbrKbps).reversed()));
+        for (RawFormat f : videos) {
+            boolean merge = !f.hasAudio();
+            String selector = merge
+                    ? f.formatId + "+bestaudio/best"
+                    : f.formatId;
+            long approx = f.size() + (merge ? bestAudioSize : 0);
+            StringBuilder label = new StringBuilder();
+            label.append(f.height).append('p');
+            if (f.fps > 30) {
+                label.append(f.fps);
+            }
+            if (f.ext != null && !f.ext.isEmpty()) {
+                label.append(" • ").append(f.ext.toUpperCase(Locale.ROOT));
+            }
+            if (approx > 0) {
+                label.append(" • ~").append(formatBytes(approx));
+            }
+            out.add(new Option(label.toString(), selector, false, approx, f.height));
+            if (out.size() >= 24) {
+                break;
+            }
+        }
+        List<RawFormat> audios = new ArrayList<>(audioByKey.values());
+        audios.sort(Comparator.comparingInt((RawFormat f) -> f.abrKbps).reversed());
+        for (RawFormat f : audios) {
+            StringBuilder label = new StringBuilder("Audio only");
+            if (f.ext != null && !f.ext.isEmpty()) {
+                label.append(" • ").append(f.ext.toUpperCase(Locale.ROOT));
+            }
+            if (f.abrKbps > 0) {
+                label.append(" • ").append(f.abrKbps).append(" kbps");
+            }
+            if (f.size() > 0) {
+                label.append(" • ~").append(formatBytes(f.size()));
+            }
+            out.add(new Option(label.toString(), f.formatId, true, f.size(), 0));
+            if (out.size() >= 32) {
+                break;
+            }
+        }
+        if (out.isEmpty()) {
+            out.add(new Option("Best quality", "best", false, 0, 0));
+        }
+        return out;
+    }
+
+    private static int fpsBucket(int fps) {
+        return fps > 30 ? 60 : 30;
+    }
+
+    private static int abrBucket(int abr) {
+        if (abr <= 0) {
+            return 0;
+        }
+        if (abr <= 64) {
+            return 64;
+        }
+        if (abr <= 128) {
+            return 128;
+        }
+        if (abr <= 192) {
+            return 192;
+        }
+        return 320;
+    }
+
+    @NonNull
+    static String formatBytes(long bytes) {
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        double kb = bytes / 1024.0;
+        if (kb < 1024) {
+            return String.format(Locale.US, "%.0f KB", kb);
+        }
+        double mb = kb / 1024.0;
+        if (mb < 1024) {
+            return String.format(Locale.US, mb < 10 ? "%.1f MB" : "%.0f MB", mb);
+        }
+        return String.format(Locale.US, "%.2f GB", mb / 1024.0);
+    }
+
+    /**
+     * Builds a Netscape cookie file containing only the cookies the WebView
+     * reported for {@code pageUrl} (a {@code name=value; name2=value2} header
+     * string). CookieManager does not expose per-cookie attributes, so every
+     * cookie is written for the page host (subdomains included, which media
+     * CDNs under the same site need), path {@code /}, secure when the page is
+     * https, with a far-future expiry. Returns null when there is nothing
+     * usable to write.
+     */
+    @Nullable
+    static String netscapeCookies(@Nullable String pageUrl,
+                                  @Nullable String cookieHeader) {
+        if (pageUrl == null || cookieHeader == null || cookieHeader.trim().isEmpty()) {
+            return null;
+        }
+        String host;
+        boolean secure;
+        try {
+            URI uri = new URI(pageUrl);
+            host = uri.getHost();
+            secure = "https".equalsIgnoreCase(uri.getScheme());
+        } catch (Exception e) {
+            return null;
+        }
+        if (host == null || host.isEmpty()) {
+            return null;
+        }
+        StringBuilder out = new StringBuilder("# Netscape HTTP Cookie File\n");
+        boolean any = false;
+        for (String pair : cookieHeader.split(";")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            String name = pair.substring(0, eq).trim();
+            String value = pair.substring(eq + 1).trim();
+            if (name.isEmpty() || containsControl(name) || containsControl(value)) {
+                continue;
+            }
+            out.append(host).append('\t')
+                    .append("TRUE").append('\t')
+                    .append('/').append('\t')
+                    .append(secure ? "TRUE" : "FALSE").append('\t')
+                    .append(4102444800L).append('\t') // 2100-01-01
+                    .append(name).append('\t')
+                    .append(value).append('\n');
+            any = true;
+        }
+        return any ? out.toString() : null;
+    }
+
+    private static boolean containsControl(@NonNull String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= ' ' || c == ';') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Strips CR/LF and other controls so a UA can never break argv/headers. */
+    @Nullable
+    static String cleanUserAgent(@Nullable String ua) {
+        if (ua == null) {
+            return null;
+        }
+        StringBuilder out = new StringBuilder(ua.length());
+        for (int i = 0; i < ua.length(); i++) {
+            char c = ua.charAt(i);
+            if (c == '\r' || c == '\n') {
+                break; // anything after a line break is header injection
+            }
+            if (c >= ' ' && c != 0x7f) {
+                out.append(c);
+            }
+        }
+        String cleaned = out.toString().trim();
+        return cleaned.isEmpty() ? null : cleaned;
+    }
+
+    /** True for http(s) page URLs "Get video" can run on. */
+    static boolean isSupportedPage(@Nullable String url) {
+        if (url == null) {
+            return false;
+        }
+        String lower = url.toLowerCase(Locale.ROOT);
+        return lower.startsWith("http://") || lower.startsWith("https://");
+    }
+}

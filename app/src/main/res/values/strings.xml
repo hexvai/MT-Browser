@@ -642,4 +642,11 @@
     <string name="copy_url">Copy URL</string>
     <string name="copy_key">Copy Key</string>
     <string name="copy_both">Copy Both</string>
+    <string name="get_video">Get video</string>
+    <string name="get_video_loading">Getting video info… first use takes a little longer.</string>
+    <string name="get_video_no_page">Open a web page first</string>
+    <string name="get_video_started">Download started</string>
+    <string name="update_ytdlp">Update yt-dlp</string>
+    <string name="ytdlp_version">Version %1$s</string>
+    <string name="ytdlp_updating">Updating yt-dlp…</string>
 </resources>

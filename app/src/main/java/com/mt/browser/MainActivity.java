@@ -129,6 +129,7 @@ public class MainActivity extends AppCompatActivity {
     private int lastMediaBadgeCount;
     final BrowserSettings browserSettings = new BrowserSettings(this);
     final MenuController menuController = new MenuController(this);
+    final GetVideoController getVideoController = new GetVideoController(this);
     final SettingsExtras settingsExtras = new SettingsExtras(this);
     private String lastClipboardHash;
     AdBlocker adBlocker;

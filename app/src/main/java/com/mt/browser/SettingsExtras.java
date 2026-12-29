@@ -234,6 +234,16 @@ final class SettingsExtras {
             dialog.dismiss();
             showUserScriptsDialog();
         });
+        String ytdlpVersion = YtDlpManager.get(host).isInitialized()
+                ? YtDlpManager.get(host).versionName() : null;
+        addNavRow(group, R.string.update_ytdlp,
+                ytdlpVersion == null ? null
+                        : host.getString(R.string.ytdlp_version, ytdlpVersion), v -> {
+            Toast.makeText(host, R.string.ytdlp_updating, Toast.LENGTH_SHORT).show();
+            YtDlpManager.get(host).update(message ->
+                    host.runOnUiThread(() -> Toast.makeText(host, message,
+                            Toast.LENGTH_LONG).show()));
+        });
         addNavRow(group, R.string.introduction, null, v -> {
             dialog.dismiss();
             showOnboarding(false);

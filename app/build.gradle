@@ -22,8 +22,8 @@ android {
         applicationId "com.mt.browser"
         minSdk 24
         targetSdk 34
-        versionCode 21
-        versionName "1.13.7"
+        versionCode 22
+        versionName "1.14.0"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -48,9 +48,27 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
+    // yt-dlp (youtubedl-android) ships Python + ffmpeg native payloads per ABI.
+    // Separate APKs per ABI keep each download as small as possible; there is
+    // deliberately no universal APK. versionCode = base*10 + abi offset
+    // (armeabi-v7a 221, arm64-v8a 222) so both update over v1.13.7 (21) and
+    // an arm64 build always wins over an armv7 build of the same release.
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'armeabi-v7a', 'arm64-v8a'
+            universalApk false
+        }
+    }
     packaging {
         resources {
             excludes += ['/META-INF/{AL2.0,LGPL2.1}', 'META-INF/DEPENDENCIES']
+        }
+        jniLibs {
+            // Library README: native libs must be extracted to disk so the
+            // bundled python/ffmpeg executables can run (extractNativeLibs).
+            useLegacyPackaging true
         }
     }
     lint {
@@ -83,8 +101,22 @@ dependencies {
     // Document-start script injection for adblock scriptlets.
     implementation 'androidx.webkit:webkit:1.10.0'
 
+    // yt-dlp "Get video": library + ffmpeg (aria2c not used).
+    implementation 'io.github.junkfood02.youtubedl-android:library:0.18.1'
+    implementation 'io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1'
+
     testImplementation 'junit:junit:4.13.2'
 
     androidTestImplementation 'androidx.test.ext:junit:1.1.5'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.5.1'
+}
+// Per-ABI versionCode offsets (see splits above).
+android.applicationVariants.all { variant ->
+    variant.outputs.each { output ->
+        def abi = output.getFilter(com.android.build.OutputFile.ABI)
+        if (abi != null) {
+            def offset = abi == 'arm64-v8a' ? 2 : 1
+            output.versionCodeOverride = variant.versionCode * 10 + offset
+        }
+    }
 }

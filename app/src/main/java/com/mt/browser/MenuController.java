@@ -202,6 +202,10 @@ final class MenuController {
                     host.getString(R.string.full_page_screenshot), false, v -> {
                 dialog.dismiss(); if (browsing) host.browserController.fullPageScreenshot();
             }));
+            page.add(new MenuGlassSpec(R.drawable.ic_lucide_download,
+                    host.getString(R.string.get_video), false, v -> {
+                dialog.dismiss(); if (browsing) host.getVideoController.showGetVideo();
+            }));
             page.add(new MenuGlassSpec(R.drawable.ic_lucide_bookmark_plus,
                     host.getString(R.string.add_bookmark), false, v -> {
                 dialog.dismiss(); if (browsing) host.browserController.showBookmarkDialog(null);
