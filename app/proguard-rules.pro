@@ -31,7 +31,6 @@
 # entry points are called from Java, so keep them whole.
 -keep class com.yausername.youtubedl_android.** { *; }
 -keep class com.yausername.youtubedl_common.** { *; }
--keep class com.yausername.ffmpeg.** { *; }
 # Jackson databind (VideoInfo mapping) + Kotlin stdlib used by the library.
 -keep class com.fasterxml.jackson.** { *; }
 -keep interface com.fasterxml.jackson.** { *; }

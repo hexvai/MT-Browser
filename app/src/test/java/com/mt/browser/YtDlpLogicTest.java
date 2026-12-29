@@ -25,7 +25,7 @@ public class YtDlpLogicTest {
                 fmt("137", "mp4", "avc1", "none", 1080, 30, 4000, 0, 40_000_000),
                 fmt("140", "m4a", "none", "mp4a", 0, 0, 128, 128, 3_000_000)));
         assertEquals(2, options.size());
-        assertEquals("137+bestaudio/best", options.get(0).selector);
+        assertEquals("137|140", options.get(0).selector);
         assertEquals(43_000_000, options.get(0).approxBytes);
         assertFalse(options.get(0).audioOnly);
         assertTrue(options.get(1).audioOnly);
@@ -42,15 +42,39 @@ public class YtDlpLogicTest {
     }
 
     @Test
-    public void dedupesSameHeightExtKeepingBestBitrate() {
+    public void unmergeableVideoOnlyHiddenAvcPreferred() {
+        // No ffmpeg: vp9/av01 video-only cannot merge -> hidden. avc1 at
+        // same height wins even at lower bitrate.
         List<YtDlpLogic.Option> options = YtDlpLogic.buildOptions(Arrays.asList(
-                fmt("a", "mp4", "avc1", "none", 720, 30, 2000, 0, 20_000_000),
-                fmt("b", "mp4", "av01", "none", 720, 30, 1200, 0, 12_000_000),
-                fmt("c", "webm", "vp9", "none", 720, 60, 2500, 0, 25_000_000)));
+                fmt("a", "mp4", "avc1.640028", "none", 720, 30, 1500, 0, 15_000_000),
+                fmt("b", "mp4", "av01.0.08M.08", "none", 720, 30, 2000, 0, 12_000_000),
+                fmt("c", "webm", "vp9", "none", 1080, 30, 2500, 0, 25_000_000),
+                fmt("140", "m4a", "none", "mp4a.40.2", 0, 0, 128, 128, 3_000_000)));
         assertEquals(2, options.size());
-        // 720p60 first (fps), then the better-bitrate 720p30 mp4.
-        assertEquals("c+bestaudio/best", options.get(0).selector);
-        assertEquals("a+bestaudio/best", options.get(1).selector);
+        assertEquals("a|140", options.get(0).selector);
+        assertEquals(720, options.get(0).height);
+    }
+
+    @Test
+    public void videoOnlyHiddenWhenNoM4aAudio() {
+        List<YtDlpLogic.Option> options = YtDlpLogic.buildOptions(Arrays.asList(
+                fmt("137", "mp4", "avc1", "none", 1080, 30, 4000, 0, 40_000_000),
+                fmt("251", "webm", "none", "opus", 0, 0, 160, 160, 4_000_000),
+                fmt("18", "mp4", "avc1", "mp4a", 360, 30, 600, 96, 10_000_000)));
+        // Combined 360p shown; opus audio shown (no M4A exists).
+        assertEquals(2, options.size());
+        assertEquals("18", options.get(0).selector);
+        assertEquals("251", options.get(1).selector);
+    }
+
+    @Test
+    public void opusAudioHiddenWhenM4aExists() {
+        List<YtDlpLogic.Option> options = YtDlpLogic.buildOptions(Arrays.asList(
+                fmt("251", "webm", "none", "opus", 0, 0, 160, 160, 4_000_000),
+                fmt("140", "m4a", "none", "mp4a", 0, 0, 128, 128, 3_000_000)));
+        assertEquals(1, options.size());
+        assertEquals("140", options.get(0).selector);
+        assertTrue(options.get(0).label.contains("M4A"));
     }
 
     @Test

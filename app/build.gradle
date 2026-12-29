@@ -22,8 +22,8 @@ android {
         applicationId "com.mt.browser"
         minSdk 24
         targetSdk 34
-        versionCode 22
-        versionName "1.14.0"
+        versionCode 23
+        versionName "1.14.1"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -48,10 +48,10 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
-    // yt-dlp (youtubedl-android) ships Python + ffmpeg native payloads per ABI.
+    // yt-dlp (youtubedl-android) ships Python native payload per ABI.
     // Separate APKs per ABI keep each download as small as possible; there is
     // deliberately no universal APK. versionCode = base*10 + abi offset
-    // (armeabi-v7a 221, arm64-v8a 222) so both update over v1.13.7 (21) and
+    // (armeabi-v7a 231, arm64-v8a 232) so both update over v1.14.0 (221/222) and
     // an arm64 build always wins over an armv7 build of the same release.
     splits {
         abi {
@@ -67,7 +67,7 @@ android {
         }
         jniLibs {
             // Library README: native libs must be extracted to disk so the
-            // bundled python/ffmpeg executables can run (extractNativeLibs).
+            // bundled python executable can run (extractNativeLibs).
             useLegacyPackaging true
         }
     }
@@ -101,9 +101,9 @@ dependencies {
     // Document-start script injection for adblock scriptlets.
     implementation 'androidx.webkit:webkit:1.10.0'
 
-    // yt-dlp "Get video": library + ffmpeg (aria2c not used).
+    // yt-dlp "Get video": library only. No ffmpeg artifact (35 MB native
+    // payload); separate video+audio merge via Android MediaMuxer instead.
     implementation 'io.github.junkfood02.youtubedl-android:library:0.18.1'
-    implementation 'io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1'
 
     testImplementation 'junit:junit:4.13.2'
 

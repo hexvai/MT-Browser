@@ -9,7 +9,6 @@ import android.webkit.CookieManager;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
-import com.yausername.ffmpeg.FFmpeg;
 import com.yausername.youtubedl_android.YoutubeDL;
 import com.yausername.youtubedl_android.YoutubeDLException;
 import com.yausername.youtubedl_android.YoutubeDLRequest;
@@ -27,9 +26,10 @@ import java.util.concurrent.Executors;
 import kotlin.Unit;
 
 /**
- * yt-dlp ("Get video") engine on top of youtubedl-android + ffmpeg.
+ * yt-dlp ("Get video") engine on top of youtubedl-android (no ffmpeg;
+ * separate video+audio merges via Android MediaMuxer).
  *
- * <p>Initialisation is lazy: the bundled Python/yt-dlp/ffmpeg payload is
+ * <p>Initialisation is lazy: the bundled Python/yt-dlp payload is
  * extracted on a background thread the first time the feature is used, never
  * at app start. Downloads run as {@link FastDownloadManager#KIND_YTDLP}
  * tasks, so they appear in the existing Downloads screen, use the same
@@ -74,12 +74,13 @@ final class YtDlpManager {
     static void destroyProcess(@NonNull String taskId) {
         try {
             YoutubeDL.getInstance().destroyProcessById(taskId);
+            YoutubeDL.getInstance().destroyProcessById(taskId + "-audio");
         } catch (Throwable ignored) {
         }
     }
 
     /**
-     * Extracts/initialises yt-dlp + ffmpeg once. Blocking: call off the main
+     * Extracts/initialises yt-dlp once. Blocking: call off the main
      * thread. Returns null on success, an error message on failure (the
      * failure is surfaced to the user, never a crash; a later call retries).
      */
@@ -90,7 +91,6 @@ final class YtDlpManager {
         }
         try {
             YoutubeDL.getInstance().init(appContext);
-            FFmpeg.getInstance().init(appContext);
             initialized = true;
             initError = null;
             return null;
@@ -154,7 +154,9 @@ final class YtDlpManager {
                 out.add(new YtDlpLogic.RawFormat(
                         f.getFormatId(), f.getExt(), f.getVcodec(), f.getAcodec(),
                         f.getWidth(), f.getHeight(), f.getFps(), f.getTbr(),
-                        f.getAbr(), f.getFileSize(), f.getFileSizeApproximate()));
+                        f.getAbr(), f.getFileSize(), f.getFileSizeApproximate(),
+                        f.getManifestUrl() != null
+                                && !f.getManifestUrl().isEmpty()));
             }
         }
         return out;
@@ -257,31 +259,49 @@ final class YtDlpManager {
                 mgr.fail(task, "Cannot create download folder");
                 return;
             }
-            YoutubeDLRequest request = baseRequest(task.url, task.userAgent, cookieFile);
-            request.addOption("--no-playlist");
-            request.addOption("--newline");
-            request.addOption("-f", task.formatSelector == null
-                    ? "best" : task.formatSelector);
-            if (!task.audioOnly) {
-                // Merged video+audio lands as MP4 (ffmpeg), playable everywhere.
-                request.addOption("--merge-output-format", "mp4");
+            String selector = task.formatSelector == null
+                    ? "best" : task.formatSelector;
+            String[] parts = selector.split("\\|", -1);
+            File output;
+            if (parts.length == 2) {
+                // Separate avc1 video + M4A audio: two downloads, then
+                // MediaMuxer merge (no ffmpeg). Progress: video 0-75%,
+                // audio 75-95%, merge 95-100%.
+                File videoFile = downloadPart(mgr, task, token, cookieFile, dir,
+                        parts[0], "video", task.id, 0f, 0.75f);
+                if (videoFile == null) {
+                    return; // stale/canceled; temps cleaned by cancel path
+                }
+                File audioFile = downloadPart(mgr, task, token, cookieFile, dir,
+                        parts[1], "audio", task.id + "-audio", 0.75f, 0.20f);
+                if (audioFile == null) {
+                    MediaMuxerMerge.deleteQuietly(videoFile);
+                    return;
+                }
+                if (FastDownloadManager.isStale(task, token)) {
+                    MediaMuxerMerge.deleteQuietly(videoFile);
+                    MediaMuxerMerge.deleteQuietly(audioFile);
+                    return;
+                }
+                setProgress(mgr, task, 0.95f);
+                File merged = new File(dir, safeBaseName(task) + ".mp4");
+                try {
+                    MediaMuxerMerge.merge(videoFile, audioFile, merged);
+                } finally {
+                    MediaMuxerMerge.deleteQuietly(videoFile);
+                    MediaMuxerMerge.deleteQuietly(audioFile);
+                }
+                output = merged;
+            } else {
+                File single = downloadPart(mgr, task, token, cookieFile, dir,
+                        selector, "%(title).150s", task.id, 0f, 0.98f);
+                if (single == null) {
+                    return;
+                }
+                output = maybeRemux(task, dir, single);
             }
-            request.addOption("-o", new File(dir, "%(title).150s.%(ext)s")
-                    .getAbsolutePath());
-
-            long[] last = {SystemClock.elapsedRealtime(), task.downloaded.get(), 0L};
-            YoutubeDL.getInstance().execute(request, task.id,
-                    (progress, etaSeconds, line) -> {
-                        onProgress(mgr, task, token, progress, last);
-                        return Unit.INSTANCE;
-                    });
-
             if (FastDownloadManager.isStale(task, token)) {
-                return;
-            }
-            File output = newestOutput(dir);
-            if (output == null) {
-                mgr.fail(task, "Download finished but no file was produced");
+                MediaMuxerMerge.deleteQuietly(output);
                 return;
             }
             task.fileName = output.getName();
@@ -304,10 +324,13 @@ final class YtDlpManager {
             mgr.deleteWorkDir(task);
             mgr.notifyChanged();
         } catch (YoutubeDL.CanceledException e) {
-            // User cancel: DownloadControls already set CANCELED + cleaned up.
+            // User cancel: DownloadControls set CANCELED; make sure no
+            // partial video/audio/merge temps survive either way.
             Log.i(TAG, "yt-dlp download canceled");
+            mgr.deleteWorkDir(task);
         } catch (Throwable e) {
             Log.e(TAG, "yt-dlp download failed", e);
+            mgr.deleteWorkDir(task);
             if (!FastDownloadManager.isStale(task, token)) {
                 mgr.fail(task, shortMessage(e));
             }
@@ -321,12 +344,128 @@ final class YtDlpManager {
         }
     }
 
+
+    /**
+     * Downloads one format to {@code <baseName>.<ext>} in the work dir.
+     * Returns the file, or null when the task went stale mid-download
+     * (temps deleted). Throws on yt-dlp failure / cancel.
+     */
+    @Nullable
+    private File downloadPart(@NonNull FastDownloadManager mgr,
+                              @NonNull FastDownloadManager.Task task, int token,
+                              @Nullable File cookieFile, @NonNull File dir,
+                              @NonNull String format, @NonNull String baseName,
+                              @NonNull String processId,
+                              float offset, float scale) throws Exception {
+        YoutubeDLRequest request = baseRequest(task.url, task.userAgent, cookieFile);
+        request.addOption("--no-playlist");
+        request.addOption("--newline");
+        request.addOption("-f", format);
+        request.addOption("-o", new File(dir, baseName + ".%(ext)s")
+                .getAbsolutePath());
+        long[] last = {SystemClock.elapsedRealtime(), task.downloaded.get(), 0L};
+        YoutubeDL.getInstance().execute(request, processId,
+                (progress, etaSeconds, line) -> {
+                    onProgress(mgr, task, token, progress, last, offset, scale);
+                    return Unit.INSTANCE;
+                });
+        if (FastDownloadManager.isStale(task, token)) {
+            mgr.deleteWorkDir(task);
+            return null;
+        }
+        File file = outputWithBase(dir, baseName);
+        if (file == null) {
+            throw new IllegalStateException(
+                    "Download finished but no file was produced");
+        }
+        return file;
+    }
+
+    /** Finished (non-.part) file in dir whose name starts with baseName. */
+    @Nullable
+    private static File outputWithBase(@NonNull File dir,
+                                       @NonNull String baseName) {
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return null;
+        }
+        String prefix = baseName.startsWith("%") ? "" : baseName + ".";
+        File best = null;
+        for (File f : files) {
+            String name = f.getName().toLowerCase();
+            if (!f.isFile() || name.endsWith(".part") || name.endsWith(".ytdl")
+                    || name.endsWith(".temp")
+                    || (!prefix.isEmpty() && !name.startsWith(prefix))) {
+                continue;
+            }
+            if (best == null || f.length() > best.length()) {
+                best = f;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * HLS combined downloads arrive as TS (no ffmpeg to remux): remux
+     * avc+aac TS to MP4 (audio-only AAC to M4A) with MediaMuxer. If the
+     * tracks are not avc/aac, keep the original file as-is (.ts/.opus).
+     */
+    @NonNull
+    private File maybeRemux(@NonNull FastDownloadManager.Task task,
+                            @NonNull File dir, @NonNull File single) {
+        String name = single.getName().toLowerCase();
+        boolean ts = name.endsWith(".ts") || name.endsWith(".m2ts")
+                || name.endsWith(".mts");
+        boolean audioNeedsM4a = task.audioOnly && !name.endsWith(".m4a");
+        if (!ts && !audioNeedsM4a) {
+            return single;
+        }
+        String base = single.getName();
+        int dot = base.lastIndexOf('.');
+        if (dot > 0) {
+            base = base.substring(0, dot);
+        }
+        File out = new File(dir, base + (task.audioOnly ? ".m4a" : ".mp4"));
+        try {
+            MediaMuxerMerge.remux(single, out, !task.audioOnly);
+            MediaMuxerMerge.deleteQuietly(single);
+            return out;
+        } catch (Exception e) {
+            Log.w(TAG, "remux failed, keeping original file", e);
+            MediaMuxerMerge.deleteQuietly(out);
+            return single;
+        }
+    }
+
+    private void setProgress(@NonNull FastDownloadManager mgr,
+                             @NonNull FastDownloadManager.Task task,
+                             float fraction) {
+        if (task.totalBytes > 0) {
+            task.downloaded.set(Math.max(task.downloaded.get(),
+                    (long) (fraction * task.totalBytes)));
+        }
+        mgr.notifyChanged();
+    }
+
+    @NonNull
+    private static String safeBaseName(
+            @NonNull FastDownloadManager.Task task) {
+        String name = task.fileName == null ? "video" : task.fileName.trim();
+        name = name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
+        if (name.length() > 150) {
+            name = name.substring(0, 150).trim();
+        }
+        return name.isEmpty() ? "video" : name;
+    }
+
     private void onProgress(@NonNull FastDownloadManager mgr,
                             @NonNull FastDownloadManager.Task task, int token,
-                            float progress, long[] last) {
+                            float progress, long[] last,
+                            float offset, float scale) {
         if (FastDownloadManager.isStale(task, token) || progress < 0) {
             return;
         }
+        progress = (offset + Math.min(100f, progress) / 100f * scale) * 100f;
         long now = SystemClock.elapsedRealtime();
         if (task.totalBytes > 0) {
             long bytes = (long) (Math.min(100f, progress) * task.totalBytes / 100.0);
@@ -343,27 +482,6 @@ final class YtDlpManager {
             last[2] = now;
             mgr.notifyChanged();
         }
-    }
-
-    /** Largest finished (non-.part) file yt-dlp left in the work dir. */
-    @Nullable
-    private static File newestOutput(@NonNull File dir) {
-        File[] files = dir.listFiles();
-        if (files == null) {
-            return null;
-        }
-        File best = null;
-        for (File f : files) {
-            String name = f.getName().toLowerCase();
-            if (!f.isFile() || name.endsWith(".part") || name.endsWith(".ytdl")
-                    || name.endsWith(".temp")) {
-                continue;
-            }
-            if (best == null || f.length() > best.length()) {
-                best = f;
-            }
-        }
-        return best;
     }
 
     @NonNull

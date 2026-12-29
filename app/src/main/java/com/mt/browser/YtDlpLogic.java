@@ -34,6 +34,8 @@ final class YtDlpLogic {
         final int abrKbps;
         final long fileSize;
         final long fileSizeApprox;
+        /** True when served via a manifest (HLS/DASH): download is a TS. */
+        final boolean manifest;
 
         RawFormat(@Nullable String formatId, @Nullable String ext,
                   @Nullable String vcodec, @Nullable String acodec,
@@ -50,6 +52,37 @@ final class YtDlpLogic {
             this.abrKbps = abrKbps;
             this.fileSize = fileSize;
             this.fileSizeApprox = fileSizeApprox;
+            this.manifest = false;
+        }
+
+        RawFormat(@Nullable String formatId, @Nullable String ext,
+                  @Nullable String vcodec, @Nullable String acodec,
+                  int width, int height, int fps, int tbrKbps, int abrKbps,
+                  long fileSize, long fileSizeApprox, boolean manifest) {
+            this.formatId = formatId;
+            this.ext = ext;
+            this.vcodec = vcodec;
+            this.acodec = acodec;
+            this.width = width;
+            this.height = height;
+            this.fps = fps;
+            this.tbrKbps = tbrKbps;
+            this.abrKbps = abrKbps;
+            this.fileSize = fileSize;
+            this.fileSizeApprox = fileSizeApprox;
+            this.manifest = manifest;
+        }
+
+        boolean isAvc() {
+            return vcodec != null && vcodec.toLowerCase(Locale.ROOT).startsWith("avc");
+        }
+
+        /** AAC audio in an M4A container: the only audio MediaMuxer merges. */
+        boolean isM4aAudio() {
+            String a = acodec == null ? "" : acodec.toLowerCase(Locale.ROOT);
+            String e = ext == null ? "" : ext.toLowerCase(Locale.ROOT);
+            return (a.startsWith("mp4a") || a.startsWith("aac"))
+                    && ("m4a".equals(e) || "mp4".equals(e));
         }
 
         boolean hasVideo() {
@@ -86,11 +119,16 @@ final class YtDlpLogic {
     }
 
     /**
-     * Groups raw formats into a short quality list: one entry per
-     * height/fps/ext for video (best bitrate wins), video-only formats get a
-     * {@code +bestaudio} merge selector, then audio-only entries by bitrate.
-     * Storyboards and codec-less entries are dropped. When nothing usable is
-     * reported (direct media file), a single "Best" option is returned.
+     * Groups raw formats into a short quality list without ffmpeg: merging
+     * separate video+audio is done with Android MediaMuxer, which only
+     * accepts H.264 (avc1) video + AAC/M4A audio into MP4. So video-only
+     * formats are shown only when avc1 and an M4A audio format exists, and
+     * their selector is {@code videoId|audioId} (two downloads, then mux).
+     * Already-combined formats need no merge and are always shown (HLS
+     * combined downloads arrive as TS and are remuxed when avc+aac, else
+     * saved as .ts). Audio-only prefers M4A; non-M4A audio is hidden when
+     * M4A exists, otherwise shown and saved in its own container (.opus).
+     * Storyboards are dropped. No usable formats: single "Best" option.
      */
     @NonNull
     static List<Option> buildOptions(@Nullable List<RawFormat> formats) {
@@ -99,12 +137,14 @@ final class YtDlpLogic {
             out.add(new Option("Best quality", "best", false, 0, 0));
             return out;
         }
-        long bestAudioSize = 0;
-        int bestAudioAbr = -1;
+        RawFormat bestM4a = null;
+        boolean anyM4a = false;
         for (RawFormat f : formats) {
-            if (!f.hasVideo() && f.hasAudio() && f.abrKbps > bestAudioAbr) {
-                bestAudioAbr = f.abrKbps;
-                bestAudioSize = f.size();
+            if (!f.hasVideo() && f.hasAudio() && f.isM4aAudio()) {
+                anyM4a = true;
+                if (bestM4a == null || f.abrKbps > bestM4a.abrKbps) {
+                    bestM4a = f;
+                }
             }
         }
         Map<String, RawFormat> videoByKey = new LinkedHashMap<>();
@@ -121,13 +161,19 @@ final class YtDlpLogic {
                 if (f.height <= 0) {
                     continue;
                 }
-                String key = f.height + "|" + fpsBucket(f.fps) + "|" + ext
+                if (!f.hasAudio() && !(f.isAvc() && bestM4a != null)) {
+                    continue; // cannot merge on device without ffmpeg
+                }
+                String key = f.height + "|" + fpsBucket(f.fps)
                         + "|" + (f.hasAudio() ? "av" : "v");
                 RawFormat prev = videoByKey.get(key);
-                if (prev == null || f.tbrKbps > prev.tbrKbps) {
+                if (prev == null || preferVideo(f, prev)) {
                     videoByKey.put(key, f);
                 }
             } else if (f.hasAudio()) {
+                if (anyM4a && !f.isM4aAudio()) {
+                    continue;
+                }
                 String key = ext + "|" + abrBucket(f.abrKbps);
                 RawFormat prev = audioByKey.get(key);
                 if (prev == null || f.abrKbps > prev.abrKbps) {
@@ -142,19 +188,17 @@ final class YtDlpLogic {
         for (RawFormat f : videos) {
             boolean merge = !f.hasAudio();
             String selector = merge
-                    ? f.formatId + "+bestaudio/best"
+                    ? f.formatId + "|" + bestM4a.formatId
                     : f.formatId;
-            long approx = f.size() + (merge ? bestAudioSize : 0);
+            long approx = f.size() + (merge ? bestM4a.size() : 0);
             StringBuilder label = new StringBuilder();
             label.append(f.height).append('p');
             if (f.fps > 30) {
                 label.append(f.fps);
             }
-            if (f.ext != null && !f.ext.isEmpty()) {
-                label.append(" • ").append(f.ext.toUpperCase(Locale.ROOT));
-            }
+            label.append(" \u2022 MP4");
             if (approx > 0) {
-                label.append(" • ~").append(formatBytes(approx));
+                label.append(" \u2022 ~").append(formatBytes(approx));
             }
             out.add(new Option(label.toString(), selector, false, approx, f.height));
             if (out.size() >= 24) {
@@ -166,13 +210,13 @@ final class YtDlpLogic {
         for (RawFormat f : audios) {
             StringBuilder label = new StringBuilder("Audio only");
             if (f.ext != null && !f.ext.isEmpty()) {
-                label.append(" • ").append(f.ext.toUpperCase(Locale.ROOT));
+                label.append(" \u2022 ").append(f.ext.toUpperCase(Locale.ROOT));
             }
             if (f.abrKbps > 0) {
-                label.append(" • ").append(f.abrKbps).append(" kbps");
+                label.append(" \u2022 ").append(f.abrKbps).append(" kbps");
             }
             if (f.size() > 0) {
-                label.append(" • ~").append(formatBytes(f.size()));
+                label.append(" \u2022 ~").append(formatBytes(f.size()));
             }
             out.add(new Option(label.toString(), f.formatId, true, f.size(), 0));
             if (out.size() >= 32) {
@@ -183,6 +227,14 @@ final class YtDlpLogic {
             out.add(new Option("Best quality", "best", false, 0, 0));
         }
         return out;
+    }
+
+    /** Same height/fps: avc1 beats other codecs, then higher bitrate. */
+    private static boolean preferVideo(@NonNull RawFormat f, @NonNull RawFormat prev) {
+        if (f.isAvc() != prev.isAvc()) {
+            return f.isAvc();
+        }
+        return f.tbrKbps > prev.tbrKbps;
     }
 
     private static int fpsBucket(int fps) {
