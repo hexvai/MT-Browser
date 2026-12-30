@@ -46,3 +46,12 @@
   shortcut opens minimal chrome, out-of-scope link opens normal tab,
   Exit web app mode, manager rename/re-pin/remove, non-manifest site
   message.
+
+## Phase 5 (v1.1.0) checks
+
+- Menu inventory before/after regroup: same items, new sections.
+- Visual: dark #101010/#1C1C1C/lime, light readable, floating pill nav
+  (bottom and toolbar-top), menu/settings/downloads/tabs/DevTools look.
+- Lint + debug/release builds + full unit tests (counts in commit/report).
+- Device tests still owed for every Phase 1–5 feature (see
+  FEATURE_TEST_REPORT.md) — none marked complete without a phone test.

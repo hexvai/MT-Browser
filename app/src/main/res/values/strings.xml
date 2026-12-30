@@ -120,8 +120,10 @@
     <string name="downloads">Downloads</string>
     <string name="share">Share</string>
     <string name="menu">Menu</string>
-    <string name="menu_section_primary">Primary actions</string>
-    <string name="menu_section_utility">Tools &amp; settings</string>
+    <string name="menu_section_primary">Browse</string>
+    <string name="menu_section_utility">Settings</string>
+    <string name="menu_section_tools">Tools</string>
+    <string name="menu_section_privacy">Privacy &amp; data</string>
     <string name="tabs">Tabs</string>
     <string name="search_engine">Search engine</string>
     <string name="appearance">Appearance</string>

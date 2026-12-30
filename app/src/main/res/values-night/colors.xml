@@ -1,29 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Dark browser palette (used in night mode) -->
-    <color name="mt_primary">#8FBBFF</color>
-    <color name="mt_primary_light">#B3D2FF</color>
-    <color name="mt_primary_dark">#5B9BFF</color>
-    <color name="mt_primary_container">#10264B</color>
-    <color name="mt_on_primary">#06294F</color>
-    <color name="mt_on_primary_container">#D8E8FF</color>
+    <color name="mt_primary">#C6FF00</color>
+    <color name="mt_primary_light">#D8FF4D</color>
+    <color name="mt_primary_dark">#9ECC00</color>
+    <color name="mt_primary_container">#2A3305</color>
+    <color name="mt_on_primary">#101010</color>
+    <color name="mt_on_primary_container">#E9FFB0</color>
 
     <!-- Secondary / Accent -->
-    <color name="mt_secondary">#00C8FF</color>
-    <color name="mt_secondary_light">#65DEFF</color>
-    <color name="mt_on_secondary">#000000</color>
+    <color name="mt_secondary">#C6FF00</color>
+    <color name="mt_secondary_light">#D8FF4D</color>
+    <color name="mt_on_secondary">#101010</color>
 
     <!-- Surface / Background - fully clean dark -->
-    <color name="mt_surface">#03040A</color>
-    <color name="mt_surface_variant">#0B1020</color>
-    <color name="mt_surface_container">#0C1222</color>
-    <color name="mt_surface_container_high">#111A2D</color>
-    <color name="mt_on_surface">#F5F8FF</color>
-    <color name="mt_on_surface_variant">#A5B0C4</color>
+    <color name="mt_surface">#101010</color>
+    <color name="mt_surface_variant">#1C1C1C</color>
+    <color name="mt_surface_container">#1C1C1C</color>
+    <color name="mt_surface_container_high">#262626</color>
+    <color name="mt_on_surface">#F2F2F2</color>
+    <color name="mt_on_surface_variant">#A8A8A8</color>
 
     <!-- Outline / Borders - Minimal -->
-    <color name="mt_outline">#33405A</color>
-    <color name="mt_outline_variant">#1C2941</color>
+    <color name="mt_outline">#3A3A3A</color>
+    <color name="mt_outline_variant">#262626</color>
 
     <!-- Error -->
     <color name="mt_error">#FFB4AB</color>
@@ -37,21 +37,21 @@
     <color name="mt_incognito">#7C4DFF</color>
 
     <!-- Gradients -->
-    <color name="mt_gradient_start">#5B9BFF</color>
-    <color name="mt_gradient_end">#00C8FF</color>
+    <color name="mt_gradient_start">#C6FF00</color>
+    <color name="mt_gradient_end">#7FB800</color>
 
     <!-- Shadows -->
     <color name="mt_shadow">#99000000</color>
 
     <!-- Dividers - Minimal -->
-    <color name="mt_divider">#1C2941</color>
+    <color name="mt_divider">#262626</color>
 
     <!-- Legacy support -->
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
 
-    <color name="mt_pill_bg">#0B1020</color>
-    <color name="mt_pill_stroke">#26344F</color>
+    <color name="mt_pill_bg">#1C1C1C</color>
+    <color name="mt_pill_stroke">#2E2E2E</color>
 
     <!-- Always-light colors for the branded (always dark) home hero -->
     <color name="mt_hero_on">#F5F8FF</color>
@@ -61,38 +61,38 @@
     <color name="mt_ripple">#338FBBFF</color>
 
     <!-- Main menu sheet (dark: exact pre-fix dark glass values) -->
-    <color name="menu_sheet_start">#0B1020</color>
-    <color name="menu_sheet_end">#05060C</color>
+    <color name="menu_sheet_start">#101010</color>
+    <color name="menu_sheet_end">#101010</color>
     <color name="menu_sheet_stroke">#1FFFFFFF</color>
-    <color name="menu_card_start">#FF1A2136</color>
-    <color name="menu_card_end">#FF101522</color>
+    <color name="menu_card_start">#FF1C1C1C</color>
+    <color name="menu_card_end">#FF1C1C1C</color>
     <color name="menu_card_stroke">#24FFFFFF</color>
-    <color name="menu_card_ripple">#33A9C4FF</color>
-    <color name="menu_card_active_start">#FF1C2A54</color>
-    <color name="menu_card_active_end">#FF241B46</color>
-    <color name="menu_card_active_stroke">#6693B8FF</color>
-    <color name="menu_card_active_ripple">#407EA2FF</color>
-    <color name="menu_close_start">#FF1A2238</color>
-    <color name="menu_close_end">#FF111624</color>
+    <color name="menu_card_ripple">#33C6FF00</color>
+    <color name="menu_card_active_start">#FF2A3305</color>
+    <color name="menu_card_active_end">#FF1C1C1C</color>
+    <color name="menu_card_active_stroke">#66C6FF00</color>
+    <color name="menu_card_active_ripple">#33C6FF00</color>
+    <color name="menu_close_start">#FF1C1C1C</color>
+    <color name="menu_close_end">#FF1C1C1C</color>
     <color name="menu_close_stroke">#26FFFFFF</color>
-    <color name="menu_close_ripple">#337EA2FF</color>
+    <color name="menu_close_ripple">#33C6FF00</color>
     <color name="menu_close_icon">#E8EDF9</color>
     <color name="menu_handle">#3DFFFFFF</color>
-    <color name="menu_icon_start">#FF1B2540</color>
-    <color name="menu_icon_end">#FF151A2D</color>
-    <color name="menu_icon_stroke">#337EA2FF</color>
-    <color name="menu_icon_purple_start">#FF241E44</color>
-    <color name="menu_icon_purple_end">#FF17152A</color>
-    <color name="menu_icon_purple_stroke">#33A78BFF</color>
-    <color name="menu_icon_active">#FF0B63CE</color>
+    <color name="menu_icon_start">#FF262626</color>
+    <color name="menu_icon_end">#FF1C1C1C</color>
+    <color name="menu_icon_stroke">#33C6FF00</color>
+    <color name="menu_icon_purple_start">#FF262626</color>
+    <color name="menu_icon_purple_end">#FF1C1C1C</color>
+    <color name="menu_icon_purple_stroke">#2EFFFFFF</color>
+    <color name="menu_icon_active">#FFC6FF00</color>
     <color name="menu_icon_active_stroke">#55FFFFFF</color>
-    <color name="menu_title">#F5F8FF</color>
-    <color name="menu_subtitle">#8E9AB5</color>
+    <color name="menu_title">#F2F2F2</color>
+    <color name="menu_subtitle">#A8A8A8</color>
     <color name="menu_divider">#14FFFFFF</color>
-    <color name="menu_label">#DDE5F7</color>
-    <color name="menu_label_active">#F5F8FF</color>
-    <color name="menu_section_title">#8E9BB9</color>
-    <color name="menu_icon_tint">#AFC6FF</color>
-    <color name="menu_icon_tint_purple">#C7B7FF</color>
-    <color name="menu_icon_tint_active">#FFFFFF</color>
+    <color name="menu_label">#EDEDED</color>
+    <color name="menu_label_active">#F2F2F2</color>
+    <color name="menu_section_title">#A8A8A8</color>
+    <color name="menu_icon_tint">#C6FF00</color>
+    <color name="menu_icon_tint_purple">#D8D8D8</color>
+    <color name="menu_icon_tint_active">#101010</color>
 </resources>

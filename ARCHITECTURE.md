@@ -363,3 +363,32 @@ nothing here. The existing FGS stays.
 - **Not a native PWA install**: no service-worker isolation guarantee;
   storage is the active browser profile's, shared with normal tabs. The
   install card and manager state this verbatim.
+
+## Phase 5 — Final integration and polish (v1.1.0)
+
+- Design system unified: dark background `#101010`, surface `#1C1C1C`,
+  lime accent `#C6FF00` (light theme: darker lime `#4D7C0F` for contrast),
+  20dp card / 24dp sheet radius (`UiTokens.RADIUS_CARD/RADIUS_SHEET`,
+  `dimens.xml`, Material shape appearances), subtle dividers. Applied via
+  `values-night/colors.xml` + `UiTokens` so home, menu, settings,
+  downloads, tabs, DevTools, scripts, storage, privacy, profiles, reader,
+  translation and web apps share one palette; tab switcher (always dark)
+  uses the same tokens.
+- Floating bottom navigation: browsing toolbar and home bottom nav are
+  floating pills (`bg_floating_nav`, 28dp radius, margins, elevation);
+  toolbar-top mode keeps the pill under the address bar.
+- Menu regrouped Page / Browse / Tools / Privacy & data / Settings so
+  advanced tools stay separate from normal browsing; item inventory
+  unchanged (29 + page items), Settings remains the canonical home for
+  configuration, menu entries are shortcuts.
+- `UiTokens` gained background/surface colors and loading/error state
+  components alongside the existing empty state.
+- Performance audit: executors are bounded (single/fixed 2–4) everywhere;
+  no cached/unbounded pools; no static Activity/WebView/Context fields
+  (only a static Intent in PlaybackService); JS injection is gated
+  (inspector hooks in the shared bridge, userscripts only when enabled and
+  matching); large JSON rendering is lazy/chunked, download lists are
+  RecyclerView-backed. Dependencies unchanged (appcompat, material,
+  recyclerview, swiperefreshlayout, okhttp, media3, webkit) — all in use.
+- `FEATURE_TEST_REPORT.md` records per-feature test evidence and what is
+  NOT device-tested; nothing is marked complete on static evidence alone.

@@ -10,6 +10,9 @@
 
     <!-- Shared shape + touch sizes. -->
     <dimen name="radius_default">12dp</dimen>
+    <dimen name="radius_card">20dp</dimen>
+    <dimen name="radius_sheet">24dp</dimen>
+    <dimen name="radius_pill">28dp</dimen>
     <dimen name="touch_target">48dp</dimen>
 
     <!-- Main browser chrome. -->

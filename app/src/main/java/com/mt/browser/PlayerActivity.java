@@ -57,6 +57,7 @@ import androidx.media3.exoplayer.drm.LocalMediaDrmCallback;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.UnrecognizedInputFormatException;
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
 
 import java.nio.charset.StandardCharsets;
@@ -446,7 +447,11 @@ public class PlayerActivity extends AppCompatActivity {
         // spinner is PlayerView's own and keeps working without it.
         playerView.setUseController(false);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
-        playerView.setResizeMode(aspectMode);
+        playerView.setResizeMode(aspectMode == PlayerControlsLogic.ASPECT_FILL
+                ? AspectRatioFrameLayout.RESIZE_MODE_FILL
+                : aspectMode == PlayerControlsLogic.ASPECT_ZOOM
+                ? AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                : AspectRatioFrameLayout.RESIZE_MODE_FIT);
     }
 
     /** Adopts the speed of a reused background player as the user's speed. */

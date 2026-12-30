@@ -18,6 +18,7 @@ import androidx.media3.session.MediaSession;
 import androidx.media3.session.MediaSessionService;
 import androidx.media3.session.SessionCommand;
 import androidx.media3.session.SessionCommands;
+import androidx.media3.session.SessionError;
 import androidx.media3.session.SessionResult;
 
 import com.google.common.collect.ImmutableList;
@@ -362,7 +363,7 @@ public final class PlaybackService extends MediaSessionService {
                         new SessionResult(SessionResult.RESULT_SUCCESS));
             }
             return Futures.immediateFuture(
-                    new SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED));
+                    new SessionResult(SessionError.ERROR_NOT_SUPPORTED));
         }
     }
 }

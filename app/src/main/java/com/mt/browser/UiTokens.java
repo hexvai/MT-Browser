@@ -30,6 +30,8 @@ final class UiTokens {
 
     // Shape + touch (dp), mirrors dimens.xml radius_default / touch_target.
     static final int RADIUS_DEFAULT = 12;
+    static final int RADIUS_CARD = 20;
+    static final int RADIUS_SHEET = 24;
     static final int TOUCH_TARGET = 48;
 
     // Typography (sp) for code-built UI.
@@ -39,24 +41,33 @@ final class UiTokens {
 
     // Inspector palette (exact pre-refactor values).
     static int textColor(boolean night) {
-        return night ? 0xFFE8EAED : 0xFF202124;
+        return night ? 0xFFF2F2F2 : 0xFF202124;
     }
 
     static int mutedColor(boolean night) {
-        return night ? 0xFF9AA0A6 : 0xFF5F6368;
+        return night ? 0xFFA8A8A8 : 0xFF5F6368;
     }
 
     static int accentColor(boolean night) {
-        return night ? 0xFF8AB4F8 : 0xFF1A56DB;
+        return night ? 0xFFC6FF00 : 0xFF4D7C0F;
     }
 
     /** Developer Tools accent: lime green (darker in light for contrast). */
     static int devToolsAccent(boolean night) {
-        return night ? 0xFFA3E635 : 0xFF4D7C0F;
+        return night ? 0xFFC6FF00 : 0xFF4D7C0F;
+    }
+
+    /** Phase 5 unified surfaces: near-black bg, #1C1C1C cards (dark). */
+    static int backgroundColor(boolean night) {
+        return night ? 0xFF101010 : 0xFFFFFFFF;
+    }
+
+    static int surfaceColor(boolean night) {
+        return night ? 0xFF1C1C1C : 0xFFF7F7F2;
     }
 
     static int dividerColor(boolean night) {
-        return night ? 0xFF2A2D31 : 0xFFE3E5E8;
+        return night ? 0xFF262626 : 0xFFE3E5E8;
     }
 
     /** Resolves a Material theme color attribute to an ARGB color. */
@@ -123,7 +134,7 @@ final class UiTokens {
         bg.setCornerRadius(dp(chip.getContext(), 19));
         if (selected) {
             bg.setColor(accent);
-            chip.setTextColor(night ? 0xFF14240A : 0xFFFFFFFF);
+            chip.setTextColor(night ? 0xFF101010 : 0xFFFFFFFF);
         } else {
             bg.setColor((accent & 0x00FFFFFF) | 0x1F000000);
             chip.setTextColor(accent);
@@ -136,6 +147,30 @@ final class UiTokens {
         view.setBackgroundColor(dividerColor(night));
         view.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 1)));
+        return view;
+    }
+
+    /** Loading state: indeterminate progress + label, centered. */
+    static android.widget.LinearLayout loadingState(Context context, String text, boolean night) {
+        android.widget.LinearLayout box = new android.widget.LinearLayout(context);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setPadding(dp(context, SPACE_16), dp(context, SPACE_24),
+                dp(context, SPACE_16), dp(context, SPACE_24));
+        android.widget.ProgressBar bar = new android.widget.ProgressBar(context);
+        bar.setIndeterminate(true);
+        box.addView(bar);
+        TextView label = smallText(context, text, night);
+        label.setGravity(Gravity.CENTER);
+        label.setPadding(0, dp(context, SPACE_8), 0, 0);
+        box.addView(label);
+        return box;
+    }
+
+    /** Error state label (error tint, centered). */
+    static TextView errorState(Context context, String text, boolean night) {
+        TextView view = emptyState(context, text, night);
+        view.setTextColor(night ? 0xFFFF8A80 : 0xFFBA1A1A);
         return view;
     }
 

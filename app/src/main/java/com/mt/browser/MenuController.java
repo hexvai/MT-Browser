@@ -66,8 +66,10 @@ final class MenuController {
         android.widget.ScrollView scroll = content.findViewById(R.id.menuScroll);
         LinearLayout container = content.findViewById(R.id.menuContainer);
 
-        // Primary browser actions.
+        // Browse: everyday navigation. Tools/Privacy stay separate from browsing.
         java.util.List<MenuGlassSpec> primary = new java.util.ArrayList<>();
+        java.util.List<MenuGlassSpec> tools = new java.util.ArrayList<>();
+        java.util.List<MenuGlassSpec> privacy = new java.util.ArrayList<>();
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_moon,
                 host.getString(R.string.night_mode), night, v -> {
             host.browserSettings.setThemeMode(night ? 1 : 2);
@@ -126,7 +128,7 @@ final class MenuController {
                 activeMenuTab != null && activeMenuTab.desktopSite, v -> {
             dialog.dismiss(); if (browsing) host.browserController.toggleDesktopSite();
         }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_cast,
+        tools.add(new MenuGlassSpec(R.drawable.ic_lucide_cast,
                 host.getString(R.string.capture_media), snifferOn, v -> {
             Tab tab = host.getActiveTab();
             if (tab != null && tab.sniffer != null) {
@@ -135,24 +137,24 @@ final class MenuController {
             }
             dialog.dismiss();
         }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
+        tools.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
                 host.getString(R.string.view_page_source), false, v -> {
             dialog.dismiss(); if (browsing) host.browserController.showDevTools(
                     NetworkInspectorController.Section.SOURCE);
         }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_film,
+        tools.add(new MenuGlassSpec(R.drawable.ic_lucide_film,
                 host.getString(R.string.view_page_resources), false, v -> {
             dialog.dismiss(); host.browserController.showDevTools(
                     NetworkInspectorController.Section.MEDIA);
         }));
-        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_list,
+        tools.add(new MenuGlassSpec(R.drawable.ic_lucide_list,
                 host.getString(R.string.page_resources), false, v -> {
             dialog.dismiss(); host.browserController.showPageResources();
         }));
 
         // Utility and settings actions.
         java.util.List<MenuGlassSpec> utility = new java.util.ArrayList<>();
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
+        privacy.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
                 adblockLabel(), host.adBlocker.isEnabled(), v -> {
             dialog.dismiss();
             showShieldDialog(browsing);
@@ -163,25 +165,25 @@ final class MenuController {
         }));
         BrowserProfiles.Profile activeProfile =
                 BrowserProfiles.byId(host, BrowserProfiles.activeId(host));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_ghost,
+        privacy.add(new MenuGlassSpec(R.drawable.ic_lucide_ghost,
                 host.getString(R.string.profiles) + ": "
                         + (activeProfile == null ? "" : activeProfile.name),
                 false, v -> {
             dialog.dismiss(); host.profileController.show();
         }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
+        privacy.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
                 host.getString(R.string.privacy_dashboard), false, v -> {
             dialog.dismiss(); host.privacyDashboard.show();
         }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
+        tools.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
                 host.getString(R.string.userscripts), false, v -> {
             dialog.dismiss(); host.userscriptManager.show();
         }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_book_open,
+        tools.add(new MenuGlassSpec(R.drawable.ic_lucide_book_open,
                 host.getString(R.string.reader_saved), false, v -> {
             dialog.dismiss(); host.browserController.showSavedArticles();
         }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_globe,
+        tools.add(new MenuGlassSpec(R.drawable.ic_lucide_globe,
                 host.getString(R.string.web_apps), false, v -> {
             dialog.dismiss(); host.browserController.showWebApps();
         }));
@@ -193,11 +195,11 @@ final class MenuController {
                 host.getString(R.string.appearance), false, v -> {
             dialog.dismiss(); host.browserSettings.showAppearanceDialog();
         }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_cookie,
+        privacy.add(new MenuGlassSpec(R.drawable.ic_lucide_cookie,
                 host.getString(R.string.clear_cookies), false, v -> {
             dialog.dismiss(); host.browserSettings.confirmClearCookies();
         }));
-        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_trash,
+        privacy.add(new MenuGlassSpec(R.drawable.ic_lucide_trash,
                 host.getString(R.string.clear_browsing_data), false, v -> {
             dialog.dismiss(); host.browserSettings.showClearBrowsingDataDialog();
         }));
@@ -265,6 +267,10 @@ final class MenuController {
 
         addGlassMenuSection(container, host.getString(R.string.menu_section_primary),
                 primary, compact, wide);
+        addGlassMenuSection(container, host.getString(R.string.menu_section_tools),
+                tools, compact, wide);
+        addGlassMenuSection(container, host.getString(R.string.menu_section_privacy),
+                privacy, compact, wide);
         addGlassMenuSection(container, host.getString(R.string.menu_section_utility),
                 utility, compact, wide);
 

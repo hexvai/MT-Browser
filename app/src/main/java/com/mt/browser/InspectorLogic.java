@@ -2,7 +2,6 @@ package com.mt.browser;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -277,11 +276,31 @@ final class InspectorLogic {
     static String decodeBase64Text(String compact) {
         try {
             String normalized = compact.replace('-', '+').replace('_', '/');
-            byte[] bytes = Base64.getDecoder().decode(normalized);
+            byte[] bytes = decodeBase64(normalized);
             return new String(bytes, StandardCharsets.UTF_8);
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /** Pure-Java Base64 decode: java.util.Base64 needs API 26, minSdk is 24. */
+    static byte[] decodeBase64(String s) {
+        String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        int buffer = 0, bits = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '=') break;
+            int v = alphabet.indexOf(c);
+            if (v < 0) throw new IllegalArgumentException("bad base64");
+            buffer = (buffer << 6) | v;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out.write((buffer >> bits) & 0xFF);
+            }
+        }
+        return out.toByteArray();
     }
 
     static String decodeHexText(String compact) {

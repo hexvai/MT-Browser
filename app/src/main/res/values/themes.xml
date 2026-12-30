@@ -84,7 +84,7 @@
 
     <style name="ShapeAppearance.MTBrowser.Medium" parent="ShapeAppearance.Material3.MediumComponent">
         <item name="cornerFamily">rounded</item>
-        <item name="cornerSize">16dp</item>
+        <item name="cornerSize">20dp</item>
     </style>
 
     <style name="ShapeAppearance.MTBrowser.Large" parent="ShapeAppearance.Material3.LargeComponent">

@@ -1,13 +1,12 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="@dimen/bottom_nav_height"
-    android:background="?attr/colorSurface">
-
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:layout_gravity="top"
-        android:background="?attr/colorOutlineVariant" />
+    android:layout_marginStart="@dimen/space_12"
+    android:layout_marginEnd="@dimen/space_12"
+    android:layout_marginTop="@dimen/space_8"
+    android:layout_marginBottom="@dimen/space_12"
+    android:background="@drawable/bg_floating_nav"
+    android:elevation="6dp">
 
     <LinearLayout
         android:id="@+id/bottomNavSurface"
