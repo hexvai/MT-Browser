@@ -211,3 +211,83 @@ ProGuard rules (JS bridge would have been obfuscated away).
 - Menu redesigned like reference: 5-column outline-icon grid, 3 pages with
   dots (Night mode/Bookmarks/History/Downloads/Incognito; Share/Add
   bookmark/Desktop/Tools/Settings; tools + more pages), power + close row.
+
+---
+
+# Phase 6 hardening audit (v1.1.1, vc264)
+
+Static audit + unit tests + builds only. No device/emulator test was run;
+nothing below claims otherwise. See FEATURE_TEST_REPORT.md for the
+per-feature evidence table.
+
+## Findings fixed
+- **API 24/25 crash risk:** `InspectorLogic` used `java.util.Base64`
+  (API 26+) for Base64 response decoding — replaced with a pure-Java
+  decoder. Found by lint `NewApi`.
+- **Lint errors (11 → fixed):** Base64 NewApi ×2, `SessionResult`
+  wrong constant (now `SessionError.ERROR_NOT_SUPPORTED`), player
+  resize-mode constant mapping, `android:tint` → `app:tint` ×7.
+- **Listener leak:** main menu added an `OnLayoutChangeListener`
+  capturing dialog/host on every open and never removed it; now removed
+  on dismiss.
+- Phase 5 design unification (see ARCHITECTURE.md) landed in v1.1.0;
+  this release is hardening only, no new features.
+
+## Security audit (verified in code)
+- SSL: no `SslErrorHandler.proceed()` anywhere; always `cancel()`,
+  error page only for tracked main-page URL.
+- File access: `setAllowFileAccess(false)` +
+  `setAllowContentAccess(false)` on browser and reader WebViews;
+  mixed content `NEVER_ALLOW`; reader JS/storage disabled.
+- URL/intent: `javascript:`/`file:`/unknown schemes blocked with a
+  toast; `intent://` parsed with component/package/selector stripped,
+  grant flags removed, data-scheme allowlist; external schemes limited
+  to tel/mailto/sms/geo/market.
+- JS bridges: origin validation + size caps (inspector), token-gated
+  userscript bridge re-validating master switch/enabled/grant/match/
+  private opt-in per call, @connect allowlist, credential headers
+  stripped, no cookies on GM_xmlhttpRequest.
+- Logs: no cookie/token values logged; URL capture logging is
+  `BuildConfig.DEBUG`-gated (stripped in release by R8).
+- Manifest: `allowBackup=false`; exported only MainActivity (launcher/
+  VIEW) and PlaybackService (media session); download/boot receivers
+  not exported / system-only. Cleartext traffic stays enabled for
+  LAN/router admin pages (HTTPS-first upgrades public HTTP).
+- Permissions: camera/mic/location requested at runtime only when a
+  page asks, via the site-permission manager.
+
+## Stability / performance audit
+- Renderer crash recovery present (`onRenderProcessGone` rebind);
+  tab hibernation caps live WebViews; session restore is lazy.
+- Executors bounded everywhere (single / fixed 2–4); no cached pools;
+  OkHttp clients all have connect/read/write timeouts.
+- No static Activity/WebView/Context fields (one static Intent in
+  PlaybackService). Download receiver + poll callbacks unregistered in
+  `onDestroy`; inspector live-poll stops when the dialog closes.
+- Large JSON: lazy tree + chunked pretty/raw; inspector/download caps
+  documented in ARCHITECTURE.md.
+
+## Compatibility
+- minSdk 24 / target 34. 26 explicit `SDK_INT` guards; no java.time,
+  `List.of`, records or `var` in app code. WebKit features
+  (MULTI_PROFILE, DOCUMENT_START_SCRIPT) feature-checked with fallbacks.
+- Resources: values + values-night, drawable-night, density buckets;
+  no layout-land (responsive code paths + configChanges handling).
+  Portrait/landscape and API 24 execution were NOT device-tested.
+
+## Builds
+- assembleDebug, assembleRelease, bundleRelease (AAB), lintDebug.
+- Lint after fixes: 0 errors, 268 warnings (mostly
+  UnusedResources/RequiresFeature/PluralsCandidate) — see TESTING.md.
+- Unit tests via JUnitCore against debug classes (Gradle test worker
+  is unreliable in this sandbox).
+
+## APK / AAB
+- APK: `MTBrowser-v1.1.1-release.apk` — install directly / update in
+  place over v1.1.0 (same MatchSync signer).
+- AAB: `MTBrowser-v1.1.1-release.aab` — for Play Console upload; not
+  directly installable. Signed with the same release key.
+- Only the latest APK is kept in the delivery folder (user rule).
+
+## Limitations (unchanged)
+See FEATURE_TEST_REPORT.md "Known limitations".

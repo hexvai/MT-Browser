@@ -298,7 +298,8 @@ final class MenuController {
                 View parent = (View) sheetView.getParent();
                 host.fitSheetScrollHeight(dialog, content, scroll);
                 final int[] lastSize = {parent.getWidth(), parent.getHeight()};
-                parent.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                View.OnLayoutChangeListener layoutListener =
+                        (v, l, t, r, b, ol, ot, or, ob) -> {
                     int newWidth = r - l;
                     int newHeight = b - t;
                     if (newWidth == lastSize[0] && newHeight == lastSize[1]) {
@@ -310,7 +311,11 @@ final class MenuController {
                         return;
                     }
                     scroll.post(() -> host.fitSheetScrollHeight(dialog, content, scroll));
-                });
+                        };
+                parent.addOnLayoutChangeListener(layoutListener);
+                // Do not leak a listener (capturing dialog/host) per menu open.
+                dialog.setOnDismissListener(
+                        d -> parent.removeOnLayoutChangeListener(layoutListener));
             });
         }
     }
