@@ -65,20 +65,32 @@ public final class BookmarkStore implements Repositories.BookmarkRepository {
     private static final String KEY_DEFAULTS_VERSION = "defaults_version";
     private static final int DEFAULTS_VERSION = 3;
 
-    private final SharedPreferences prefs;
+    private final Context app;
+
+    /** Bookmarks are per browser profile (Phase 2); default keeps legacy prefs. */
+    private SharedPreferences prefs() {
+        return app.getSharedPreferences(
+                BrowserProfiles.prefsName(PREFS, BrowserProfiles.activeId(app)),
+                Context.MODE_PRIVATE);
+    }
 
     public BookmarkStore(@NonNull Context context) {
-        Context app = context.getApplicationContext();
-        prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        if (!prefs.contains(KEY_ITEMS)) {
-            prefs.edit()
+        app = context.getApplicationContext();
+        ensureSeeded();
+    }
+
+    /** Seeds defaults for the active profile when it has no bookmark list yet. */
+    void ensureSeeded() {
+        SharedPreferences prefs = prefs();
+        if (!prefs().contains(KEY_ITEMS)) {
+            prefs().edit()
                     .putString(KEY_ITEMS, encode(defaults(app)))
                     .putInt(KEY_DEFAULTS_VERSION, DEFAULTS_VERSION)
                     .apply();
-        } else if (prefs.getInt(KEY_DEFAULTS_VERSION, 1) < DEFAULTS_VERSION) {
+        } else if (prefs().getInt(KEY_DEFAULTS_VERSION, 1) < DEFAULTS_VERSION) {
             // v3 removes the old default YouTube/Tezy shortcuts and adds Google, while
             // keeping any bookmarks the user added themselves.
-            List<Bookmark> items = decode(prefs.getString(KEY_ITEMS, "[]"));
+            List<Bookmark> items = decode(prefs().getString(KEY_ITEMS, "[]"));
             boolean hasGoogle = false;
             for (int i = items.size() - 1; i >= 0; i--) {
                 Bookmark bookmark = items.get(i);
@@ -94,7 +106,7 @@ public final class BookmarkStore implements Repositories.BookmarkRepository {
                         app.getString(R.string.bookmark_google),
                         "https://www.google.com/"));
             }
-            prefs.edit()
+            prefs().edit()
                     .putString(KEY_ITEMS, encode(items))
                     .putInt(KEY_DEFAULTS_VERSION, DEFAULTS_VERSION)
                     .apply();
@@ -113,12 +125,12 @@ public final class BookmarkStore implements Repositories.BookmarkRepository {
     @NonNull
     public List<Bookmark> getAll() {
         // Stored sequence; root/folder getters sort their own order space.
-        return decode(prefs.getString(KEY_ITEMS, "[]"));
+        return decode(prefs().getString(KEY_ITEMS, "[]"));
     }
 
     @NonNull
     public List<Folder> getFolders() {
-        List<Folder> folders = decodeFolders(prefs.getString(KEY_FOLDERS, "[]"));
+        List<Folder> folders = decodeFolders(prefs().getString(KEY_FOLDERS, "[]"));
         folders.sort(java.util.Comparator.comparingInt(f -> f.order));
         return folders;
     }
@@ -298,7 +310,7 @@ public final class BookmarkStore implements Repositories.BookmarkRepository {
             }
             array.put(object);
         }
-        prefs.edit().putString(KEY_FOLDERS, array.toString()).apply();
+        prefs().edit().putString(KEY_FOLDERS, array.toString()).apply();
     }
 
     @NonNull
@@ -408,7 +420,7 @@ public final class BookmarkStore implements Repositories.BookmarkRepository {
     }
 
     private void save(@NonNull List<Bookmark> items) {
-        prefs.edit().putString(KEY_ITEMS, encode(items)).apply();
+        prefs().edit().putString(KEY_ITEMS, encode(items)).apply();
     }
 
     @NonNull

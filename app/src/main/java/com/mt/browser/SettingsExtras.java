@@ -187,6 +187,17 @@ final class SettingsExtras {
             dialog.dismiss();
             showStatisticsDialog();
         });
+        BrowserProfiles.Profile activeProfile =
+                BrowserProfiles.byId(host, BrowserProfiles.activeId(host));
+        addNavRow(group, R.string.profiles,
+                activeProfile == null ? null : activeProfile.name, v -> {
+            dialog.dismiss();
+            host.profileController.show();
+        });
+        addNavRow(group, R.string.privacy_dashboard, null, v -> {
+            dialog.dismiss();
+            host.privacyDashboard.show();
+        });
 
         // Downloads: folder by type, schedule, speed limit.
         FastDownloadManager downloads = FastDownloadManager.get(host);

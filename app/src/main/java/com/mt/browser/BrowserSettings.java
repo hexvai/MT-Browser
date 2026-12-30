@@ -57,6 +57,7 @@ final class BrowserSettings {
 
     private final MainActivity host;
     private SharedPreferences prefs;
+    private String prefsProfileId;
 
     BrowserSettings(@NonNull MainActivity host) {
         // Only store the host here: this object is built during MainActivity's field
@@ -67,13 +68,17 @@ final class BrowserSettings {
     }
 
     SharedPreferences prefs() {
-        if (prefs == null) {
-            try {
-                prefs = host.getSharedPreferences(PREF_BROWSER_SETTINGS,
+        try {
+            // Settings are per browser profile (Phase 2); default keeps legacy name.
+            String profileId = BrowserProfiles.activeId(host);
+            if (prefs == null || !profileId.equals(prefsProfileId)) {
+                prefs = host.getSharedPreferences(
+                        BrowserProfiles.prefsName(PREF_BROWSER_SETTINGS, profileId),
                         MainActivity.MODE_PRIVATE);
-            } catch (RuntimeException ignored) {
-                // Activity not attached yet; caller will retry after onCreate.
+                prefsProfileId = profileId;
             }
+        } catch (RuntimeException ignored) {
+            // Activity not attached yet; caller will retry after onCreate.
         }
         return prefs;
     }
@@ -84,6 +89,12 @@ final class BrowserSettings {
 
     boolean isThirdPartyCookies() {
         return prefs() == null || prefs().getBoolean(KEY_THIRD_PARTY_COOKIES, true);
+    }
+
+    void setThirdPartyCookies(boolean value) {
+        if (prefs() != null) {
+            prefs().edit().putBoolean(KEY_THIRD_PARTY_COOKIES, value).apply();
+        }
     }
 
     boolean isDnt() {

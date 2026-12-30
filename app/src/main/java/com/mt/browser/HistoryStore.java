@@ -19,7 +19,7 @@ import java.util.concurrent.Executors;
 public final class HistoryStore implements Repositories.HistoryRepository {
 
     private static final String DATABASE_NAME = "history.db";
-    private static final int DATABASE_VERSION = 1;
+    private static final int DATABASE_VERSION = 2;
     private static final String TABLE_HISTORY = "history";
     private static final int MAX_ENTRIES = 5000;
 
@@ -37,13 +37,20 @@ public final class HistoryStore implements Repositories.HistoryRepository {
                     "url TEXT NOT NULL," +
                     "visit_time INTEGER NOT NULL," +
                     "visit_count INTEGER DEFAULT 1," +
-                    "incognito INTEGER DEFAULT 0" +
+                    "incognito INTEGER DEFAULT 0," +
+                    "profile TEXT NOT NULL DEFAULT 'default'" +
                     ")";
 
     private static final String INDEX_URL_TIME = "CREATE INDEX idx_history_url_time ON " + TABLE_HISTORY + "(url, visit_time)";
     private static final String INDEX_TIME = "CREATE INDEX idx_history_time ON " + TABLE_HISTORY +"(visit_time DESC)";
 
     private final DbHelper dbHelper;
+    private final Context app;
+
+    /** History rows are scoped to the active browser profile (Phase 2). */
+    private String profileId() {
+        return BrowserProfiles.activeId(app);
+    }
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -94,19 +101,37 @@ public final class HistoryStore implements Repositories.HistoryRepository {
         @Override
         public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
             if (oldVersion < 2) {
-                // Future migrations
+                // Phase 2: per-profile history; existing rows belong to Default.
+                try {
+                    db.execSQL("ALTER TABLE " + TABLE_HISTORY
+                            + " ADD COLUMN profile TEXT NOT NULL DEFAULT 'default'");
+                } catch (Exception ignored) {
+                }
             }
         }
     }
 
     public HistoryStore(@NonNull Context context) {
-        this.dbHelper = new DbHelper(context.getApplicationContext());
+        app = context.getApplicationContext();
+        this.dbHelper = new DbHelper(app);
+    }
+
+    /** Deletes every history row of a profile (profile deletion). */
+    public void deleteProfileHistory(@NonNull String profileId) {
+        executor.execute(() -> {
+            try {
+                dbHelper.getWritableDatabase().delete(TABLE_HISTORY,
+                        "profile = ?", new String[]{profileId});
+            } catch (Exception ignored) {
+            }
+        });
     }
 
     public void addVisit(@NonNull String title, @NonNull String url, boolean incognito) {
         if (url == null || url.isEmpty() || incognito) {
             return;
         }
+        final String profile = profileId();
         executor.execute(() -> {
             SQLiteDatabase db = dbHelper.getWritableDatabase();
             Cursor cursor = null;
@@ -114,9 +139,9 @@ public final class HistoryStore implements Repositories.HistoryRepository {
                 db.beginTransaction();
                 long now = System.currentTimeMillis();
 
-                // Check for duplicate within 5 seconds.
-                String selection = "url = ? AND visit_time > ?";
-                String[] selectionArgs = {url, String.valueOf(now - 5000)};
+                // Check for duplicate within 5 seconds (same profile only).
+                String selection = "url = ? AND visit_time > ? AND profile = ?";
+                String[] selectionArgs = {url, String.valueOf(now - 5000), profile};
                 cursor = db.query(TABLE_HISTORY, new String[]{"_id", "visit_count", "visit_time"},
                         selection, selectionArgs, null, null, "visit_time DESC", "1");
 
@@ -137,9 +162,10 @@ public final class HistoryStore implements Repositories.HistoryRepository {
                     values.put("visit_time", now);
                     values.put("visit_count", 1);
                     values.put("incognito", 0);
+                    values.put("profile", profile);
                     db.insert(TABLE_HISTORY, null, values);
 
-                    enforceMaxEntries(db);
+                    enforceMaxEntries(db, profile);
                 }
                 db.setTransactionSuccessful();
             } catch (Exception ignored) {
@@ -157,18 +183,20 @@ public final class HistoryStore implements Repositories.HistoryRepository {
         });
     }
 
-    private void enforceMaxEntries(SQLiteDatabase db) {
+    private void enforceMaxEntries(SQLiteDatabase db, String profile) {
         Cursor cursor = null;
         try {
-            cursor = db.rawQuery("SELECT COUNT(*) FROM " + TABLE_HISTORY, null);
+            cursor = db.rawQuery("SELECT COUNT(*) FROM " + TABLE_HISTORY
+                    + " WHERE profile = ?", new String[]{profile});
             if (cursor.moveToFirst()) {
                 int count = cursor.getInt(0);
                 if (count > MAX_ENTRIES) {
                     int toDelete = count - MAX_ENTRIES;
                     db.delete(TABLE_HISTORY,
                             "_id IN (SELECT _id FROM " + TABLE_HISTORY
+                                    + " WHERE profile = ?"
                                     + " ORDER BY visit_time ASC LIMIT " + toDelete + ")",
-                            null);
+                            new String[]{profile});
                 }
             }
         } finally {
@@ -190,7 +218,9 @@ public final class HistoryStore implements Repositories.HistoryRepository {
             List<GroupedHistory> grouped = new ArrayList<>();
             Cursor cursor = null;
             try {
-                cursor = db.query(TABLE_HISTORY, COLUMNS, "incognito = 0", null,
+                cursor = db.query(TABLE_HISTORY, COLUMNS,
+                        "incognito = 0 AND profile = ?",
+                        new String[]{profileId()},
                         null, null, "visit_time DESC",
                         safeLimit + " OFFSET " + safeOffset);
                 grouped = groupCursor(cursor);
@@ -264,8 +294,9 @@ public final class HistoryStore implements Repositories.HistoryRepository {
             List<HistoryItem> results = new ArrayList<>();
             Cursor cursor = null;
             try {
-                String selection = "(title LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\') AND incognito = 0";
-                String[] selectionArgs = {searchArg, searchArg};
+                String selection = "(title LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\')"
+                        + " AND incognito = 0 AND profile = ?";
+                String[] selectionArgs = {searchArg, searchArg, profileId()};
                 cursor = db.query(TABLE_HISTORY, COLUMNS, selection, selectionArgs,
                         null, null, "visit_time DESC", "200");
 
@@ -320,7 +351,9 @@ public final class HistoryStore implements Repositories.HistoryRepository {
             List<HistoryItem> items = new ArrayList<>();
             Cursor cursor = null;
             try {
-                cursor = db.query(TABLE_HISTORY, COLUMNS, "incognito = 0", null,
+                cursor = db.query(TABLE_HISTORY, COLUMNS,
+                        "incognito = 0 AND profile = ?",
+                        new String[]{profileId()},
                         null, null, "visit_time DESC", String.valueOf(MAX_ENTRIES));
                 if (cursor.moveToFirst()) {
                     do {
@@ -363,7 +396,7 @@ public final class HistoryStore implements Repositories.HistoryRepository {
                 db.beginTransaction();
                 java.util.Set<String> existing = new java.util.HashSet<>();
                 cursor = db.query(TABLE_HISTORY, new String[]{"url", "visit_time"},
-                        null, null, null, null, null);
+                        "profile = ?", new String[]{profileId()}, null, null, null);
                 if (cursor.moveToFirst()) {
                     do {
                         existing.add(cursor.getString(0) + "|" + cursor.getLong(1));
@@ -391,11 +424,12 @@ public final class HistoryStore implements Repositories.HistoryRepository {
                     values.put("visit_time", item.visitTime);
                     values.put("visit_count", Math.max(1, item.visitCount));
                     values.put("incognito", 0);
+                    values.put("profile", profileId());
                     if (db.insert(TABLE_HISTORY, null, values) != -1L) {
                         added++;
                     }
                 }
-                enforceMaxEntries(db);
+                enforceMaxEntries(db, profileId());
                 db.setTransactionSuccessful();
                 ok = true;
             } catch (Exception ignored) {
@@ -440,7 +474,8 @@ public final class HistoryStore implements Repositories.HistoryRepository {
             boolean ok;
             try {
                 SQLiteDatabase db = dbHelper.getWritableDatabase();
-                db.delete(TABLE_HISTORY, "incognito = 0", null);
+                db.delete(TABLE_HISTORY, "incognito = 0 AND profile = ?",
+                        new String[]{profileId()});
                 ok = true;
             } catch (Exception e) {
                 ok = false;
@@ -459,8 +494,10 @@ public final class HistoryStore implements Repositories.HistoryRepository {
             boolean ok;
             try {
                 SQLiteDatabase db = dbHelper.getWritableDatabase();
-                String where = "incognito = 0 AND visit_time >= ? AND visit_time <= ?";
-                String[] whereArgs = {String.valueOf(fromTime), String.valueOf(toTime)};
+                String where = "incognito = 0 AND profile = ?"
+                        + " AND visit_time >= ? AND visit_time <= ?";
+                String[] whereArgs = {profileId(),
+                        String.valueOf(fromTime), String.valueOf(toTime)};
                 db.delete(TABLE_HISTORY, where, whereArgs);
                 ok = true;
             } catch (Exception e) {

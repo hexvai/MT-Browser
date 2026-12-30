@@ -23,7 +23,9 @@ final class StatsStore {
     private static final String PREFS = "mt_stats";
     private static StatsStore instance;
 
-    private final SharedPreferences prefs;
+    private final Context app;
+    private SharedPreferences prefs;
+    private String profileId;
     private long lifetimeBlocked;
     private long lifetimeBytes;
     private long lifetimePopups;
@@ -32,8 +34,15 @@ final class StatsStore {
     private final JSONObject hosts = new JSONObject();
 
     private StatsStore(Context context) {
-        prefs = context.getApplicationContext()
-                .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        app = context.getApplicationContext();
+        loadLocked();
+    }
+
+    /** Privacy stats are per browser profile (Phase 2); default keeps legacy prefs. */
+    private void loadLocked() {
+        profileId = BrowserProfiles.activeId(app);
+        prefs = app.getSharedPreferences(
+                BrowserProfiles.prefsName(PREFS, profileId), Context.MODE_PRIVATE);
         lifetimeBlocked = prefs.getLong("blocked", 0);
         lifetimeBytes = prefs.getLong("bytes", 0);
         lifetimePopups = prefs.getLong("popups", 0);
@@ -45,6 +54,25 @@ final class StatsStore {
             keys = savedHosts.keys();
             while (keys.hasNext()) { String k = keys.next(); hosts.put(k, savedHosts.optLong(k)); }
         } catch (Exception ignored) {}
+        pending = 0;
+    }
+
+    /** Reloads counters when the active profile changed since last use. */
+    private void ensureProfileLocked() {
+        if (!BrowserProfiles.activeId(app).equals(profileId)) {
+            flushLocked();
+            try {
+                java.util.List<String> keys = new ArrayList<>();
+                java.util.Iterator<String> it = days.keys();
+                while (it.hasNext()) keys.add(it.next());
+                for (String k : keys) days.remove(k);
+                keys.clear();
+                it = hosts.keys();
+                while (it.hasNext()) keys.add(it.next());
+                for (String k : keys) hosts.remove(k);
+            } catch (Exception ignored) {}
+            loadLocked();
+        }
     }
 
     static synchronized StatsStore get(@NonNull Context context) {
@@ -72,6 +100,7 @@ final class StatsStore {
     }
 
     synchronized void recordBlocked(String url, String host, boolean incognito) {
+        ensureProfileLocked();
         lifetimeBlocked++;
         lifetimeBytes += BlockStats.estimateBytes(typeFromUrl(url));
         String today = todayKey();
@@ -87,6 +116,7 @@ final class StatsStore {
     }
 
     synchronized void recordPopup() {
+        ensureProfileLocked();
         lifetimePopups++;
         if (++pending >= 20) flushLocked();
     }
@@ -102,12 +132,13 @@ final class StatsStore {
                 .putString("hosts", hosts.toString()).apply();
     }
 
-    synchronized long lifetimeBlocked() { return lifetimeBlocked; }
-    synchronized long lifetimeBytes() { return lifetimeBytes; }
-    synchronized long lifetimePopups() { return lifetimePopups; }
-    synchronized long todayBlocked() { return days.optLong(todayKey()); }
+    synchronized long lifetimeBlocked() { ensureProfileLocked(); return lifetimeBlocked; }
+    synchronized long lifetimeBytes() { ensureProfileLocked(); return lifetimeBytes; }
+    synchronized long lifetimePopups() { ensureProfileLocked(); return lifetimePopups; }
+    synchronized long todayBlocked() { ensureProfileLocked(); return days.optLong(todayKey()); }
 
     synchronized List<Map.Entry<String, Long>> last7Days() {
+        ensureProfileLocked();
         List<Map.Entry<String, Long>> out = new ArrayList<>();
         SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
         long now = System.currentTimeMillis();
@@ -119,6 +150,7 @@ final class StatsStore {
     }
 
     synchronized List<Map.Entry<String, Long>> topHosts(int limit) {
+        ensureProfileLocked();
         List<Map.Entry<String, Long>> out = new ArrayList<>();
         java.util.Iterator<String> keys = hosts.keys();
         while (keys.hasNext()) {
@@ -130,6 +162,7 @@ final class StatsStore {
     }
 
     synchronized void reset() {
+        ensureProfileLocked();
         lifetimeBlocked = 0; lifetimeBytes = 0; lifetimePopups = 0;
         try {
             java.util.Iterator<String> keys = days.keys();

@@ -115,12 +115,20 @@ final class WebViewFactory {
     @NonNull
     WebView createWebView(boolean incognito) {
         WebView wv = new WebView(host);
+        // Must be the very first WebView call: before settings, clients, script
+        // interfaces or navigation (AndroidX WebKit's Profile contract).
         if (incognito) {
-            // Must be the very first WebView call: before settings, clients, script
-            // interfaces or navigation (AndroidX WebKit's Profile contract).
             Profile profile = IncognitoProfile.bind(wv);
             if (profile != null) {
                 host.incognitoProfile = profile;
+            }
+        } else {
+            // Custom browser profile (Phase 2): separate cookies/storage when
+            // MULTI_PROFILE is supported; otherwise shared default profile.
+            String webName = BrowserProfiles.webProfileName(
+                    BrowserProfiles.activeId(host));
+            if (webName != null) {
+                IncognitoProfile.bindNamed(wv, webName);
             }
         }
         wv.setLayoutParams(new FrameLayout.LayoutParams(
@@ -1194,12 +1202,12 @@ final class WebViewFactory {
     void configureCookiesForNewWebView(@NonNull WebView wv, boolean incognito) {
         try {
             CookieManager manager = CookieManager.getInstance();
-            if (incognito) {
-                Profile profile = IncognitoProfile.profileOf(wv);
-                if (profile != null) {
-                    host.incognitoProfile = profile;
-                    manager = profile.getCookieManager();
+            Profile bound = IncognitoProfile.boundProfile(wv);
+            if (bound != null && !"Default".equals(bound.getName())) {
+                if (incognito) {
+                    host.incognitoProfile = bound;
                 }
+                manager = bound.getCookieManager();
             }
             manager.setAcceptCookie(host.browserSettings.isAcceptCookies());
             manager.setAcceptThirdPartyCookies(wv, !incognito && host.browserSettings.isThirdPartyCookies());

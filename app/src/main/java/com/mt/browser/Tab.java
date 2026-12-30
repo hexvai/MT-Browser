@@ -18,6 +18,10 @@ final class Tab {
     boolean incognito;
     /** True when this tab's WebView is bound to the isolated private Profile. */
     boolean incognitoProfile;
+    /** Browser profile this tab belongs to (Phase 2); private tabs use "private". */
+    String profileId = BrowserProfiles.DEFAULT_ID;
+    /** True when the WebView is actually bound to that profile's WebView profile. */
+    boolean profileBound;
     String mobileUserAgent;
     ScriptHandler scriptHandler;
     /** Document-start handlers for enabled userscripts (one per script). */

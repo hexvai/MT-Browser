@@ -182,10 +182,13 @@ final class TabManager {
         }
         int count = Math.min(entries.size(), MainActivity.MAX_TABS);
         int active = Math.max(0, Math.min(sessionStore().activeIndex(), count - 1));
+        int base = host.tabs.size(); // private tabs may already be open (profile switch)
         for (int i = 0; i < count; i++) {
             TabSession.Entry entry = entries.get(i);
             WebView wv = host.webViewFactory.createWebView(false);
             Tab tab = new Tab(wv);
+            tab.profileId = BrowserProfiles.activeId(host);
+            tab.profileBound = isBoundToProfile(wv, tab.profileId);
             tab.url = entry.url == null ? "" : entry.url;
             tab.pageHost = host.extractDomain(tab.url);
             tab.title = entry.title == null || entry.title.isEmpty()
@@ -212,11 +215,11 @@ final class TabManager {
             }
         }
         long now = System.currentTimeMillis();
-        for (int i = 0; i < host.tabs.size(); i++) {
-            host.tabs.get(i).lastUsedAt = now - Math.abs(i - active) * 1000L;
+        for (int i = base; i < host.tabs.size(); i++) {
+            host.tabs.get(i).lastUsedAt = now - Math.abs(i - base - active) * 1000L;
         }
         rebuildTabStrip();
-        selectTab(active); // also enforces the live-tab limit
+        selectTab(base + active); // also enforces the live-tab limit
         return true;
     }
 
@@ -262,6 +265,46 @@ final class TabManager {
         host.activeTabIndex = -1;
         host.webView = null;
         host.mediaSniffer = null;
+    }
+
+    /** True when the WebView is bound to the named profile for {@code profileId}. */
+    static boolean isBoundToProfile(@NonNull WebView wv, @Nullable String profileId) {
+        String webName = BrowserProfiles.webProfileName(profileId);
+        if (webName == null) {
+            return false;
+        }
+        androidx.webkit.Profile bound = IncognitoProfile.boundProfile(wv);
+        return bound != null && webName.equals(bound.getName());
+    }
+
+    /**
+     * Phase 2 profile switch: the caller has already saved the old profile's
+     * session and set the new active profile. Normal tabs are closed and the
+     * new profile's saved tabs restored; private tabs are left untouched.
+     */
+    void swapTabsForProfileSwitch() {
+        java.util.List<Tab> normal = new ArrayList<>();
+        for (Tab tab : host.tabs) {
+            if (!tab.incognito) {
+                normal.add(tab);
+            }
+        }
+        for (Tab tab : normal) {
+            host.tabs.remove(tab);
+            releaseTab(tab);
+        }
+        host.activeTabIndex = -1;
+        host.webView = null;
+        groups = null; // tab groups are per profile
+        boolean restored = host.browserSettings.isRestoreTabsEnabled()
+                && restoreSession();
+        if (!restored && host.tabs.isEmpty()) {
+            addStartTab(true);
+        } else if (!restored) {
+            // Only private tabs remain: open a start tab for the new profile.
+            addStartTab(true);
+        }
+        rebuildTabStrip();
     }
 
     @Nullable
@@ -343,6 +386,9 @@ final class TabManager {
         Tab tab = new Tab(wv);
         tab.incognito = incognito;
         tab.incognitoProfile = incognito && IncognitoProfile.profileOf(wv) != null;
+        tab.profileId = incognito ? BrowserProfiles.PRIVATE_ID
+                : BrowserProfiles.activeId(host);
+        tab.profileBound = isBoundToProfile(wv, tab.profileId);
         tab.url = url == null ? "" : url;
         tab.pageHost = host.extractDomain(tab.url);
         tab.start = url == null || url.isEmpty();
@@ -485,6 +531,7 @@ final class TabManager {
         tab.hibernated = false;
         tab.incognitoProfile = tab.incognito
                 && IncognitoProfile.profileOf(wv) != null;
+        tab.profileBound = isBoundToProfile(wv, tab.profileId);
         if (tab.sniffer != null) {
             Object bridge = wv.getTag();
             if (bridge instanceof MediaBridge) {
@@ -1755,6 +1802,8 @@ final class TabManager {
 
             WebView wv = host.webViewFactory.createWebView(false);
             Tab tab = new Tab(wv);
+            tab.profileId = BrowserProfiles.activeId(host);
+            tab.profileBound = isBoundToProfile(wv, tab.profileId);
             tab.url = url == null ? "" : url;
             tab.pageHost = host.extractDomain(tab.url);
             tab.title = title;

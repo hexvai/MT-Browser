@@ -14,7 +14,7 @@ final class CookieController {
             return null;
         }
         try {
-            if (tab != null && tab.incognito && tab.incognitoProfile) {
+            if (tab != null && tab.profileBound) {
                 // Strictly profile-scoped: never fall back to the default CookieManager.
                 Profile profile = profileForTab(tab);
                 if (profile == null) {
@@ -31,17 +31,19 @@ final class CookieController {
     /** Profile backing an isolated private tab, or null for normal/fallback host.tabs. */
     @Nullable
     Profile profileForTab(@Nullable Tab tab) {
-        if (tab == null || !tab.incognito || !tab.incognitoProfile) {
+        if (tab == null || !tab.profileBound) {
             return null;
         }
         if (tab.webView != null) {
-            Profile live = IncognitoProfile.profileOf(tab.webView);
-            if (live != null) {
-                host.incognitoProfile = live;
+            Profile live = IncognitoProfile.boundProfile(tab.webView);
+            if (live != null && !"Default".equals(live.getName())) {
+                if (tab.incognito) {
+                    host.incognitoProfile = live;
+                }
                 return live;
             }
         }
-        return activeIncognitoProfile();
+        return tab.incognito ? activeIncognitoProfile() : null;
     }
 
     /** Returns the private profile already resident in this process, if any. */

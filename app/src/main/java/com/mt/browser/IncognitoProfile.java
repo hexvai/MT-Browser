@@ -54,15 +54,59 @@ final class IncognitoProfile {
      */
     @Nullable
     static Profile bind(@NonNull WebView webView) {
+        return bindNamed(webView, PROFILE_NAME);
+    }
+
+    /** Binds a WebView to a named profile (custom browser profiles, Phase 2). */
+    @Nullable
+    static Profile bindNamed(@NonNull WebView webView, @NonNull String name) {
         if (!isSupported()) {
             return null;
         }
         try {
-            WebViewCompat.setProfile(webView, PROFILE_NAME);
+            WebViewCompat.setProfile(webView, name);
             return WebViewCompat.getProfile(webView);
         } catch (Throwable t) {
-            Log.w(TAG, "Private WebView profile unavailable", t);
+            Log.w(TAG, "WebView profile unavailable: " + name, t);
             return null;
+        }
+    }
+
+    /** The profile a WebView is bound to, whatever its name, or null. */
+    @Nullable
+    static Profile boundProfile(@NonNull WebView webView) {
+        if (!isSupported()) {
+            return null;
+        }
+        try {
+            return WebViewCompat.getProfile(webView);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Deletes a named profile's data. A resident profile cannot be deleted, so
+     * fall back to wiping its cookies/storage and report that honestly.
+     *
+     * @return true when the profile itself was deleted
+     */
+    static boolean deleteNamed(@NonNull String name) {
+        if (!isSupported() || PROFILE_NAME.equals(name)) {
+            return false;
+        }
+        try {
+            ProfileStore.getInstance().deleteProfile(name);
+            return true;
+        } catch (IllegalStateException resident) {
+            try {
+                Profile profile = ProfileStore.getInstance().getProfile(name);
+                clearData(profile);
+            } catch (Throwable ignored) {
+            }
+            return false;
+        } catch (Throwable t) {
+            return false;
         }
     }
 

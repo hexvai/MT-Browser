@@ -134,6 +134,9 @@ public class MainActivity extends AppCompatActivity {
     final BackupController backupController = new BackupController(this);
     final CookieController cookieController = new CookieController(this);
     final SiteDataController siteDataController = new SiteDataController(this);
+    final ProfileController profileController = new ProfileController(this);
+    final PrivacyDashboardController privacyDashboard =
+            new PrivacyDashboardController(this);
     final FloatingButtonController floatingButtonController = new FloatingButtonController(this);
     final ErrorPageController errorPageController = new ErrorPageController(this);
     final LinkMenuController linkMenuController = new LinkMenuController(this);
@@ -683,6 +686,71 @@ public class MainActivity extends AppCompatActivity {
     void updateCookieSummary(@Nullable TextView v) { cookieController.updateCookieSummary(v); }
     void showSiteCookiesDialog() { cookieController.showSiteCookiesDialog(); }
     void showWebsiteData() { siteDataController.show(); }
+
+    /**
+     * Phase 2 profile switch: save the old profile's tab session, swap the
+     * active profile (all namespaced stores follow), close normal tabs and
+     * restore the new profile's tabs. Private tabs stay open.
+     */
+    void switchProfile(@NonNull String profileId) {
+        if (profileId.equals(BrowserProfiles.activeId(this))
+                || BrowserProfiles.byId(this, profileId) == null
+                || BrowserProfiles.PRIVATE_ID.equals(profileId)) {
+            return;
+        }
+        tabManager.saveSessionNow();
+        StatsStore.get(this).flush();
+        BrowserProfiles.setActive(this, profileId);
+        if (bookmarkStore != null) {
+            bookmarkStore.ensureSeeded();
+        }
+        browserSettings.applyThemeMode();
+        applyCookieSettings();
+        tabManager.swapTabsForProfileSwitch();
+        applyHomeCustomize();
+        updateIncognitoChip();
+        BrowserProfiles.Profile profile = BrowserProfiles.byId(this, profileId);
+        android.widget.Toast.makeText(this,
+                getString(R.string.profile_switched,
+                        profile == null ? profileId : profile.name),
+                android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    /** Deletes a custom profile and all of its namespaced/WebView data. */
+    void deleteProfile(@NonNull String profileId) {
+        if (BrowserProfiles.isBuiltin(profileId)) {
+            return;
+        }
+        if (profileId.equals(BrowserProfiles.activeId(this))) {
+            switchProfile(BrowserProfiles.DEFAULT_ID);
+        }
+        // Namespaced app data.
+        for (String base : new String[]{"mt_bookmarks", "browser_settings",
+                "mt_stats"}) {
+            getSharedPreferences(BrowserProfiles.prefsName(base, profileId),
+                    MODE_PRIVATE).edit().clear().apply();
+        }
+        android.content.SharedPreferences session =
+                getSharedPreferences("mt_tab_session", MODE_PRIVATE);
+        android.content.SharedPreferences.Editor editor = session.edit();
+        for (String key : new String[]{"groups", "tabs", "active",
+                "recently_closed"}) {
+            editor.remove(key + BrowserProfiles.suffix(profileId));
+        }
+        editor.apply();
+        if (historyStore != null) {
+            historyStore.deleteProfileHistory(profileId);
+        }
+        // WebView profile data (cookies/storage/cache) when supported.
+        String webName = BrowserProfiles.webProfileName(profileId);
+        boolean deleted = webName != null && IncognitoProfile.deleteNamed(webName);
+        BrowserProfiles.remove(this, profileId);
+        android.widget.Toast.makeText(this,
+                deleted || !IncognitoProfile.isSupported()
+                        ? R.string.profile_deleted
+                        : R.string.profile_deleted_wiped,
+                android.widget.Toast.LENGTH_SHORT).show();
+    }
     void clearSiteDataFor(@Nullable String u) { cookieController.clearSiteDataFor(u); }
     private void flushCookies() { cookieController.flushCookies(); }
     void updateMediaButton(int c) { floatingButtonController.updateMediaButton(c); }

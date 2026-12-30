@@ -185,3 +185,46 @@ checked against the tab host; record values are not read from IndexedDB.
 Sensitive-looking values are masked by default with per-item reveal and
 are never logged or persisted. Private tabs use their isolated profile's
 CookieManager/WebStorage and page storage only.
+
+## Phase 2 — Profiles and Privacy Dashboard (v1.0.7)
+
+Profiles (`BrowserProfiles` registry, `ProfileController` UI): built-in
+Default and Private, plus up to 8 custom profiles. Bookmarks, history
+(SQLite `profile` column, DB v2; existing rows belong to Default), browser
+settings, tab session/groups/recently-closed and privacy stats are
+namespaced per profile; Default keeps every legacy storage name, so
+existing data is the Default profile with no migration copy. Switching
+saves the old profile's tab session, closes normal tabs and restores the
+new profile's; private tabs stay open.
+
+WebView isolation uses AndroidX WebKit MULTI_PROFILE (already used for
+incognito): custom-profile WebViews bind to `mt_profile_<id>` before any
+settings/clients, giving separate cookies, web storage, cache and
+geolocation grants. MULTI_PROFILE needs a Chromium 113+ WebView provider;
+it is a provider capability, not an Android-version guarantee. On older
+providers (common on Android 7–8 era devices, API 24–27, whose WebViews
+rarely update that far) profiles still separate bookmarks/history/
+settings/tabs, but cookies and website storage are SHARED with Default —
+the UI says exactly that and never claims isolation. The Private profile
+keeps the existing incognito behaviour on both paths.
+
+`WebView.setDataDirectorySuffix` was deliberately not used: it is
+per-process, must be set before any WebView is created, and this is a
+single-process app, so it could only pick one profile per process start
+and cannot switch profiles at runtime. Separate processes per profile
+would duplicate the whole browser UI and break tab/session handling;
+MULTI_PROFILE is the supported in-process mechanism.
+
+Deleting a custom profile removes its namespaced prefs, history rows and
+session keys, and deletes its WebView profile; if the profile is still
+resident in the process, its cookies/storage are wiped instead and the UI
+says so.
+
+Privacy Dashboard (`PrivacyDashboardController`, `PrivacyLogic`) reuses
+the existing AdBlock block events (`StatsStore`, now per profile), the
+current page's `PageResourceLog` for the third-party overview
+(registrable-domain comparison via the bundled Public Suffix List), and
+Website Data cookie logic for cookie counts (values never shown). Counts
+are intercept-observed requests only; private-tab hosts are never stored;
+data-saved is a labelled estimate. Site settings: per-site adblock
+allow, third-party cookies (global per profile), site permissions link.

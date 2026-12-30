@@ -22,17 +22,23 @@ final class TabSessionStore {
     private static final String KEY_CLOSED = "recently_closed";
 
     private final SharedPreferences prefs;
+    private final Context app;
 
     TabSessionStore(@NonNull Context context) {
-        prefs = context.getApplicationContext()
-                .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        app = context.getApplicationContext();
+        prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** Session keys are per browser profile (Phase 2); default keeps legacy keys. */
+    private String key(String base) {
+        return base + BrowserProfiles.suffix(BrowserProfiles.activeId(app));
     }
 
     @NonNull
     List<TabSession.Group> groups() {
         List<TabSession.Group> groups = new ArrayList<>();
         try {
-            JSONArray array = new JSONArray(prefs.getString(KEY_GROUPS, "[]"));
+            JSONArray array = new JSONArray(prefs.getString(key(KEY_GROUPS), "[]"));
             for (int i = 0; i < array.length(); i++) {
                 JSONObject object = array.optJSONObject(i);
                 if (object == null || object.optString("id", "").isEmpty()) {
@@ -62,7 +68,7 @@ final class TabSessionStore {
             }
             array.put(object);
         }
-        prefs.edit().putString(KEY_GROUPS, array.toString()).apply();
+        prefs.edit().putString(key(KEY_GROUPS), array.toString()).apply();
     }
 
     void saveSession(@NonNull List<TabSession.Entry> entries, int activeIndex) {
@@ -82,15 +88,15 @@ final class TabSessionStore {
             }
             array.put(object);
         }
-        prefs.edit().putString(KEY_TABS, array.toString())
-                .putInt(KEY_ACTIVE, activeIndex).apply();
+        prefs.edit().putString(key(KEY_TABS), array.toString())
+                .putInt(key(KEY_ACTIVE), activeIndex).apply();
     }
 
     @NonNull
     List<TabSession.Entry> session() {
         List<TabSession.Entry> entries = new ArrayList<>();
         try {
-            JSONArray array = new JSONArray(prefs.getString(KEY_TABS, "[]"));
+            JSONArray array = new JSONArray(prefs.getString(key(KEY_TABS), "[]"));
             for (int i = 0; i < array.length(); i++) {
                 JSONObject object = array.optJSONObject(i);
                 if (object == null) {
@@ -111,14 +117,14 @@ final class TabSessionStore {
     }
 
     int activeIndex() {
-        return prefs.getInt(KEY_ACTIVE, 0);
+        return prefs.getInt(key(KEY_ACTIVE), 0);
     }
 
     @NonNull
     List<TabSession.Closed> recentlyClosed() {
         List<TabSession.Closed> closed = new ArrayList<>();
         try {
-            JSONArray array = new JSONArray(prefs.getString(KEY_CLOSED, "[]"));
+            JSONArray array = new JSONArray(prefs.getString(key(KEY_CLOSED), "[]"));
             for (int i = 0; i < array.length(); i++) {
                 JSONObject object = array.optJSONObject(i);
                 if (object == null) {
@@ -150,7 +156,7 @@ final class TabSessionStore {
             }
             array.put(object);
         }
-        prefs.edit().putString(KEY_CLOSED, array.toString()).apply();
+        prefs.edit().putString(key(KEY_CLOSED), array.toString()).apply();
     }
 
     void clearRecentlyClosed() {

@@ -154,6 +154,18 @@ final class MenuController {
                 host.getString(R.string.settings_short), false, v -> {
             dialog.dismiss(); host.browserSettings.showSettingsDialog();
         }));
+        BrowserProfiles.Profile activeProfile =
+                BrowserProfiles.byId(host, BrowserProfiles.activeId(host));
+        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_ghost,
+                host.getString(R.string.profiles) + ": "
+                        + (activeProfile == null ? "" : activeProfile.name),
+                false, v -> {
+            dialog.dismiss(); host.profileController.show();
+        }));
+        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
+                host.getString(R.string.privacy_dashboard), false, v -> {
+            dialog.dismiss(); host.privacyDashboard.show();
+        }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
                 host.getString(R.string.userscripts), false, v -> {
             dialog.dismiss(); host.userscriptManager.show();
@@ -460,6 +472,8 @@ final class MenuController {
         }
         labels.add(host.getString(R.string.manage_filter_lists));
         actions.add(() -> host.browserSettings.showFilterListsDialog());
+        labels.add(host.getString(R.string.privacy_dashboard));
+        actions.add(() -> host.privacyDashboard.show());
         labels.add(host.getString(R.string.statistics));
         actions.add(() -> host.settingsExtras.showStatisticsDialog());
 
