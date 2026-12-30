@@ -91,16 +91,54 @@ final class ReaderExtractor {
               var time=document.querySelector('time');
               return JSON.stringify({
                 title:meta('meta[property="og:title"]')||txt(h1)||document.title||'',
-                byline:meta('meta[name="author"]')||meta('meta[property="article:author"]'),
+                byline:meta('meta[name="author"]')||meta('meta[property="article:author"]')
+                  ||txt(document.querySelector('[rel="author"]'))
+                  ||txt(document.querySelector('[itemprop="author"]'))
+                  ||txt(document.querySelector('.byline,.author-name,.post-author')),
                 date:(time&&(time.getAttribute('datetime')||txt(time)))||
-                  meta('meta[property="article:published_time"]'),
+                  meta('meta[property="article:published_time"]')||
+                  meta('meta[name="date"]')||meta('meta[itemprop="datePublished"]'),
                 hero:meta('meta[property="og:image"]'),
                 blocks:blocks
               });
             })();
             """;
 
+    /** Visible-text fallback for pages with no clear article structure. */
+    static final String FALLBACK_SCRIPT = """
+            (function(){
+              var clone=document.body?document.body.cloneNode(true):null;
+              if(!clone)return JSON.stringify({title:document.title||'',text:''});
+              var junk=clone.querySelectorAll(
+                'script,style,noscript,nav,header,footer,aside,form,iframe,button,svg');
+              for(var i=0;i<junk.length;i++)junk[i].remove();
+              var text=(clone.innerText||clone.textContent||'').substring(0,500000);
+              var h1=document.querySelector('h1');
+              return JSON.stringify({
+                title:(h1?(h1.innerText||'').trim():'')||document.title||'',
+                text:text});
+            })();
+            """;
+
     private ReaderExtractor() {
+    }
+
+    /** Parses the fallback script result; null when still not enough text. */
+    @Nullable
+    static ReaderHtml.Article parseFallback(@Nullable String result,
+                                            @NonNull String pageUrl,
+                                            @NonNull String domain) {
+        if (result == null || result.equals("null") || result.isEmpty()) {
+            return null;
+        }
+        try {
+            String json = new org.json.JSONTokener(result).nextValue().toString();
+            JSONObject object = new JSONObject(json);
+            return ReaderLogic.fallbackArticle(object.optString("title", ""),
+                    pageUrl, domain, object.optString("text", ""));
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** Parses the evaluateJavascript result (a JSON-encoded JSON string). */

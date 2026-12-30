@@ -80,6 +80,15 @@ final class Tab {
     /** Pinned tabs sit in their own overview section and survive close-all.
      *  Private tabs cannot be pinned (a pin must persist, private must not). */
     boolean pinned;
+    /** Web App Manifest URL detected on the current page, if any. */
+    volatile String manifestUrl;
+    /** True while this page shows provider-translated text (Phase 4). */
+    boolean translated;
+    String translatedLang;
+    /** Saved web app this tab belongs to (standalone-like mode), if any. */
+    String webAppId;
+    String webAppScope;
+    String webAppName;
     /** Requests blocked on the current page. */
     final java.util.concurrent.atomic.AtomicInteger blocked =
             new java.util.concurrent.atomic.AtomicInteger();

@@ -264,7 +264,11 @@ final class BrowserController {
     void notifyBlockedCountChanged() { pageActions.notifyBlockedCountChanged(); }
     void updateShieldIcon() { pageActions.updateShieldIcon(); }
     void updatePageTitle() { pageActions.updatePageTitle(); }
-    void translateCurrentPage() { pageActions.translateCurrentPage(); }
+    void translateCurrentPage() { host.translateController.translateCurrentPage(); }
+    void translateSelection() { host.translateController.translateSelection(); }
+    void showSavedArticles() { pageActions.showSavedArticles(); }
+    void installWebApp() { host.webAppController.installCurrentPage(); }
+    void showWebApps() { host.webAppController.showManager(); }
     void toggleDesktopSite() { pageActions.toggleDesktopSite(); }
     void setDesktopSite(@NonNull Tab tab, boolean enabled) {
         pageActions.setDesktopSite(tab, enabled);
@@ -569,7 +573,10 @@ final class BrowserController {
         host.startScreen.setVisibility(show ? View.VISIBLE : View.GONE);
         if (host.browserTopBar != null) {
             // No top URL bar on home (home has its own search); footer stays.
-            host.browserTopBar.setVisibility(show ? View.GONE : View.VISIBLE);
+            // Standalone web-app tabs also hide it (minimal chrome).
+            boolean standalone = tab.webAppId != null && !show;
+            host.browserTopBar.setVisibility(
+                    show || standalone ? View.GONE : View.VISIBLE);
         }
         host.updateBottomNavigationVisibility(false);
         host.updateFloatingMediaVisibility();

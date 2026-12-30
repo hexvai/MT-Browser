@@ -35,3 +35,14 @@
   private tab has no pin action, search filter, multi-select bulk
   close/move-to-group, close duplicates, save/restore/delete named
   session (restore stays lazy), session restore keeps pins.
+- Phase 4 reader: article page (author/date/hero), non-article page
+  fallback note, Aa settings persist, save + reopen offline from Saved
+  articles, private-tab save refusal, share text, export .txt, PDF.
+- Phase 4 translation: set LibreTranslate endpoint, consent dialog,
+  page translate + Show original, selected text, target picker,
+  history + clear, provider down (page unchanged), private tab asks
+  every time and writes no history, Google web fallback consent.
+- Phase 4 web apps: manifest site Install card, Add to Home screen,
+  shortcut opens minimal chrome, out-of-scope link opens normal tab,
+  Exit web app mode, manager rename/re-pin/remove, non-manifest site
+  message.

@@ -309,3 +309,57 @@ nothing here. The existing FGS stays.
   preferred, pinned never closed; private duplicates only match private).
 - Lazy restoration and hibernation (max ~5 live normal WebViews, private
   exempt) unchanged; searching/selecting never loads tabs.
+
+## Phase 4 — Smart Web Experience (v1.0.9)
+
+### Smart Reader
+- Existing extractor upgraded: author fallbacks (`rel=author`,
+  `itemprop=author`, byline classes), date fallbacks, hero + inline images
+  with captions (existing), ads/nav/clutter stripped by the heuristic.
+- Visible-text fallback (`ReaderExtractor.FALLBACK_SCRIPT` +
+  `ReaderLogic.fallbackArticle`) when no article structure is found; the
+  reader document labels it "Simplified extraction". Too little text still
+  shows the plain unavailable message.
+- Display settings persisted in `mt_reader`: font size, line spacing
+  (1.30–2.20), reading width (480–900px), light/dark/sepia theme.
+- Saved articles (`SavedArticles`, per-profile namespace, max 100, one
+  prefs entry per article): save from Reader, list/open/export/delete from
+  menu or Settings. Private-tab articles are never saved. Share link /
+  share text / export `.txt` to Downloads / PDF via existing print path.
+  Reading time shown in the reader header.
+
+### Smart Translation
+- `TranslateController.Provider` interface. Implementations:
+  LibreTranslate-compatible endpoint configured by the user in Settings
+  (endpoint + optional API key stored locally, never hardcoded) and the
+  Google Translate web fallback (previous behaviour, now consent-gated).
+- Page translation collects visible text nodes in JS (cap 400 nodes /
+  30k chars, script/style/code/form skipped), batches through the
+  provider, replaces node text in place so links/formatting survive, and
+  keeps originals for Show original. Any provider/network failure leaves
+  the page untouched. Dynamic/SPA content added after translation is not
+  re-translated until the user runs it again.
+- Language detection: html `lang`, then Unicode script ranges, then Latin
+  stopwords (`TranslateLogic.detectLanguage`); provider auto-detect
+  (`source=auto`) when local detection is unsure.
+- Selected-text translation from the menu; target language picker
+  (44 languages incl. Bangla/English/Hindi/Arabic); local history
+  (per profile, max 50, clearable).
+- Privacy: explicit consent dialog before the first upload to a provider
+  host, remembered per host for normal tabs; private tabs ask every time
+  and never write history. Nothing is uploaded silently.
+
+### Web App Manager
+- Manifest detection on page finish (`link[rel~=manifest]`, cached on the
+  tab; menu Install item highlights when present), fetch + parse
+  (`WebAppLogic`: name/short_name/start_url/scope/display/theme/icons,
+  best-icon pick), install card with name/icon/start URL/display mode.
+- Save + pinned Android shortcut (`ShortcutManagerCompat`) opening
+  MainActivity with web-app extras: standalone-like minimal chrome (top
+  bar hidden), navigation outside the manifest scope opens a normal tab
+  (server redirects out of scope stay in-tab — WebView limit).
+- Manager list (menu/Settings): open, re-pin, rename (shortcut label
+  updated where the launcher allows), remove (shortcut disabled).
+- **Not a native PWA install**: no service-worker isolation guarantee;
+  storage is the active browser profile's, shared with normal tabs. The
+  install card and manager state this verbatim.

@@ -35,30 +35,27 @@
             android:textSize="14sp" />
 
         <TextView
-            android:id="@+id/readerFontDown"
+            android:id="@+id/readerSettings"
             android:layout_width="48dp"
             android:layout_height="48dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:clickable="true"
-            android:contentDescription="@string/reader_font_smaller"
+            android:contentDescription="@string/reader_display_settings"
             android:focusable="true"
             android:gravity="center"
-            android:text="A-"
+            android:text="Aa"
             android:textColor="?attr/colorOnSurface"
-            android:textSize="15sp" />
+            android:textSize="16sp" />
 
-        <TextView
-            android:id="@+id/readerFontUp"
+        <ImageButton
+            android:id="@+id/readerSave"
             android:layout_width="48dp"
             android:layout_height="48dp"
             android:background="?attr/selectableItemBackgroundBorderless"
-            android:clickable="true"
-            android:contentDescription="@string/reader_font_larger"
-            android:focusable="true"
-            android:gravity="center"
-            android:text="A+"
-            android:textColor="?attr/colorOnSurface"
-            android:textSize="17sp" />
+            android:contentDescription="@string/reader_save"
+            android:padding="13dp"
+            android:src="@drawable/ic_lucide_bookmark"
+            app:tint="?attr/colorOnSurface" />
 
         <ImageButton
             android:id="@+id/readerTheme"

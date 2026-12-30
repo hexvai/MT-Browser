@@ -245,6 +245,18 @@ final class SettingsExtras {
             dialog.dismiss();
             host.userscriptManager.show();
         });
+        addNavRow(group, R.string.translation, null, v -> {
+            dialog.dismiss();
+            host.translateController.showSettingsDialog();
+        });
+        addNavRow(group, R.string.reader_saved, null, v -> {
+            dialog.dismiss();
+            host.browserController.showSavedArticles();
+        });
+        addNavRow(group, R.string.web_apps, null, v -> {
+            dialog.dismiss();
+            host.webAppController.showManager();
+        });
         addNavRow(group, R.string.introduction, null, v -> {
             dialog.dismiss();
             showOnboarding(false);

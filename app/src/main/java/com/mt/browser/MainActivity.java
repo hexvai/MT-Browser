@@ -137,6 +137,8 @@ public class MainActivity extends AppCompatActivity {
     final ProfileController profileController = new ProfileController(this);
     final PrivacyDashboardController privacyDashboard =
             new PrivacyDashboardController(this);
+    final TranslateController translateController = new TranslateController(this);
+    final WebAppController webAppController = new WebAppController(this);
     final FloatingButtonController floatingButtonController = new FloatingButtonController(this);
     final ErrorPageController errorPageController = new ErrorPageController(this);
     final LinkMenuController linkMenuController = new LinkMenuController(this);
@@ -367,8 +369,11 @@ public class MainActivity extends AppCompatActivity {
                     && tabManager.restoreSession();
             if (initial != null && !initial.isEmpty()) {
                 // External link opens in its own tab; restored session stays.
-                if (tabManager.addTab(initial, true) == null && !sessionRestored) {
+                Tab initialTab = tabManager.addTab(initial, true);
+                if (initialTab == null && !sessionRestored) {
                     tabManager.addStartTab(true);
+                } else if (initialTab != null) {
+                    applyWebAppIntent(initialTab, getIntent());
                 }
             } else if (!sessionRestored) {
                 tabManager.addStartTab(true);
@@ -610,10 +615,32 @@ public class MainActivity extends AppCompatActivity {
         }
         if (shared != null) {
             String cleaned = browserController.cleanExternalUrl(shared);
-            if (tabManager.addTab(cleaned, true) == null) {
+            Tab created = tabManager.addTab(cleaned, true);
+            if (created == null) {
                 browserController.loadInActiveTab(cleaned);
+                created = getActiveTab();
+            }
+            if (created != null) {
+                applyWebAppIntent(created, intent);
             }
         }
+    }
+
+    /** Marks a tab as a saved web app (standalone-like minimal chrome). */
+    void applyWebAppIntent(@NonNull Tab tab, @Nullable Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        String id = intent.getStringExtra(WebAppController.EXTRA_WEBAPP_ID);
+        if (id == null || id.isEmpty()) {
+            return;
+        }
+        tab.webAppId = id;
+        tab.webAppScope = intent.getStringExtra(
+                WebAppController.EXTRA_WEBAPP_SCOPE);
+        tab.webAppName = intent.getStringExtra(
+                WebAppController.EXTRA_WEBAPP_NAME);
+        browserController.applyStartScreen(tab);
     }
 
     @Override

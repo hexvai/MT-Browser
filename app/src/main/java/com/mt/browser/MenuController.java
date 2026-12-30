@@ -110,9 +110,16 @@ final class MenuController {
                 host.getString(R.string.find_in_page), false, v -> {
             dialog.dismiss(); if (browsing) host.browserController.showFindInPageDialog();
         }));
+        boolean translated = activeMenuTab != null && activeMenuTab.translated;
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_languages,
-                host.getString(R.string.translate_page), false, v -> {
+                host.getString(translated
+                        ? R.string.translate_show_original
+                        : R.string.translate_page), translated, v -> {
             dialog.dismiss(); if (browsing) host.browserController.translateCurrentPage();
+        }));
+        primary.add(new MenuGlassSpec(R.drawable.ic_lucide_languages,
+                host.getString(R.string.translate_selection), false, v -> {
+            dialog.dismiss(); if (browsing) host.browserController.translateSelection();
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_monitor,
                 host.getString(R.string.desktop_site),
@@ -169,6 +176,14 @@ final class MenuController {
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
                 host.getString(R.string.userscripts), false, v -> {
             dialog.dismiss(); host.userscriptManager.show();
+        }));
+        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_book_open,
+                host.getString(R.string.reader_saved), false, v -> {
+            dialog.dismiss(); host.browserController.showSavedArticles();
+        }));
+        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_globe,
+                host.getString(R.string.web_apps), false, v -> {
+            dialog.dismiss(); host.browserController.showWebApps();
         }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_search,
                 host.getString(R.string.search_engine), false, v -> {
@@ -231,6 +246,19 @@ final class MenuController {
                     host.getString(R.string.network_inspector), false, v -> {
                 dialog.dismiss(); host.browserController.showNetworkInspector();
             }));
+            if (activeMenuTab.webAppId != null) {
+                page.add(new MenuGlassSpec(R.drawable.ic_lucide_globe,
+                        host.getString(R.string.webapp_exit), true, v -> {
+                    dialog.dismiss();
+                    host.webAppController.exitWebApp(activeMenuTab);
+                }));
+            } else {
+                page.add(new MenuGlassSpec(R.drawable.ic_lucide_globe,
+                        host.getString(R.string.webapp_install),
+                        activeMenuTab.manifestUrl != null, v -> {
+                    dialog.dismiss(); host.browserController.installWebApp();
+                }));
+            }
             addGlassMenuSection(container, host.getString(R.string.menu_section_page),
                     page, compact, wide);
         }

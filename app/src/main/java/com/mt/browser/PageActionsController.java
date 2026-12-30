@@ -116,23 +116,6 @@ final class PageActionsController {
         host.pageTitle.setText(title);
     }
 
-    void translateCurrentPage() {
-        String url = host.webView == null ? null : host.webView.getUrl();
-        Tab tab = host.getActiveTab();
-        if (url == null || url.isEmpty() || (tab != null && (tab.start || tab.incognito))) {
-            Toast.makeText(host, R.string.no_app, Toast.LENGTH_SHORT).show();
-            return;
-        }
-        try {
-            String target = Locale.getDefault().getLanguage();
-            browser.loadInActiveTab("https://translate.google.com/translate?sl=auto&tl=" + target + "&u="
-                    + URLEncoder.encode(url, "UTF-8"));
-        } catch (Exception e) {
-            android.util.Log.e("MTBrowser", "Could not prepare page translation", e);
-            Toast.makeText(host, R.string.error_unknown, Toast.LENGTH_SHORT).show();
-        }
-    }
-
     void toggleDesktopSite() {
         Tab tab = host.getActiveTab();
         if (tab == null || tab.start || tab.webView.getUrl() == null) {
@@ -234,18 +217,82 @@ final class PageActionsController {
         }
         final String pageUrl = tab.webView.getUrl() == null ? tab.url : tab.webView.getUrl();
         final String domain = host.extractDomain(pageUrl);
+        final boolean incognito = tab.incognito;
         tab.webView.evaluateJavascript(ReaderExtractor.SCRIPT, result -> {
             ReaderHtml.Article article = ReaderExtractor.parse(result, pageUrl, domain);
-            if (article == null) {
-                Toast.makeText(host, R.string.reader_unavailable,
-                        Toast.LENGTH_SHORT).show();
+            if (article != null) {
+                openReader(article, incognito);
                 return;
             }
-            ReaderActivity.pendingArticle = article;
-            ReaderActivity.pendingNightDefault =
-                    host.browserSettings.isNightModeActive();
-            host.startActivity(new Intent(host, ReaderActivity.class));
+            // No clear article structure: try visible-text fallback before
+            // giving up, and say so plainly when even that has too little.
+            tab.webView.evaluateJavascript(ReaderExtractor.FALLBACK_SCRIPT,
+                    fallbackResult -> {
+                        ReaderHtml.Article fallback = ReaderExtractor
+                                .parseFallback(fallbackResult, pageUrl, domain);
+                        if (fallback == null) {
+                            Toast.makeText(host, R.string.reader_unavailable,
+                                    Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        openReader(fallback, incognito);
+                    });
         });
+    }
+
+    private void openReader(ReaderHtml.Article article, boolean incognito) {
+        ReaderActivity.pendingArticle = article;
+        ReaderActivity.pendingIncognito = incognito;
+        ReaderActivity.pendingNightDefault =
+                host.browserSettings.isNightModeActive();
+        host.startActivity(new Intent(host, ReaderActivity.class));
+    }
+
+    /** Saved reader articles list (Phase 4); tap reopens in Reader. */
+    void showSavedArticles() {
+        java.util.List<ReaderLogic.Saved> saved = SavedArticles.list(host);
+        if (saved.isEmpty()) {
+            Toast.makeText(host, R.string.reader_saved_empty,
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        CharSequence[] labels = new CharSequence[saved.size()];
+        for (int i = 0; i < saved.size(); i++) {
+            ReaderHtml.Article a = saved.get(i).article;
+            labels[i] = (a.title.isEmpty() ? a.domain : a.title)
+                    + "\n" + a.domain + " · "
+                    + host.getString(R.string.reader_minutes,
+                            ReaderLogic.readingMinutes(a));
+        }
+        new AlertDialog.Builder(host)
+                .setTitle(R.string.reader_saved)
+                .setItems(labels, (dialog, which) -> {
+                    ReaderLogic.Saved item = saved.get(which);
+                    new AlertDialog.Builder(host)
+                            .setTitle(item.article.title.isEmpty()
+                                    ? item.article.domain : item.article.title)
+                            .setMessage(item.article.url)
+                            .setPositiveButton(R.string.reader_open, (d, w) ->
+                                    openReader(item.article, false))
+                            .setNeutralButton(R.string.reader_export_text, (d, w) ->
+                                    exportArticleText(item.article))
+                            .setNegativeButton(R.string.delete, (d, w) -> {
+                                SavedArticles.delete(host, item.id);
+                                Toast.makeText(host, R.string.reader_deleted,
+                                        Toast.LENGTH_SHORT).show();
+                            })
+                            .show();
+                })
+                .setNegativeButton(R.string.close, null)
+                .show();
+    }
+
+    void exportArticleText(ReaderHtml.Article article) {
+        String name = PdfNames.pdfFileName(article.title, article.domain)
+                .replaceAll("\\.pdf$", ".txt");
+        new InspectorExporter(host,
+                java.util.concurrent.Executors.newSingleThreadExecutor())
+                .saveText(name, ReaderLogic.toPlainText(article));
     }
 
     void showFindInPageDialog() {

@@ -38,6 +38,8 @@ final class ReaderHtml {
         String url = "";
         String domain = "";
         String heroImage = "";
+        /** True when built from visible-text fallback, not structured extraction. */
+        boolean fallback;
         final List<Block> blocks = new ArrayList<>();
 
         int textLength() {
@@ -91,6 +93,12 @@ final class ReaderHtml {
     }
 
     static String buildDocument(Article article, int theme, int fontSizeSp) {
+        return buildDocument(article, theme, fontSizeSp,
+                ReaderLogic.DEFAULT_LINE_SPACING, ReaderLogic.DEFAULT_WIDTH_PX);
+    }
+
+    static String buildDocument(Article article, int theme, int fontSizeSp,
+                                float lineSpacing, int widthPx) {
         String bg;
         String fg;
         String muted;
@@ -113,8 +121,12 @@ final class ReaderHtml {
                 .append("<style>")
                 .append("body{background:").append(bg).append(";color:").append(fg)
                 .append(";font-family:Georgia,'Noto Serif',serif;font-size:").append(size)
-                .append("px;line-height:1.65;margin:0;padding:24px 20px 56px;}")
-                .append("main{max-width:680px;margin:0 auto;}")
+                .append("px;line-height:")
+                .append(String.format(java.util.Locale.US, "%.2f",
+                        ReaderLogic.clampLineSpacing(lineSpacing)))
+                .append(";margin:0;padding:24px 20px 56px;}")
+                .append("main{max-width:").append(ReaderLogic.clampWidth(widthPx))
+                .append("px;margin:0 auto;}")
                 .append("h1{font-family:system-ui,sans-serif;font-size:1.65em;line-height:1.25;")
                 .append("margin:0 0 12px;}")
                 .append(".meta{font-family:system-ui,sans-serif;font-size:.82em;color:")
@@ -150,6 +162,10 @@ final class ReaderHtml {
         }
         if (meta.length() > 0) {
             html.append("<p class=\"meta\">").append(meta).append("</p>");
+        }
+        if (article.fallback) {
+            html.append("<p class=\"meta\">Simplified extraction: this page "
+                    + "did not expose a clear article structure.</p>");
         }
         String hero = safeHttpUrl(article.heroImage);
         if (!hero.isEmpty()) {

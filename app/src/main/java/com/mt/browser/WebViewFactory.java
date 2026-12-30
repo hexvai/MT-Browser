@@ -160,6 +160,10 @@ final class WebViewFactory {
                 if (request.isForMainFrame() && cleanNavigation(view, target.toString())) {
                     return true;
                 }
+                if (request.isForMainFrame()
+                        && leaveWebAppScope(view, target.toString())) {
+                    return true;
+                }
                 return host.browserController.handleUri(target);
             }
 
@@ -171,6 +175,9 @@ final class WebViewFactory {
                     return true;
                 }
                 if (cleanNavigation(view, url)) {
+                    return true;
+                }
+                if (leaveWebAppScope(view, url)) {
                     return true;
                 }
                 return host.browserController.handleUri(Uri.parse(url));
@@ -251,6 +258,9 @@ final class WebViewFactory {
                     tab.mainPageUrl = url;
                     tab.title = "";
                     tab.cosmeticInjected = false;
+                    tab.translated = false;
+                    tab.translatedLang = null;
+                    tab.manifestUrl = null;
                     tab.pageHost = host.extractDomain(url);
                     tab.preview = null;
                     tab.previewUnavailable = false;
@@ -322,6 +332,7 @@ final class WebViewFactory {
                 if (tab != null) {
                     // Preview off the tab-switch path: capture once loaded.
                     host.tabManager.schedulePreviewCapture(tab);
+                    host.webAppController.detectManifest(tab);
                 }
             }
 
@@ -901,6 +912,29 @@ final class WebViewFactory {
         }
     }
 
+
+    /**
+     * Standalone web-app scope: a main-frame navigation outside the app's
+     * scope opens in a normal tab instead of leaving the app shell.
+     * Server redirects do not pass through shouldOverrideUrlLoading, so a
+     * redirect out of scope stays in the tab (documented limit).
+     */
+    private boolean leaveWebAppScope(@NonNull WebView view, @NonNull String url) {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            return false;
+        }
+        Tab tab = host.tabManager.findTab(view);
+        if (tab == null || tab.webAppScope == null || tab.webAppScope.isEmpty()
+                || WebAppLogic.inScope(url, tab.webAppScope)) {
+            return false;
+        }
+        host.runOnUiThread(() -> {
+            if (host.tabManager.addTab(url, true) == null) {
+                host.browserController.loadInActiveTab(url);
+            }
+        });
+        return true;
+    }
 
     /** Records the main page being loaded, for SSL-error matching. */
     private void trackMainPage(@NonNull WebView view, String url) {
