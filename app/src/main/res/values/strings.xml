@@ -193,7 +193,7 @@
     <string name="inspector_clear">Clear</string>
     <string name="inspector_search_hint">Search URL, method or type</string>
     <string name="inspector_search_in_response">Search in response</string>
-    <string name="inspector_note">Memory only, cleared on navigation. Decrypted data shows only when the site\'s own JavaScript decrypts it — keys are never guessed.</string>
+    <string name="inspector_note">Memory only, per-page sessions in History. Decrypted data shows only when the site\'s own JavaScript decrypts it — keys are never guessed.</string>
     <string name="inspector_empty">No API requests captured yet.\nReload the page or use the site, then reopen.</string>
     <string name="inspector_copied">Copied</string>
     <string name="inspector_saved">Saved to Downloads: %1$s</string>

@@ -21,7 +21,7 @@ final class InspectorLogic {
     }
 
     enum Kind {
-        EMPTY, JSON, ENCRYPTED, BASE64, HEX, TEXT
+        EMPTY, JSON, ENCRYPTED, BASE64, HEX, HTML, XML, TEXT
     }
 
     static final class Classification {
@@ -64,6 +64,17 @@ final class InspectorLogic {
                                 + "\" — decrypted not accessible", null, field);
             }
             return new Classification(Kind.JSON, "Plain JSON", null, null);
+        }
+        String lowerHead = trimmed.substring(0, Math.min(512, trimmed.length()))
+                .toLowerCase(Locale.ROOT);
+        String ctLower = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
+        if (lowerHead.startsWith("<!doctype html") || lowerHead.startsWith("<html")
+                || ctLower.contains("text/html") && trimmed.startsWith("<")) {
+            return new Classification(Kind.HTML, "HTML", null, null);
+        }
+        if (lowerHead.startsWith("<?xml")
+                || (ctLower.contains("xml") && trimmed.startsWith("<"))) {
+            return new Classification(Kind.XML, "XML", null, null);
         }
         String compact = stripWhitespace(trimmed);
         if (compact.startsWith(SALTED_B64_PREFIX) && isBase64(compact)) {
@@ -641,13 +652,27 @@ final class InspectorLogic {
         final String key;       // object key, [i] for array items, "" for root
         final JsonNode node;
         final boolean expanded;
+        /** Non-null for a "show more children" pseudo-row: parent path. */
+        final String showMoreFor;
+        final int hiddenCount;
 
         TreeRow(String path, int depth, String key, JsonNode node, boolean expanded) {
+            this(path, depth, key, node, expanded, null, 0);
+        }
+
+        TreeRow(String path, int depth, String key, JsonNode node, boolean expanded,
+                String showMoreFor, int hiddenCount) {
             this.path = path;
             this.depth = depth;
             this.key = key;
             this.node = node;
             this.expanded = expanded;
+            this.showMoreFor = showMoreFor;
+            this.hiddenCount = hiddenCount;
+        }
+
+        boolean isShowMore() {
+            return showMoreFor != null;
         }
 
         /** Short value summary shown on the row. */
@@ -672,17 +697,34 @@ final class InspectorLogic {
      * containers show children; everything else is collapsed. Capped.
      */
     static List<TreeRow> flattenTree(JsonNode root, Set<String> expandedPaths) {
+        return flattenTree(root, expandedPaths, null, MAX_TREE_ROWS);
+    }
+
+    /**
+     * Lazy flattening for large JSON: each expanded container renders at
+     * most {@code childLimits[path]} children (default
+     * {@link #DEFAULT_CHILD_LIMIT}); the rest collapse behind a show-more
+     * pseudo-row. Children of collapsed containers are never walked.
+     */
+    static final int DEFAULT_CHILD_LIMIT = 100;
+
+    static List<TreeRow> flattenTree(JsonNode root, Set<String> expandedPaths,
+                                     java.util.Map<String, Integer> childLimits,
+                                     int maxRows) {
         List<TreeRow> rows = new ArrayList<>();
         if (root != null) {
-            flattenInto(root, "$", 0, "", expandedPaths, rows, true);
+            flattenInto(root, "$", 0, "", expandedPaths, childLimits,
+                    Math.max(1, maxRows), rows, true);
         }
         return rows;
     }
 
     private static void flattenInto(JsonNode node, String path, int depth, String key,
-                                    Set<String> expandedPaths, List<TreeRow> rows,
+                                    Set<String> expandedPaths,
+                                    java.util.Map<String, Integer> childLimits,
+                                    int maxRows, List<TreeRow> rows,
                                     boolean isRoot) {
-        if (rows.size() >= MAX_TREE_ROWS) {
+        if (rows.size() >= maxRows) {
             return;
         }
         boolean expanded = node.isContainer()
@@ -691,18 +733,28 @@ final class InspectorLogic {
         if (!expanded) {
             return;
         }
-        for (int i = 0; i < node.values.size(); i++) {
-            if (rows.size() >= MAX_TREE_ROWS) {
+        int limit = childLimits == null ? Integer.MAX_VALUE
+                : childLimits.getOrDefault(path, DEFAULT_CHILD_LIMIT);
+        int shown = Math.min(node.values.size(), Math.max(1, limit));
+        for (int i = 0; i < shown; i++) {
+            if (rows.size() >= maxRows) {
                 return;
             }
             if (node.type == JsonNode.Type.OBJECT) {
                 String childKey = node.keys.get(i);
                 flattenInto(node.values.get(i), path + "." + childKey,
-                        depth + 1, childKey, expandedPaths, rows, false);
+                        depth + 1, childKey, expandedPaths, childLimits,
+                        maxRows, rows, false);
             } else {
                 flattenInto(node.values.get(i), path + "[" + i + "]",
-                        depth + 1, "[" + i + "]", expandedPaths, rows, false);
+                        depth + 1, "[" + i + "]", expandedPaths, childLimits,
+                        maxRows, rows, false);
             }
+        }
+        int hidden = node.values.size() - shown;
+        if (hidden > 0 && rows.size() < maxRows) {
+            rows.add(new TreeRow(path + "#more", depth + 1, "", node, false,
+                    path, hidden));
         }
     }
 

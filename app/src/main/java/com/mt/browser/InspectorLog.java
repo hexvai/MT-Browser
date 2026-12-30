@@ -31,6 +31,9 @@ final class InspectorLog {
     static final long CORRELATE_WINDOW_MS = 30_000L;
     /** Intercept placeholder merges with its JS entry within this window. */
     static final long MERGE_WINDOW_MS = 15_000L;
+    static final int MAX_CRYPTO_EVENTS = 200;
+    static final int MAX_SESSIONS = 10;
+    static final long MAX_SESSIONS_CHARS = 12L * 1024 * 1024;
 
     enum Source { FETCH, XHR, INTERCEPT, DECRYPTED, DECODED }
 
@@ -57,11 +60,27 @@ final class InspectorLog {
         volatile String decryptedBody;
         /** e.g. "CryptoJS AES.decrypt", "JSON.parse", "WebCrypto subtle.decrypt". */
         volatile String decryptedVia;
+        /** JS-measured duration, -1 when unknown (intercept entries). */
+        final long durationMs;
+        /** Network error text (fetch reject / XHR error/timeout/abort). */
+        final String error;
+        /** Declared Content-Length, -1 when absent. */
+        final long contentLength;
 
         Entry(long seq, long timeMillis, String url, String method, int status,
               Source source, String requestHeaders, String responseHeaders,
               String requestBody, String responseBody, String contentType,
               long responseSize, boolean truncated) {
+            this(seq, timeMillis, url, method, status, source, requestHeaders,
+                    responseHeaders, requestBody, responseBody, contentType,
+                    responseSize, truncated, -1L, null, -1L);
+        }
+
+        Entry(long seq, long timeMillis, String url, String method, int status,
+              Source source, String requestHeaders, String responseHeaders,
+              String requestBody, String responseBody, String contentType,
+              long responseSize, boolean truncated, long durationMs,
+              String error, long contentLength) {
             this.seq = seq;
             this.timeMillis = timeMillis;
             this.url = url == null ? "" : url;
@@ -76,9 +95,11 @@ final class InspectorLog {
             this.responseSize = responseSize;
             this.truncated = truncated
                     || (responseBody != null && responseBody.length() > MAX_BODY_CHARS);
-            this.classification = source == Source.DECRYPTED || source == Source.DECODED
-                    ? InspectorLogic.classify(this.responseBody, contentType)
-                    : InspectorLogic.classify(this.responseBody, contentType);
+            this.classification = InspectorLogic.classify(
+                    this.responseBody, contentType);
+            this.durationMs = durationMs;
+            this.error = error;
+            this.contentLength = contentLength;
         }
 
         boolean isApi() {
@@ -106,6 +127,8 @@ final class InspectorLog {
                 case ENCRYPTED: return "Encrypted";
                 case BASE64: return "Base64";
                 case HEX: return "Hex";
+                case HTML: return "HTML";
+                case XML: return "XML";
                 case EMPTY: return source == Source.INTERCEPT ? "No body" : "Empty";
                 default: return "Text";
             }
@@ -129,11 +152,85 @@ final class InspectorLog {
         }
     }
 
+    /**
+     * One observable crypto/encoding activity from page JS. Never carries
+     * key or IV material — only operation, algorithm/config names, sizes
+     * and (for decrypt) a short plaintext preview the site produced.
+     */
+    static final class CryptoEvent {
+        final long seq;
+        final long timeMillis;
+        /** "Decrypted", "Captured" or "Inferred". */
+        final String label;
+        /** e.g. "CryptoJS AES.decrypt", "WebCrypto subtle.importKey". */
+        final String operation;
+        final String detail;
+        final long inputLength;
+        final long outputLength;
+        final String preview;
+        /** Correlated network entry seq, -1 when none. */
+        volatile long entrySeq = -1;
+
+        CryptoEvent(long seq, long timeMillis, String label, String operation,
+                    String detail, long inputLength, long outputLength,
+                    String preview) {
+            this.seq = seq;
+            this.timeMillis = timeMillis;
+            this.label = label;
+            this.operation = operation;
+            this.detail = detail;
+            this.inputLength = inputLength;
+            this.outputLength = outputLength;
+            this.preview = preview == null ? null
+                    : preview.length() > 2000 ? preview.substring(0, 2000) : preview;
+        }
+
+        long storedChars() {
+            return (detail == null ? 0 : detail.length())
+                    + (preview == null ? 0 : preview.length()) + 64;
+        }
+    }
+
+    /** One page-load capture session (current or archived). Memory only. */
+    static final class Session {
+        final long id;
+        final String pageUrl;
+        final long startedAt;
+        volatile long endedAt;
+        final List<Entry> entries;          // newest first snapshot
+        final List<CryptoEvent> crypto;     // newest first snapshot
+        final boolean current;
+
+        Session(long id, String pageUrl, long startedAt, long endedAt,
+                List<Entry> entries, List<CryptoEvent> crypto, boolean current) {
+            this.id = id;
+            this.pageUrl = pageUrl == null ? "" : pageUrl;
+            this.startedAt = startedAt;
+            this.endedAt = endedAt;
+            this.entries = entries;
+            this.crypto = crypto;
+            this.current = current;
+        }
+
+        long storedChars() {
+            long total = 0;
+            for (Entry e : entries) total += e.storedChars();
+            for (CryptoEvent c : crypto) total += c.storedChars();
+            return total;
+        }
+    }
+
     /** Newest first. Guarded by itself. */
     private final ArrayDeque<Entry> entries = new ArrayDeque<>();
     private long nextSeq = 1;
     private long totalChars;
     volatile boolean paused;
+    private final ArrayDeque<CryptoEvent> cryptoEvents = new ArrayDeque<>();
+    private final ArrayDeque<Session> pastSessions = new ArrayDeque<>();
+    private long sessionIdSeq = 1;
+    private long currentSessionId = 1;
+    private String currentPageUrl = "";
+    private long currentStartedAt = System.currentTimeMillis();
 
     // ------------------------------------------------------------- recording
 
@@ -160,6 +257,145 @@ final class InspectorLog {
                     responseBody, contentType, responseSize, truncated);
             pushLocked(entry);
             return entry;
+        }
+    }
+
+    Entry addApi(String url, String method, int status, Source source,
+                 String requestHeaders, String responseHeaders,
+                 String requestBody, String responseBody, String contentType,
+                 long responseSize, boolean truncated, long timeMillis,
+                 long durationMs, String error, long contentLength) {
+        if (paused || !isRecordable(url)) {
+            return null;
+        }
+        synchronized (entries) {
+            Entry placeholder = findPlaceholderLocked(url, timeMillis);
+            if (placeholder != null) {
+                entries.remove(placeholder);
+                totalChars -= placeholder.storedChars();
+            }
+            Entry entry = new Entry(nextSeq++, timeMillis, url, method, status,
+                    source, requestHeaders, responseHeaders, requestBody,
+                    responseBody, contentType, responseSize, truncated,
+                    durationMs, error, contentLength);
+            pushLocked(entry);
+            return entry;
+        }
+    }
+
+    /** Records observable crypto activity (never key material). */
+    CryptoEvent addCrypto(String label, String operation, String detail,
+                          long inputLength, long outputLength, String preview,
+                          long timeMillis) {
+        if (paused || operation == null) {
+            return null;
+        }
+        synchronized (entries) {
+            CryptoEvent event = new CryptoEvent(nextSeq++, timeMillis,
+                    label == null ? "Captured" : label, operation,
+                    detail == null ? null
+                            : detail.length() > 512 ? detail.substring(0, 512) : detail,
+                    inputLength, outputLength, preview);
+            // Correlate to most recent encrypted/API entry.
+            for (Entry entry : entries) {
+                if (timeMillis - entry.timeMillis > CORRELATE_WINDOW_MS) {
+                    break;
+                }
+                if (entry.isApi()) {
+                    event.entrySeq = entry.seq;
+                    break;
+                }
+            }
+            cryptoEvents.addFirst(event);
+            while (cryptoEvents.size() > MAX_CRYPTO_EVENTS) {
+                cryptoEvents.removeLast();
+            }
+            return event;
+        }
+    }
+
+    List<CryptoEvent> cryptoSnapshot() {
+        synchronized (entries) {
+            return new ArrayList<>(cryptoEvents);
+        }
+    }
+
+    /**
+     * Main-frame navigation: archive the current capture as a past
+     * session (when it captured anything) and start a fresh one.
+     */
+    void newSession(String pageUrl, long timeMillis) {
+        synchronized (entries) {
+            if (!entries.isEmpty() || !cryptoEvents.isEmpty()) {
+                pastSessions.addFirst(new Session(currentSessionId,
+                        currentPageUrl, currentStartedAt, timeMillis,
+                        new ArrayList<>(entries),
+                        new ArrayList<>(cryptoEvents), false));
+                evictSessionsLocked();
+            }
+            entries.clear();
+            cryptoEvents.clear();
+            totalChars = 0;
+            currentSessionId = ++sessionIdSeq;
+            currentPageUrl = pageUrl == null ? "" : pageUrl;
+            currentStartedAt = timeMillis;
+        }
+    }
+
+    private void evictSessionsLocked() {
+        while (pastSessions.size() > MAX_SESSIONS) {
+            pastSessions.removeLast();
+        }
+        long total = 0;
+        for (Session session : pastSessions) {
+            total += session.storedChars();
+        }
+        while (total > MAX_SESSIONS_CHARS && pastSessions.size() > 1) {
+            total -= pastSessions.removeLast().storedChars();
+        }
+    }
+
+    /** Current session first, then past sessions newest-first. */
+    List<Session> sessions() {
+        synchronized (entries) {
+            List<Session> out = new ArrayList<>();
+            out.add(new Session(currentSessionId, currentPageUrl,
+                    currentStartedAt, System.currentTimeMillis(),
+                    new ArrayList<>(entries), new ArrayList<>(cryptoEvents),
+                    true));
+            out.addAll(pastSessions);
+            return out;
+        }
+    }
+
+    void clearSession(long sessionId) {
+        synchronized (entries) {
+            if (sessionId == currentSessionId) {
+                entries.clear();
+                cryptoEvents.clear();
+                totalChars = 0;
+                currentStartedAt = System.currentTimeMillis();
+            } else {
+                pastSessions.removeIf(s -> s.id == sessionId);
+            }
+        }
+    }
+
+    void clearHistory() {
+        synchronized (entries) {
+            pastSessions.clear();
+        }
+    }
+
+    String currentPageUrl() {
+        synchronized (entries) {
+            return currentPageUrl;
+        }
+    }
+
+    long currentStartedAt() {
+        synchronized (entries) {
+            return currentStartedAt;
         }
     }
 
@@ -210,6 +446,11 @@ final class InspectorLog {
         }
         String capped = trimmed.length() > MAX_BODY_CHARS
                 ? trimmed.substring(0, MAX_BODY_CHARS) : trimmed;
+        // JSON.parse of the encrypted envelope itself is not plaintext.
+        if (!decoded && InspectorLogic.classify(capped, null).kind
+                == InspectorLogic.Kind.ENCRYPTED) {
+            return null;
+        }
         synchronized (entries) {
             if (!decoded && repeatsCapturedBodyLocked(capped, timeMillis)) {
                 return null;
@@ -308,6 +549,7 @@ final class InspectorLog {
     void clear() {
         synchronized (entries) {
             entries.clear();
+            cryptoEvents.clear();
             totalChars = 0;
         }
     }

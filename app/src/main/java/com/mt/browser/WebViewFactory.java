@@ -182,7 +182,7 @@ final class WebViewFactory {
                     tab.pageHost = host.extractDomain(request.getUrl().toString());
                     tab.clearBlocked();
                     tab.resources.clear();
-                    tab.inspector.clear();
+                    tab.inspector.newSession(request.getUrl().toString(), System.currentTimeMillis());
                     host.browserController.notifyBlockedCountChanged();
                     if (tab.sniffer != null) {
                         // New top-level navigation: reset here, in request order, so the new
@@ -771,9 +771,10 @@ final class WebViewFactory {
                     if (header.getKey() == null) {
                         continue;
                     }
+                    // Stored memory-only; sensitive values masked at
+                    // display/export time by InspectorTools.
                     formatted.append(header.getKey()).append(": ")
-                            .append("cookie".equalsIgnoreCase(header.getKey())
-                                    ? "•••" : header.getValue())
+                            .append(header.getValue())
                             .append('\n');
                     if (formatted.length() > InspectorLog.MAX_HEADER_CHARS) {
                         break;

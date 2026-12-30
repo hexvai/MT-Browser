@@ -91,8 +91,10 @@ public class InspectorLogicTest {
     public void emptyAndText() {
         assertEquals(InspectorLogic.Kind.EMPTY,
                 InspectorLogic.classify("  ", null).kind);
-        assertEquals(InspectorLogic.Kind.TEXT,
+        assertEquals(InspectorLogic.Kind.HTML,
                 InspectorLogic.classify("<html>hi</html>", "text/html").kind);
+        assertEquals(InspectorLogic.Kind.TEXT,
+                InspectorLogic.classify("plain words here", "text/plain").kind);
     }
 
     @Test
