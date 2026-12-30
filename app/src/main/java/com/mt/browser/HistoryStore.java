@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public final class HistoryStore {
+public final class HistoryStore implements Repositories.HistoryRepository {
 
     private static final String DATABASE_NAME = "history.db";
     private static final int DATABASE_VERSION = 1;

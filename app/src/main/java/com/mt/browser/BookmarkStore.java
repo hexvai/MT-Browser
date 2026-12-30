@@ -14,7 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** Persists the start screen's bookmark list as JSON in SharedPreferences. */
-public final class BookmarkStore {
+public final class BookmarkStore implements Repositories.BookmarkRepository {
 
     /** One editable bookmark shown on the start screen. */
     public static final class Bookmark {

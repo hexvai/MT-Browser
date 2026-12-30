@@ -121,19 +121,20 @@ public class MainActivity extends AppCompatActivity {
     ImageButton btnGo;
     ImageButton btnBookmark;
     View floatingMedia;
-    private TextView floatingMediaBadge;
-    private ImageView floatingMediaIcon;
-    private FloatingButtonLogic.Mode floatingMode = FloatingButtonLogic.Mode.HIDDEN;
-    private boolean keyboardOpen;
-    private View incognitoChip;
-    private float floatingDownRawX, floatingDownRawY, floatingStartX, floatingStartY;
-    private boolean floatingMoved;
-    private int floatingRestoreRetries;
-    private int lastMediaBadgeCount;
+    View incognitoChip;
     final BrowserSettings browserSettings = new BrowserSettings(this);
     final MenuController menuController = new MenuController(this);
     final SettingsExtras settingsExtras = new SettingsExtras(this);
-    private String lastClipboardHash;
+    // Phase 0 extracted controllers. Constructors only store the host reference;
+    // no Context/SharedPreferences access before attachBaseContext (see ARCHITECTURE.md).
+    final ChromeController chromeController = new ChromeController(this);
+    final HomeController homeController = new HomeController(this);
+    final BackupController backupController = new BackupController(this);
+    final CookieController cookieController = new CookieController(this);
+    final FloatingButtonController floatingButtonController = new FloatingButtonController(this);
+    final ErrorPageController errorPageController = new ErrorPageController(this);
+    final LinkMenuController linkMenuController = new LinkMenuController(this);
+    final UiHelpers uiHelpers = new UiHelpers(this);
     AdBlocker adBlocker;
     MediaSniffer mediaSniffer;
     /** Cached private WebKit profile once the provider has created it in this process. */
@@ -143,7 +144,7 @@ public class MainActivity extends AppCompatActivity {
     View browserTopBar;
     LinearLayout btnTabs;
     View startScreen;
-    private View bottomNavigation;
+    View bottomNavigation;
     View bottomToolbar;
     TextView pageTitle;
     ImageButton btnBack;
@@ -157,34 +158,14 @@ public class MainActivity extends AppCompatActivity {
 
     // Modern tab overview switcher.
 
-    /** Which data set a pending export/import file picker is for. */
-    enum BackupTarget { BOOKMARKS, HISTORY }
 
-    private BackupTarget pendingExportTarget;
-    private BackupTarget pendingImportTarget;
-    private final java.util.concurrent.ExecutorService backupExecutor =
-            java.util.concurrent.Executors.newSingleThreadExecutor();
-
-    private final ActivityResultLauncher<String> backupExportLauncher =
+    final ActivityResultLauncher<String> backupExportLauncher =
             registerForActivityResult(new ActivityResultContracts.CreateDocument("application/json"),
-                    uri -> {
-                        BackupTarget target = pendingExportTarget;
-                        pendingExportTarget = null;
-                        if (uri == null || target == null) {
-                            return;
-                        }
-                        exportBackup(target, uri);
-                    });
+                    uri -> backupController.onExportResult(uri));
 
-    private final ActivityResultLauncher<String[]> backupImportLauncher =
-            registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
-                BackupTarget target = pendingImportTarget;
-                pendingImportTarget = null;
-                if (uri == null || target == null) {
-                    return;
-                }
-                importBackup(target, uri);
-            });
+    final ActivityResultLauncher<String[]> backupImportLauncher =
+            registerForActivityResult(new ActivityResultContracts.OpenDocument(),
+                    uri -> backupController.onImportResult(uri));
 
     private final ActivityResultLauncher<Intent> downloadsLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(),
@@ -264,7 +245,7 @@ public class MainActivity extends AppCompatActivity {
         browserSettings.applyThemeMode();
         setContentView(R.layout.activity_main);
 
-        updateSystemBarAppearance();
+        chromeController.updateSystemBarAppearance();
 
         browserRoot = findViewById(R.id.browserRoot);
         fullscreenContainer = findViewById(R.id.fullscreenContainer);
@@ -293,33 +274,29 @@ public class MainActivity extends AppCompatActivity {
             btnBookmark.setOnClickListener(v -> browserController.toggleBookmarkForCurrentPage());
         }
         floatingMedia = findViewById(R.id.floatingMedia);
-        floatingMediaBadge = findViewById(R.id.floatingMediaBadge);
-        floatingMediaIcon = findViewById(R.id.floatingMediaIcon);
+        floatingButtonController.bindViews();
         // Hide the floating button while the keyboard is open.
         ViewCompat.setOnApplyWindowInsetsListener(
                 findViewById(android.R.id.content), (v, insets) -> {
-                    boolean open = insets.isVisible(WindowInsetsCompat.Type.ime());
-                    if (open != keyboardOpen) {
-                        keyboardOpen = open;
-                        updateFloatingMediaVisibility();
-                    }
+                    floatingButtonController.setKeyboardOpen(
+                            insets.isVisible(WindowInsetsCompat.Type.ime()));
                     return insets;
                 });
         incognitoChip = findViewById(R.id.incognitoChip);
         View btnMore = findViewById(R.id.btnMore);
 
         applyCookieSettings();
-        setupFloatingMediaButton();
+        floatingButtonController.setupFloatingMediaButton();
 
         browserController.setupUrlBar();
         setupAdBlocker();
         browserController.setupStartScreen();
-        setupBottomNavigation();
+        chromeController.setupBottomNavigation();
 
         btnGo.setOnClickListener(v -> browserController.onGoClicked());
         btnTabs.setOnClickListener(v -> tabManager.showTabsDialog());
         btnMore.setOnClickListener(v -> menuController.showMainMenu());
-        setupScreenshotChrome();
+        chromeController.setupScreenshotChrome();
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -384,7 +361,7 @@ public class MainActivity extends AppCompatActivity {
         }
         browserController.updateGoButton();
         updateIncognitoChip();
-        applyResponsiveLayout();
+        chromeController.applyResponsiveLayout();
         applyToolbarPosition();
         applyHomeCustomize();
         if (!browserSettings.onboardingShown()) {
@@ -400,292 +377,15 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** Moves the bottom nav toolbar to the top (below the address bar) or back. */
-    void applyToolbarPosition() {
-        if (!(browserRoot instanceof android.widget.LinearLayout)) {
-            return;
-        }
-        android.widget.LinearLayout root = (android.widget.LinearLayout) browserRoot;
-        View toolbar = bottomToolbar;
-        View nav = bottomNavigation;
-        if (toolbar == null) {
-            return;
-        }
-        root.removeView(toolbar);
-        if (nav != null) {
-            root.removeView(nav);
-        }
-        if (browserSettings.isToolbarTop()) {
-            int index = Math.min(2, root.getChildCount());
-            root.addView(toolbar, index);
-            if (nav != null) {
-                root.addView(nav, index + 1);
-            }
-        } else {
-            root.addView(toolbar);
-            if (nav != null) {
-                root.addView(nav);
-            }
-        }
-    }
 
-    /** Wallpaper, visibility toggles and search position for the home screen. */
-    void applyHomeCustomize() {
-        if (startScreen == null) {
-            return;
-        }
-        View logo = findViewById(R.id.homeHero);
-        if (logo != null) {
-            logo.setVisibility(browserSettings.homeShowLogo() ? View.VISIBLE : View.GONE);
-        }
-        View grid = findViewById(R.id.bookmarksGrid);
-        if (grid != null) {
-            grid.setVisibility(browserSettings.homeShowSpeedDial()
-                    ? View.VISIBLE : View.GONE);
-        }
-        View search = startUrlBar == null ? null : (View) startUrlBar.getParent();
-        if (search != null) {
-            search.setVisibility(browserSettings.homeShowSearch()
-                    ? View.VISIBLE : View.GONE);
-        }
-        View content = findViewById(R.id.startContent);
-        if (content != null) {
-            int position = browserSettings.homeSearchPosition();
-            int top = position == 0 ? dp(8) : position == 2 ? dp(320) : dp(8);
-            content.setPadding(content.getPaddingLeft(), top,
-                    content.getPaddingRight(), content.getPaddingBottom());
-        }
-        String wallpaper = browserSettings.homeWallpaper();
-        if (wallpaper != null && new java.io.File(wallpaper).isFile()) {
-            android.graphics.Bitmap bitmap =
-                    android.graphics.BitmapFactory.decodeFile(wallpaper);
-            if (bitmap != null) {
-                android.graphics.drawable.BitmapDrawable drawable =
-                        new android.graphics.drawable.BitmapDrawable(getResources(), bitmap);
-                // Scrim over wallpaper keeps text readable in both themes.
-                android.graphics.drawable.ColorDrawable scrim =
-                        new android.graphics.drawable.ColorDrawable(0x66000000);
-                startScreen.setBackground(new android.graphics.drawable.LayerDrawable(
-                        new android.graphics.drawable.Drawable[]{drawable, scrim}));
-                return;
-            }
-        }
-        startScreen.setBackgroundColor(resolveThemeColor(
-                com.google.android.material.R.attr.colorSurface));
-    }
 
-    /** Clipboard link suggestion, shown once per clipboard content. */
-    void maybeShowClipboardLink() {
-        if (!browserSettings.isClipboardSuggestionEnabled() || !hasWindowFocus()) {
-            return;
-        }
-        Tab active = getActiveTab();
-        if (active != null && active.incognito) {
-            return;
-        }
-        android.content.ClipboardManager clipboard = (android.content.ClipboardManager)
-                getSystemService(CLIPBOARD_SERVICE);
-        if (clipboard == null || !clipboard.hasPrimaryClip()) {
-            return;
-        }
-        android.content.ClipData clip = clipboard.getPrimaryClip();
-        if (clip == null || clip.getItemCount() == 0) {
-            return;
-        }
-        CharSequence text = clip.getItemAt(0).coerceToText(this);
-        String url = ClipboardLinks.extract(text == null ? null : text.toString());
-        if (url == null) {
-            return;
-        }
-        String hash = String.valueOf(url.hashCode());
-        if (hash.equals(lastClipboardHash)) {
-            return;
-        }
-        if (active != null && url.equals(active.url)) {
-            return;
-        }
-        lastClipboardHash = hash;
-        com.google.android.material.snackbar.Snackbar.make(
-                        findViewById(android.R.id.content),
-                        getString(R.string.clipboard_open_link) + " "
-                                + ClipboardLinks.hostOf(url),
-                        com.google.android.material.snackbar.Snackbar.LENGTH_LONG)
-                .setAction(R.string.open, v -> {
-                    Tab current = getActiveTab();
-                    if (current == null || current.start) {
-                        browserController.loadInActiveTab(url);
-                    } else if (tabManager.addTab(url, true) == null) {
-                        browserController.loadInActiveTab(url);
-                    }
-                })
-                .show();
-    }
 
-    /** Asks before closing the app so a stray back press never drops the user out. */
-    void confirmExit() {
-        if (isFinishing()) {
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.exit_title)
-                .setMessage(R.string.exit_message)
-                .setPositiveButton(R.string.exit, (dialog, which) -> {
-                    if (browserSettings.isClearCookiesOnExit()) {
-                        CookieManager.getInstance().removeAllCookies(cleared -> {
-                            CookieManager.getInstance().flush();
-                            finish();
-                        });
-                    } else {
-                        finish();
-                    }
-                })
-                .setNegativeButton(R.string.cancel, null)
-                .show();
-    }
 
-    /** Screenshot-style chrome: shield/title/refresh on top,
-     *  back/forward/home/tabs/menu at the bottom while browsing. */
-    private void setupScreenshotChrome() {
-        if (btnShield != null) {
-            btnShield.setOnClickListener(v -> {
-                if (adBlocker == null) {
-                    return;
-                }
-                boolean enabled = adBlocker.toggle();
-                browserController.updateShieldIcon();
-                Toast.makeText(this, getString(R.string.adblock) + ": "
-                        + getString(enabled ? R.string.state_on : R.string.state_off),
-                        Toast.LENGTH_SHORT).show();
-            });
-        }
-        if (pageTitle != null) {
-            pageTitle.setOnClickListener(v -> {
-                pageTitle.setVisibility(View.GONE);
-                urlBar.setVisibility(View.VISIBLE);
-                urlBar.requestFocus();
-                urlBar.selectAll();
-                browserController.showKeyboard(urlBar);
-                browserController.updateGoButton();
-            });
-        }
-        if (btnBack != null) {
-            btnBack.setOnClickListener(v -> {
-                if (webView != null && webView.canGoBack()) {
-                    webView.goBack();
-                    return;
-                }
-                // On the first page of a popup tab, Back returns to its opener.
-                Tab active = getActiveTab();
-                if (tabManager.canReturnToOpener(active)) {
-                    tabManager.closePopupToOpener(active);
-                }
-            });
-        }
-        if (btnForward != null) {
-            btnForward.setOnClickListener(v -> {
-                if (webView != null && webView.canGoForward()) {
-                    webView.goForward();
-                }
-            });
-        }
-        View btnHomeBottom = findViewById(R.id.btnHomeBottom);
-        if (btnHomeBottom != null) {
-            btnHomeBottom.setOnClickListener(v -> browserController.showStartForActiveTab());
-        }
-        browserController.updateShieldIcon();
-        updateNavButtons();
-    }
 
-    void updateNavButtons() {
-        boolean canGoBack = webView != null && webView.canGoBack();
-        boolean canPopupBack = !canGoBack && tabManager.canReturnToOpener(getActiveTab());
-        if (btnBack != null) {
-            btnBack.setAlpha((canGoBack || canPopupBack) ? 1f : 0.35f);
-        }
-        if (btnForward != null) {
-            boolean can = webView != null && webView.canGoForward();
-            btnForward.setAlpha(can ? 1f : 0.35f);
-        }
-    }
 
-    private void setupBottomNavigation() {
-        findViewById(R.id.navHome).setOnClickListener(v -> {
-            setBottomNavActive(R.id.navHome);
-            browserController.showStartForActiveTab();
-        });
-        findViewById(R.id.navTabs).setOnClickListener(v -> {
-            setBottomNavActive(R.id.navTabs);
-            tabManager.showTabsDialog();
-        });
-        findViewById(R.id.navDownloads).setOnClickListener(v -> {
-            setBottomNavActive(R.id.navDownloads);
-            openDownloads();
-        });
-        findViewById(R.id.navMenu).setOnClickListener(v -> {
-            setBottomNavActive(R.id.navMenu);
-            menuController.showMainMenu();
-        });
-        setBottomNavActive(R.id.navHome);
-    }
 
-    void setBottomNavActive(int selectedId) {
-        int[] itemIds = {R.id.navHome, R.id.navTabs, R.id.navDownloads, R.id.navMenu};
-        int[] iconIds = {R.id.navHomeIcon, R.id.navTabsIcon,
-                R.id.navDownloadsIcon, R.id.navMenuIcon};
-        int[] labelIds = {R.id.navHomeLabel, R.id.navTabsLabel,
-                R.id.navDownloadsLabel, R.id.navMenuLabel};
-        int[] indicatorIds = {R.id.navHomeIndicator, R.id.navTabsIndicator,
-                R.id.navDownloadsIndicator, R.id.navMenuIndicator};
-        int activeColor = resolveThemeColor(com.google.android.material.R.attr.colorPrimary);
-        int inactiveColor = resolveThemeColor(
-                com.google.android.material.R.attr.colorOnSurfaceVariant);
-        for (int i = 0; i < itemIds.length; i++) {
-            boolean active = itemIds[i] == selectedId;
-            ImageView icon = findViewById(iconIds[i]);
-            TextView label = findViewById(labelIds[i]);
-            View indicator = findViewById(indicatorIds[i]);
-            if (icon == null || label == null || indicator == null) {
-                continue;
-            }
-            icon.setColorFilter(active ? activeColor : inactiveColor);
-            label.setTextColor(active ? activeColor : inactiveColor);
-            indicator.setVisibility(active ? View.VISIBLE : View.GONE);
-        }
-    }
 
-    /** Resolves a Material theme color attribute to an ARGB color. */
-    int resolveThemeColor(int attr) {
-        TypedValue value = new TypedValue();
-        if (getTheme().resolveAttribute(attr, value, true)) {
-            if (value.resourceId != 0) {
-                return getColor(value.resourceId);
-            }
-            return value.data;
-        }
-        return 0;
-    }
 
-    void updateBottomNavigationVisibility(boolean visible) {
-        if (bottomNavigation == null) {
-            return;
-        }
-        bottomNavigation.animate().cancel();
-        if (visible) {
-            if (bottomNavigation.getVisibility() == View.VISIBLE) {
-                return;
-            }
-            bottomNavigation.setVisibility(View.VISIBLE);
-            bottomNavigation.setAlpha(0f);
-            bottomNavigation.setTranslationY(dp(12));
-            bottomNavigation.animate().alpha(1f).translationY(0f)
-                    .setDuration(180).start();
-        } else if (bottomNavigation.getVisibility() == View.VISIBLE) {
-            bottomNavigation.animate().alpha(0f).translationY(dp(12))
-                    .setDuration(140)
-                    .withEndAction(() -> bottomNavigation.setVisibility(View.GONE))
-                    .start();
-        }
-    }
 
     /** Opens the system Downloads screen. */
     void openDownloads() {
@@ -706,228 +406,16 @@ public class MainActivity extends AppCompatActivity {
 
 
 
-    /**
-     * Sizes a sheet's scroll viewport to its content, capped by the real space inside the
-     * bottom sheet. Keeps the panel within the screen so nothing is cut off.
-     */
-    void fitSheetScrollHeight(@NonNull BottomSheetDialog dialog, @NonNull View content,
-                                      @Nullable View scroll) {
-        if (scroll == null || !dialog.isShowing() || !(content instanceof ViewGroup)) {
-            return;
-        }
-        ViewGroup contentGroup = (ViewGroup) content;
-        View sheet = dialog.findViewById(com.google.android.material.R.id.design_bottom_sheet);
-        if (sheet == null || !(sheet.getParent() instanceof View)) {
-            return;
-        }
-        View parent = (View) sheet.getParent();
-        int parentHeight = parent.getHeight();
-        int parentWidth = parent.getWidth();
-        if (parentHeight <= 0 || parentWidth <= 0) {
-            return;
-        }
-
-        int chrome = 0;
-        for (int i = 0; i < contentGroup.getChildCount(); i++) {
-            View child = contentGroup.getChildAt(i);
-            if (child == scroll || child.getVisibility() == View.GONE) {
-                continue;
-            }
-            chrome += child.getHeight();
-            ViewGroup.LayoutParams lp = child.getLayoutParams();
-            if (lp instanceof ViewGroup.MarginLayoutParams) {
-                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
-                chrome += mlp.topMargin + mlp.bottomMargin;
-            }
-        }
-
-        int available = parentHeight - chrome - dp(6);
-        if (available <= 0) {
-            return;
-        }
-        if (!(scroll instanceof ViewGroup)) {
-            return;
-        }
-        ViewGroup scrollGroup = (ViewGroup) scroll;
-        View container = scrollGroup.getChildCount() > 0 ? scrollGroup.getChildAt(0) : null;
-        if (container == null) {
-            return;
-        }
-        int width = container.getWidth();
-        if (width <= 0) {
-            width = scroll.getWidth() - scroll.getPaddingLeft() - scroll.getPaddingRight();
-        }
-        if (width <= 0) {
-            width = parentWidth;
-        }
-        container.measure(
-                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int natural = container.getMeasuredHeight()
-                + scroll.getPaddingTop() + scroll.getPaddingBottom();
-        int target = Math.min(natural, available);
-        ViewGroup.LayoutParams lp = scroll.getLayoutParams();
-        if (lp != null && lp.height != target) {
-            lp.height = target;
-            scroll.setLayoutParams(lp);
-        }
-    }
 
 
     // ---------------------------------------------------------------------------------
     // Bookmark / history backup (export and import JSON files)
     // ---------------------------------------------------------------------------------
 
-    void requestExportBackup(@NonNull BackupTarget target) {
-        pendingExportTarget = target;
-        String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
-                .format(new java.util.Date());
-        String prefix = target == BackupTarget.BOOKMARKS
-                ? "mt-browser-bookmarks-" : "mt-browser-history-";
-        try {
-            backupExportLauncher.launch(prefix + stamp + ".json");
-        } catch (ActivityNotFoundException e) {
-            pendingExportTarget = null;
-            Toast.makeText(this, R.string.backup_export_failed, Toast.LENGTH_SHORT).show();
-        }
-    }
 
-    void requestImportBackup(@NonNull BackupTarget target) {
-        pendingImportTarget = target;
-        try {
-            backupImportLauncher.launch(new String[]{
-                    "application/json", "text/plain", "application/octet-stream", "*/*"});
-        } catch (ActivityNotFoundException e) {
-            pendingImportTarget = null;
-            Toast.makeText(this, R.string.backup_import_failed, Toast.LENGTH_SHORT).show();
-        }
-    }
 
-    private void exportBackup(@NonNull BackupTarget target, @NonNull Uri uri) {
-        if (target == BackupTarget.BOOKMARKS) {
-            final List<BookmarkStore.Bookmark> bookmarks = bookmarkStore.getAll();
-            backupExecutor.execute(() -> {
-                try {
-                    String json = BackupUtils.encodeBookmarks(bookmarks);
-                    BackupUtils.writeText(this, uri, json);
-                    runOnUiThread(() -> Toast.makeText(this,
-                            getString(R.string.backup_export_bookmarks_done, bookmarks.size()),
-                            Toast.LENGTH_SHORT).show());
-                } catch (Exception e) {
-                    android.util.Log.e("MTBrowser", "Bookmark export failed", e);
-                    runOnUiThread(() -> Toast.makeText(this, R.string.backup_export_failed,
-                            Toast.LENGTH_SHORT).show());
-                }
-            });
-            return;
-        }
-        historyStore.getHistoryForExport(items -> {
-            if (items == null) {
-                Toast.makeText(this, R.string.backup_export_failed, Toast.LENGTH_SHORT).show();
-                return;
-            }
-            backupExecutor.execute(() -> {
-                try {
-                    String json = BackupUtils.encodeHistory(items);
-                    BackupUtils.writeText(this, uri, json);
-                    runOnUiThread(() -> Toast.makeText(this,
-                            getString(R.string.backup_export_history_done, items.size()),
-                            Toast.LENGTH_SHORT).show());
-                } catch (Exception e) {
-                    android.util.Log.e("MTBrowser", "History export failed", e);
-                    runOnUiThread(() -> Toast.makeText(this, R.string.backup_export_failed,
-                            Toast.LENGTH_SHORT).show());
-                }
-            });
-        });
-    }
 
-    private void importBackup(@NonNull BackupTarget target, @NonNull Uri uri) {
-        backupExecutor.execute(() -> {
-            try {
-                String json = BackupUtils.readText(this, uri, BackupUtils.MAX_BACKUP_BYTES);
-                if (target == BackupTarget.BOOKMARKS) {
-                    List<BookmarkStore.Bookmark> parsed = BackupUtils.decodeBookmarks(json);
-                    int added = bookmarkStore.importBookmarks(parsed);
-                    runOnUiThread(() -> {
-                        Toast.makeText(this, added > 0
-                                        ? getString(R.string.backup_import_bookmarks_done, added)
-                                        : getString(R.string.backup_import_none),
-                                Toast.LENGTH_SHORT).show();
-                        if (added > 0) {
-                            browserController.renderBookmarks();
-                            browserController.refreshBookmarksSheet();
-                        }
-                    });
-                } else {
-                    List<HistoryStore.HistoryItem> parsed = BackupUtils.decodeHistory(json);
-                    historyStore.importHistoryItems(parsed, added -> {
-                        if (added == null || added < 0) {
-                            Toast.makeText(this, R.string.backup_import_failed,
-                                    Toast.LENGTH_SHORT).show();
-                            return;
-                        }
-                        Toast.makeText(this, added > 0
-                                        ? getString(R.string.backup_import_history_done, added)
-                                        : getString(R.string.backup_import_none),
-                                Toast.LENGTH_SHORT).show();
-                        if (added > 0) {
-                            browserController.refreshHistorySheet();
-                        }
-                    });
-                }
-            } catch (BackupUtils.WrongBackupTypeException e) {
-                int message = target == BackupTarget.BOOKMARKS
-                        ? R.string.backup_wrong_bookmarks : R.string.backup_wrong_history;
-                runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
-            } catch (Exception e) {
-                android.util.Log.e("MTBrowser", "Backup import failed", e);
-                runOnUiThread(() -> Toast.makeText(this, R.string.backup_invalid_file,
-                        Toast.LENGTH_LONG).show());
-            }
-        });
-    }
 
-    private void wireMenuItem(LinearLayout container, int id, int iconRes, String label,
-                              View.OnClickListener click, boolean hasToggle, boolean checked) {
-        View item = getLayoutInflater().inflate(R.layout.menu_item, container, false);
-        item.setId(id);
-
-        ImageView icon = item.findViewById(R.id.menuIcon);
-        icon.setImageResource(iconRes);
-
-        TextView text = item.findViewById(R.id.menuLabel);
-        text.setText(label);
-
-        android.widget.CompoundButton toggle = item.findViewById(R.id.menuCheckbox);
-        if (hasToggle) {
-            toggle.setVisibility(View.VISIBLE);
-            toggle.setChecked(checked);
-            toggle.setOnCheckedChangeListener(null);
-            toggle.setClickable(false);
-            toggle.setFocusable(false);
-        } else {
-            toggle.setVisibility(View.GONE);
-        }
-
-        item.setContentDescription(label);
-        if (hasToggle && android.os.Build.VERSION.SDK_INT >= 30) {
-            item.setStateDescription(checked ? getString(R.string.state_on)
-                    : getString(R.string.state_off));
-        }
-        item.setOnClickListener(v -> {
-            if (hasToggle) {
-                toggle.toggle();
-                if (android.os.Build.VERSION.SDK_INT >= 30) {
-                    item.setStateDescription(toggle.isChecked()
-                            ? getString(R.string.state_on) : getString(R.string.state_off));
-                }
-            }
-            click.onClick(v);
-        });
-
-        container.addView(item);
-    }
 
 
 
@@ -961,7 +449,7 @@ public class MainActivity extends AppCompatActivity {
         if (tab.incognito && tab.incognitoProfile) {
             // Probe requests for a private tab must read the private profile's cookie
             // jar only; even an empty result must never fall back to the default one.
-            final Profile profile = profileForTab(tab);
+            final Profile profile = cookieController.profileForTab(tab);
             cookieProvider = url -> {
                 if (profile == null) {
                     return null;
@@ -988,59 +476,18 @@ public class MainActivity extends AppCompatActivity {
         return sniffer;
     }
 
-    void updateMediaButton(int count) {
-        Tab tab = getActiveTab();
-        if (tab != null) {
-            tab.mediaCount = count;
-        }
-        updateFloatingMediaVisibility();
-    }
 
-    /** URL changed (navigation, SPA, back/forward): recompute the button. */
-    void onFloatingUrlChanged(@Nullable Tab tab) {
-        if (tab != null && tab == getActiveTab()) {
-            updateFloatingMediaVisibility();
-        }
-    }
 
     // ------------------------------------------------------------------------------------
     // Shared helpers and media state
     // ------------------------------------------------------------------------------------
 
 
-    /** Extracts domain from URL for display. */
-    @NonNull
-    String extractDomain(@Nullable String url) {
-        if (url == null || url.isEmpty()) return "";
-        try {
-            Uri uri = Uri.parse(url);
-            String host = uri.getHost();
-            if (host == null || host.isEmpty()) return "";
-            if (host.startsWith("www.")) host = host.substring(4);
-            return host;
-        } catch (Exception e) {
-            return "";
-        }
-    }
 
     int dp(int value) {
         return Math.round(getResources().getDisplayMetrics().density * value);
     }
 
-    /** Copies text to the clipboard, marking it sensitive on Android 13+. */
-    void copyToClipboard(@NonNull String text) {
-        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-        if (clipboard != null) {
-            ClipData clip = ClipData.newPlainText("url", text);
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                android.os.PersistableBundle extras = new android.os.PersistableBundle();
-                extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
-                clip.getDescription().setExtras(extras);
-            }
-            clipboard.setPrimaryClip(clip);
-            Toast.makeText(this, R.string.link_copied, Toast.LENGTH_SHORT).show();
-        }
-    }
 
     /** Returns the active tab, or null when no tab is selected. */
     @Nullable
@@ -1059,19 +506,6 @@ public class MainActivity extends AppCompatActivity {
         permissionManager.onRequestPermissionsResult(requestCode, grantResults);
     }
 
-    /** Short, readable site name for dialog titles. */
-    @NonNull
-    String hostLabel(@Nullable String url) {
-        try {
-            String host = Uri.parse(url).getHost();
-            if (host != null && !host.isEmpty()) {
-                return host.startsWith("www.") ? host.substring(4) : host;
-            }
-        } catch (Exception ignored) {
-            // Fall through.
-        }
-        return getString(R.string.app_name);
-    }
 
     void showProgress() {
         progressBar.setVisibility(View.VISIBLE);
@@ -1082,551 +516,37 @@ public class MainActivity extends AppCompatActivity {
         progressBar.setProgress(0);
     }
 
-    void showErrorPage(@NonNull WebView view, @NonNull String url, @NonNull String message) {
-        if (view != webView || url == null) return;
-        loadErrorPage(view, url, message);
-    }
-
-    /**
-     * Error page inside a background tab: the tab shows the failure when the
-     * user switches to it, without hijacking the active tab's UI.
-     */
-    void showErrorPageInTab(@NonNull WebView view, @NonNull String url,
-                            @NonNull String message) {
-        if (url == null) return;
-        loadErrorPage(view, url, message);
-    }
-
-    private void loadErrorPage(@NonNull WebView view, @NonNull String url,
-                               @NonNull String message) {
-        String errorHtml = buildErrorPage(url, message);
-        // Null base: the error page must not run in the failing site's origin
-        // (no site cookies, no bridge trust). Retry/Home are plain links.
-        view.loadDataWithBaseURL("about:blank", errorHtml, "text/html", "UTF-8", null);
-    }
-
-    @NonNull
-    private String buildErrorPage(@NonNull String url, @NonNull String message) {
-        // Clean, minimal error page matching app design
-        return "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width, initial-scale=1.0'>"
-                + "<style>body{font-family:system-ui,sans-serif;margin:0;padding:40px 20px;text-align:center;background:var(--bg, #fafafa);color:var(--fg, #1a1a1a);}"
-                + "@media (prefers-color-scheme: dark){body{--bg:#121212;--fg:#e0e0e0;}}"
-                + "h1{font-size:22px;margin:0 0 12px;font-weight:600;}p{font-size:15px;margin:0 0 24px;opacity:0.8;}"
-                + ".url{font-family:monospace;font-size:13px;opacity:0.6;margin-bottom:32px;word-break:break-all;}"
-                + "button{background:var(--accent, #6200ee);color:white;border:none;border-radius:8px;padding:14px 28px;font-size:15px;font-weight:600;margin:0 8px;min-width:120px;}"
-                + "button.secondary{background:transparent;border:1px solid var(--fg, #1a1a1a);color:var(--fg, #1a1a1a);}"
-                + "@media (prefers-color-scheme: dark){button.secondary{border-color:#e0e0e0;color:#e0e0e0;}}"
-                + "</style></head><body>"
-                + "<h1>" + escapeHtml(message) + "</h1>"
-                + "<p class='url'>" + escapeHtml(url) + "</p>"
-                + "<a href='" + escapeHtml(url) + "'><button>"
-                + escapeHtml(getString(R.string.retry)) + "</button></a>"
-                + "<a href='mtbrowser://home'><button class='secondary'>"
-                + escapeHtml(getString(R.string.home)) + "</button></a>"
-                + "</body></html>";
-    }
-
-    @NonNull
-    private String escapeHtml(@NonNull String s) {
-        return s.replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-                .replace("\"", "&quot;")
-                .replace("'", "&#39;");
-    }
-
-    @NonNull
-    String getErrorMessage(int errorCode) {
-        switch (errorCode) {
-            case WebViewClient.ERROR_HOST_LOOKUP:
-            case WebViewClient.ERROR_CONNECT:
-            case WebViewClient.ERROR_TIMEOUT:
-            case WebViewClient.ERROR_IO:
-                return getString(R.string.error_no_internet);
-            case WebViewClient.ERROR_FAILED_SSL_HANDSHAKE:
-                return getString(R.string.error_ssl);
-            case WebViewClient.ERROR_AUTHENTICATION:
-            case WebViewClient.ERROR_PROXY_AUTHENTICATION:
-                return getString(R.string.error_client);
-            case WebViewClient.ERROR_TOO_MANY_REQUESTS:
-                return getString(R.string.error_server);
-            default:
-                return getString(R.string.error_unknown);
-        }
-    }
-
-    /** Cookie lookup scoped to the tab's WebKit profile; default manager for normal tabs. */
-    @Nullable
-    String resolveCookieForUrl(@Nullable Tab tab, @Nullable String url) {
-        if (url == null || url.isEmpty()) {
-            return null;
-        }
-        try {
-            if (tab != null && tab.incognito && tab.incognitoProfile) {
-                // Strictly profile-scoped: never fall back to the default CookieManager.
-                Profile profile = profileForTab(tab);
-                if (profile == null) {
-                    return null;
-                }
-                return profile.getCookieManager().getCookie(url);
-            }
-            return CookieManager.getInstance().getCookie(url);
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    /** Profile backing an isolated private tab, or null for normal/fallback tabs. */
-    @Nullable
-    private Profile profileForTab(@Nullable Tab tab) {
-        if (tab == null || !tab.incognito || !tab.incognitoProfile) {
-            return null;
-        }
-        if (tab.webView != null) {
-            Profile live = IncognitoProfile.profileOf(tab.webView);
-            if (live != null) {
-                incognitoProfile = live;
-                return live;
-            }
-        }
-        return activeIncognitoProfile();
-    }
-
-    /** Returns the private profile already resident in this process, if any. */
-    @Nullable
-    private Profile activeIncognitoProfile() {
-        if (incognitoProfile != null) {
-            return incognitoProfile;
-        }
-        incognitoProfile = IncognitoProfile.getLoadedProfile();
-        return incognitoProfile;
-    }
-
-    /** CookieManager scoped to the tab's profile (default manager for normal tabs). */
-    @NonNull
-    private CookieManager cookieManagerForTab(@Nullable Tab tab) {
-        Profile profile = profileForTab(tab);
-        if (profile != null) {
-            try {
-                return profile.getCookieManager();
-            } catch (Exception ignored) {
-                // Fall through to the default manager only if the provider failed.
-            }
-        }
-        return CookieManager.getInstance();
-    }
-
-    void clearIncognitoProfileData() {
-        permissionManager.sitePermissions().clearSession();
-        Profile profile = activeIncognitoProfile();
-        if (profile != null) {
-            IncognitoProfile.clearData(profile);
-        }
-    }
-
-    void applyCookieSettings() {
-        try {
-            boolean accept = browserSettings.isAcceptCookies();
-            CookieManager normal = CookieManager.getInstance();
-            normal.setAcceptCookie(accept);
-            for (Tab tab : tabs) {
-                if (tab.webView == null) {
-                    continue;
-                }
-                CookieManager manager = cookieManagerForTab(tab);
-                if (manager != normal) {
-                    manager.setAcceptCookie(accept);
-                }
-                manager.setAcceptThirdPartyCookies(tab.webView,
-                        !tab.incognito && browserSettings.isThirdPartyCookies());
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    void updateCookieSummary(@Nullable TextView summary) {
-        if (summary == null) {
-            return;
-        }
-        String url = webView == null ? null : webView.getUrl();
-        if (url == null || url.isEmpty()) {
-            summary.setText(R.string.no_site_loaded);
-            return;
-        }
-        String host = extractDomain(url);
-        if (host.isEmpty()) {
-            host = url;
-        }
-        String cookie = cookieManagerForTab(getActiveTab()).getCookie(url);
-        int count = cookie == null || cookie.trim().isEmpty()
-                ? 0 : cookie.split(";").length;
-        summary.setText(getString(R.string.cookie_summary, count, host));
-    }
-
-    void showSiteCookiesDialog() {
-        final Tab originTab = getActiveTab();
-        String url = webView == null ? null : webView.getUrl();
-        if (url == null || url.isEmpty()) {
-            Toast.makeText(this, R.string.no_site_loaded, Toast.LENGTH_SHORT).show();
-            return;
-        }
-        String cookie = cookieManagerForTab(originTab).getCookie(url);
-        if (cookie == null || cookie.trim().isEmpty()) {
-            Toast.makeText(this, R.string.no_site_cookies, Toast.LENGTH_SHORT).show();
-            return;
-        }
-        String host = extractDomain(url);
-        if (host.isEmpty()) {
-            host = url;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(getString(R.string.site_cookies_title, host))
-                .setMessage(maskCookies(cookie))
-                .setPositiveButton(R.string.clear, (dialog, which) -> {
-                    clearCookiesForUrl(url, originTab);
-                    Toast.makeText(this, R.string.site_cookies_cleared,
-                            Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton(R.string.close, null)
-                .show();
-    }
-
-    @NonNull
-    private String maskCookies(@NonNull String cookie) {
-        StringBuilder out = new StringBuilder();
-        for (String part : cookie.split(";")) {
-            String name = part.split("=", 2)[0].trim();
-            if (!name.isEmpty()) {
-                if (out.length() > 0) out.append("\n");
-                out.append(name).append(" = ••••");
-            }
-        }
-        return out.toString();
-    }
-
-    private void clearCookiesForUrl(@Nullable String url, @Nullable Tab tab) {
-        if (url == null || url.isEmpty()) {
-            return;
-        }
-        try {
-            CookieManager manager = cookieManagerForTab(tab);
-            String cookie = manager.getCookie(url);
-            if (cookie != null) {
-                for (String part : cookie.split(";")) {
-                    String name = part.split("=", 2)[0].trim();
-                    if (!name.isEmpty()) {
-                        String host = Uri.parse(url).getHost();
-                        String[] paths = {"/", Uri.parse(url).getPath()};
-                        for (String path : paths) {
-                            if (path == null || path.isEmpty()) continue;
-                            manager.setCookie(url, name + "=; Max-Age=0; path=" + path);
-                            if (host != null) {
-                                manager.setCookie(url, name + "=; Max-Age=0; path=" + path
-                                        + "; domain=" + host);
-                                manager.setCookie(url, name + "=; Max-Age=0; path=" + path
-                                        + "; domain=." + host);
-                            }
-                        }
-                    }
-                }
-            }
-            manager.flush();
-        } catch (Exception ignored) {
-        }
-    }
-
-    void clearSiteDataFor(@Nullable String url) {
-        // CookieManager is process-global: wiping cookies here would log the
-        // same site out in normal tabs too, so only origin storage is cleared.
-        if (url == null || url.isEmpty()) {
-            return;
-        }
-        try {
-            Uri uri = Uri.parse(url);
-            if (uri.getScheme() != null && uri.getHost() != null) {
-                WebStorage.getInstance().deleteOrigin(
-                        uri.getScheme() + "://" + uri.getHost());
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    void updateIncognitoChip() {
-        if (incognitoChip == null) {
-            return;
-        }
-        Tab tab = getActiveTab();
-        incognitoChip.setVisibility(tab != null && tab.incognito
-                ? View.VISIBLE : View.GONE);
-    }
-
-    private void setupFloatingMediaButton() {
-        if (floatingMedia == null) {
-            return;
-        }
-        updateFloatingMediaVisibility();
-        floatingMedia.post(this::restoreFloatingPosition);
-        floatingMedia.setOnClickListener(v -> {
-            if (floatingMode == FloatingButtonLogic.Mode.SNIFFER) {
-                browserController.showMediaListDialog();
-            }
-        });
-        floatingMedia.setOnLongClickListener(v -> {
-            resetFloatingPosition();
-            Toast.makeText(this, R.string.floating_media_reset, Toast.LENGTH_SHORT).show();
-            return true;
-        });
-        floatingMedia.setOnTouchListener((v, event) -> {
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    v.postDelayed(() -> {
-                        if (!floatingMoved && v.isPressed()) {
-                            v.performLongClick();
-                        }
-                    }, 550);
-                    floatingDownRawX = event.getRawX();
-                    floatingDownRawY = event.getRawY();
-                    floatingStartX = v.getX();
-                    floatingStartY = v.getY();
-                    floatingMoved = false;
-                    v.setPressed(true);
-                    return true;
-                case MotionEvent.ACTION_MOVE:
-                    float dx = event.getRawX() - floatingDownRawX;
-                    float dy = event.getRawY() - floatingDownRawY;
-                    if (Math.abs(dx) > dp(4) || Math.abs(dy) > dp(4)) {
-                        floatingMoved = true;
-                    }
-                    if (v.getParent() instanceof View) {
-                        View parent = (View) v.getParent();
-                        float maxX = Math.max(0, parent.getWidth() - v.getWidth());
-                        float maxY = Math.max(0, parent.getHeight() - v.getHeight());
-                        v.setX(Math.max(0, Math.min(floatingStartX + dx, maxX)));
-                        v.setY(Math.max(0, Math.min(floatingStartY + dy, maxY)));
-                    }
-                    return true;
-                case MotionEvent.ACTION_UP:
-                    v.setPressed(false);
-                    if (floatingMoved) {
-                        saveFloatingPosition();
-                    } else {
-                        v.performClick();
-                    }
-                    return true;
-                case MotionEvent.ACTION_CANCEL:
-                    v.setPressed(false);
-                    return true;
-                default:
-                    return false;
-            }
-        });
-    }
-
-    void updateFloatingMediaVisibility() {
-        if (floatingMedia == null) {
-            return;
-        }
-        Tab tab = getActiveTab();
-        floatingMode = FloatingButtonLogic.decide(
-                tab != null ? tab.url : null,
-                tab != null && tab.start,
-                browserSettings.isFloatingMediaEnabled(),
-                tab != null ? tab.mediaCount : 0,
-                fullscreenView != null,
-                keyboardOpen);
-        boolean show = floatingMode != FloatingButtonLogic.Mode.HIDDEN;
-        floatingMedia.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (floatingMediaIcon != null) {
-            floatingMediaIcon.setImageResource(R.drawable.ic_media_sniffer);
-        }
-        floatingMedia.setContentDescription(
-                getString(R.string.media_found, tab != null ? tab.mediaCount : 0));
-        updateFloatingMediaBadge(
-                floatingMode == FloatingButtonLogic.Mode.SNIFFER && tab != null
-                        ? tab.mediaCount : 0);
-        if (show) {
-            floatingMedia.bringToFront();
-            // Position may have been computed while the button was GONE
-            // (width 0), leaving it off the right/bottom edge. Re-check
-            // after layout and pull it back on screen if needed.
-            floatingMedia.post(this::ensureFloatingPositionOnScreen);
-        }
-    }
-
-    private void updateFloatingMediaBadge(int count) {
-        if (floatingMediaBadge == null) {
-            return;
-        }
-        if (count > 0) {
-            floatingMediaBadge.setVisibility(View.VISIBLE);
-            floatingMediaBadge.setText(count > 9 ? "9+" : String.valueOf(count));
-            if (floatingMedia != null && count > lastMediaBadgeCount) {
-                floatingMedia.animate().scaleX(1.08f).scaleY(1.08f)
-                        .setDuration(120)
-                        .withEndAction(() -> floatingMedia.animate()
-                                .scaleX(1f).scaleY(1f).setDuration(140).start())
-                        .start();
-            }
-        } else {
-            floatingMediaBadge.setVisibility(View.GONE);
-        }
-        lastMediaBadgeCount = count;
-    }
-
-    /** Pulls the floating button back on screen if its position is off-edge. */
-    private void ensureFloatingPositionOnScreen() {
-        if (floatingMedia == null || floatingMedia.getVisibility() != View.VISIBLE
-                || !(floatingMedia.getParent() instanceof View)) {
-            return;
-        }
-        View parent = (View) floatingMedia.getParent();
-        if (parent.getWidth() == 0 || parent.getHeight() == 0
-                || floatingMedia.getWidth() == 0 || floatingMedia.getHeight() == 0) {
-            floatingMedia.postDelayed(this::ensureFloatingPositionOnScreen, 50);
-            return;
-        }
-        float maxX = parent.getWidth() - floatingMedia.getWidth();
-        float maxY = parent.getHeight() - floatingMedia.getHeight();
-        if (floatingMedia.getX() < 0 || floatingMedia.getY() < 0
-                || floatingMedia.getX() > maxX || floatingMedia.getY() > maxY) {
-            floatingRestoreRetries = 0;
-            restoreFloatingPosition();
-        }
-    }
-
-    private void restoreFloatingPosition() {
-        if (floatingMedia == null || !(floatingMedia.getParent() instanceof View)) {
-            return;
-        }
-        View parent = (View) floatingMedia.getParent();
-        if (parent.getWidth() == 0 || parent.getHeight() == 0
-                || floatingMedia.getWidth() == 0 || floatingMedia.getHeight() == 0) {
-            // Not laid out yet (e.g. still GONE on the start screen).
-            // Computing x/y now would use width 0 and park the button
-            // off-screen; ensureFloatingPositionOnScreen retries on show.
-            if (floatingRestoreRetries++ < 20) {
-                floatingMedia.postDelayed(this::restoreFloatingPosition, 50);
-            }
-            return;
-        }
-        floatingRestoreRetries = 0;
-        float x;
-        float y;
-        SharedPreferences prefs = browserSettings.prefs();
-        if (prefs != null && prefs.contains("floating_media_x")) {
-            x = prefs.getFloat("floating_media_x", 0.85f) * parent.getWidth();
-            y = prefs.getFloat("floating_media_y", 0.80f) * parent.getHeight();
-        } else {
-            x = parent.getWidth() - floatingMedia.getWidth() - dp(16);
-            y = parent.getHeight() - floatingMedia.getHeight() - dp(88);
-        }
-        x = Math.max(0, Math.min(x, parent.getWidth() - floatingMedia.getWidth()));
-        y = Math.max(0, Math.min(y, parent.getHeight() - floatingMedia.getHeight()));
-        floatingMedia.setX(x);
-        floatingMedia.setY(y);
-    }
-
-    private void saveFloatingPosition() {
-        if (floatingMedia == null || browserSettings.prefs() == null
-                || !(floatingMedia.getParent() instanceof View)) {
-            return;
-        }
-        View parent = (View) floatingMedia.getParent();
-        if (parent.getWidth() == 0 || parent.getHeight() == 0) {
-            return;
-        }
-        browserSettings.prefs().edit()
-                .putFloat("floating_media_x", floatingMedia.getX() / parent.getWidth())
-                .putFloat("floating_media_y", floatingMedia.getY() / parent.getHeight())
-                .apply();
-    }
-
-    private void resetFloatingPosition() {
-        if (browserSettings.prefs() != null) {
-            browserSettings.prefs().edit()
-                    .remove("floating_media_x")
-                    .remove("floating_media_y")
-                    .apply();
-        }
-        restoreFloatingPosition();
-    }
 
 
 
 
 
-    boolean handleLongPress(@NonNull WebView view) {
-        WebView.HitTestResult result = view.getHitTestResult();
-        if (result == null) {
-            return false;
-        }
-        int type = result.getType();
-        String extra = result.getExtra();
-        if (extra == null || extra.isEmpty()) {
-            return false;
-        }
-        boolean link = type == WebView.HitTestResult.SRC_ANCHOR_TYPE
-                || type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
-                || type == WebView.HitTestResult.ANCHOR_TYPE;
-        boolean image = type == WebView.HitTestResult.IMAGE_TYPE
-                || type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE;
-        if ((!link && !image)
-                || (!extra.startsWith("http://") && !extra.startsWith("https://"))) {
-            return false;
-        }
-        showLinkMenu(extra, image);
-        return true;
-    }
 
-    private void showLinkMenu(@NonNull final String url, final boolean image) {
-        List<String> options = new ArrayList<>();
-        options.add(getString(R.string.open_in_new_tab));
-        options.add(getString(R.string.open_in_current_tab));
-        options.add(getString(R.string.copy_link));
-        options.add(getString(R.string.share_link));
-        options.add(image ? getString(R.string.save_image) : getString(R.string.download_link));
 
-        new AlertDialog.Builder(this)
-                .setTitle(extractDomain(url).isEmpty()
-                        ? getString(R.string.link_options) : extractDomain(url))
-                .setItems(options.toArray(new String[0]), (dialog, which) -> {
-                    switch (which) {
-                        case 0:
-                            if (tabManager.addTab(url, true) == null) {
-                                Toast.makeText(this, R.string.tab_limit,
-                                        Toast.LENGTH_SHORT).show();
-                            }
-                            break;
-                        case 1:
-                            browserController.loadInActiveTab(url);
-                            break;
-                        case 2:
-                            copyToClipboard(url);
-                            break;
-                        case 3:
-                            shareText(url);
-                            break;
-                        default:
-                            String userAgent = webView == null ? null
-                                    : webView.getSettings().getUserAgentString();
-                            browserController.enqueueDownload(url, userAgent, null,
-                                    image ? "image/*" : null);
-                            break;
-                    }
-                })
-                .show();
-    }
 
-    void shareText(@NonNull String text) {
-        Intent share = new Intent(Intent.ACTION_SEND);
-        share.setType("text/plain");
-        share.putExtra(Intent.EXTRA_TEXT, text);
-        try {
-            startActivity(Intent.createChooser(share, getString(R.string.share)));
-        } catch (ActivityNotFoundException e) {
-            Toast.makeText(this, R.string.no_app, Toast.LENGTH_SHORT).show();
-        }
-    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
     void exitFullscreen() {
         if (fullscreenView == null) {
@@ -1690,20 +610,6 @@ public class MainActivity extends AppCompatActivity {
         getWindow().getDecorView().postDelayed(this::maybeShowClipboardLink, 400L);
     }
 
-    /** Flushes both the normal and (if loaded) isolated private cookie store. */
-    private void flushCookies() {
-        try {
-            CookieManager.getInstance().flush();
-        } catch (Exception ignored) {
-        }
-        Profile profile = activeIncognitoProfile();
-        if (profile != null) {
-            try {
-                profile.getCookieManager().flush();
-            } catch (Exception ignored) {
-            }
-        }
-    }
 
     @Override
     public void onTrimMemory(int level) {
@@ -1730,69 +636,15 @@ public class MainActivity extends AppCompatActivity {
         super.onPause();
     }
 
-    /** Keeps status/navigation bar icons readable in both light and dark themes. */
-    private void updateSystemBarAppearance() {
-        int nightMode = getResources().getConfiguration().uiMode
-                & Configuration.UI_MODE_NIGHT_MASK;
-        boolean lightBars = nightMode != Configuration.UI_MODE_NIGHT_YES;
-        WindowInsetsControllerCompat controller =
-                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
-        controller.setAppearanceLightStatusBars(lightBars);
-        controller.setAppearanceLightNavigationBars(lightBars);
-    }
 
-    /**
-     * Applies size-dependent spacing that XML qualifiers cannot provide here because the
-     * activity handles orientation and screen-size changes itself without re-inflating.
-     */
-    private void applyResponsiveLayout() {
-        Configuration cfg = getResources().getConfiguration();
-        int widthDp = cfg.screenWidthDp;
-        boolean shortScreen = cfg.screenHeightDp > 0 && cfg.screenHeightDp < 480;
-        boolean landscape = cfg.orientation == Configuration.ORIENTATION_LANDSCAPE;
-
-        // Center and cap the home content at 600dp on tablets and wide windows.
-        final int maxContentDp = 600;
-        int sideDp = 16;
-        if (widthDp > maxContentDp) {
-            sideDp = Math.max(16, (widthDp - maxContentDp) / 2);
-        }
-        View startContent = findViewById(R.id.startContent);
-        if (startContent != null) {
-            startContent.setPadding(dp(sideDp), startContent.getPaddingTop(),
-                    dp(sideDp), startContent.getPaddingBottom());
-        }
-
-        // The logo header is the only part we drop on very short landscape screens.
-        View homeHero = findViewById(R.id.homeHero);
-        if (homeHero != null) {
-            homeHero.setVisibility(shortScreen && landscape ? View.GONE : View.VISIBLE);
-        }
-
-        // Compact bottom navigation on short screens.
-        if (bottomNavigation != null) {
-            ViewGroup.LayoutParams lp = bottomNavigation.getLayoutParams();
-            if (lp != null) {
-                int targetHeight = getResources().getDimensionPixelSize(shortScreen
-                        ? R.dimen.bottom_nav_height_compact
-                        : R.dimen.bottom_nav_height);
-                if (lp.height != targetHeight) {
-                    lp.height = targetHeight;
-                    bottomNavigation.setLayoutParams(lp);
-                }
-            }
-        }
-    }
 
     @Override
     public void onConfigurationChanged(@NonNull android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        updateSystemBarAppearance();
-        applyResponsiveLayout();
+        chromeController.updateSystemBarAppearance();
+        chromeController.applyResponsiveLayout();
         // Keep the floating button on-screen after a rotation or resize.
-        if (floatingMedia != null) {
-            floatingMedia.post(this::restoreFloatingPosition);
-        }
+        floatingButtonController.onConfigurationChanged();
         // Re-render bookmark grid on orientation/size change
         Tab activeTab = getActiveTab();
         if (activeTab != null && activeTab.start) {
@@ -1800,6 +652,39 @@ public class MainActivity extends AppCompatActivity {
         }
         tabManager.updateOverviewSpanCount();
     }
+
+
+    // --- Facade delegates to Phase 0 controllers (callers unchanged) ---
+    void applyToolbarPosition() { chromeController.applyToolbarPosition(); }
+    void updateNavButtons() { chromeController.updateNavButtons(); }
+    void setBottomNavActive(int id) { chromeController.setBottomNavActive(id); }
+    void updateBottomNavigationVisibility(boolean v) { chromeController.updateBottomNavigationVisibility(v); }
+    void updateIncognitoChip() { chromeController.updateIncognitoChip(); }
+    void applyHomeCustomize() { homeController.applyHomeCustomize(); }
+    void maybeShowClipboardLink() { homeController.maybeShowClipboardLink(); }
+    void confirmExit() { homeController.confirmExit(); }
+    void requestExportBackup(@NonNull BackupController.BackupTarget t) { backupController.requestExportBackup(t); }
+    void requestImportBackup(@NonNull BackupController.BackupTarget t) { backupController.requestImportBackup(t); }
+    String resolveCookieForUrl(@Nullable Tab t, @Nullable String u) { return cookieController.resolveCookieForUrl(t, u); }
+    void clearIncognitoProfileData() { cookieController.clearIncognitoProfileData(); }
+    void applyCookieSettings() { cookieController.applyCookieSettings(); }
+    void updateCookieSummary(@Nullable TextView v) { cookieController.updateCookieSummary(v); }
+    void showSiteCookiesDialog() { cookieController.showSiteCookiesDialog(); }
+    void clearSiteDataFor(@Nullable String u) { cookieController.clearSiteDataFor(u); }
+    private void flushCookies() { cookieController.flushCookies(); }
+    void updateMediaButton(int c) { floatingButtonController.updateMediaButton(c); }
+    void onFloatingUrlChanged(@Nullable Tab t) { floatingButtonController.onFloatingUrlChanged(t); }
+    void updateFloatingMediaVisibility() { floatingButtonController.updateFloatingMediaVisibility(); }
+    void showErrorPage(@NonNull WebView v, @NonNull String u, @NonNull String m) { errorPageController.showErrorPage(v, u, m); }
+    void showErrorPageInTab(@NonNull WebView v, @NonNull String u, @NonNull String m) { errorPageController.showErrorPageInTab(v, u, m); }
+    String getErrorMessage(int c) { return errorPageController.getErrorMessage(c); }
+    boolean handleLongPress(@NonNull WebView v) { return linkMenuController.handleLongPress(v); }
+    void shareText(@NonNull String t) { linkMenuController.shareText(t); }
+    void fitSheetScrollHeight(@NonNull BottomSheetDialog d, @NonNull View c, @Nullable View s) { uiHelpers.fitSheetScrollHeight(d, c, s); }
+    int resolveThemeColor(int attr) { return uiHelpers.resolveThemeColor(attr); }
+    @NonNull String extractDomain(@Nullable String u) { return uiHelpers.extractDomain(u); }
+    void copyToClipboard(@NonNull String t) { uiHelpers.copyToClipboard(t); }
+    @NonNull String hostLabel(@Nullable String u) { return uiHelpers.hostLabel(u); }
 
     @Override
     protected void onDestroy() {
@@ -1816,7 +701,7 @@ public class MainActivity extends AppCompatActivity {
         if (historyStore != null) {
             historyStore.shutdown();
         }
-        backupExecutor.shutdown();
+        backupController.shutdown();
         if (faviconLoader != null) {
             faviconLoader.shutdown();
         }

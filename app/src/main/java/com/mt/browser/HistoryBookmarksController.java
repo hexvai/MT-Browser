@@ -87,11 +87,11 @@ final class HistoryBookmarksController {
         }
         View importBtn = content.findViewById(R.id.bookmarksImportBtn);
         if (importBtn != null) {
-            importBtn.setOnClickListener(v -> host.requestImportBackup(MainActivity.BackupTarget.BOOKMARKS));
+            importBtn.setOnClickListener(v -> host.requestImportBackup(BackupController.BackupTarget.BOOKMARKS));
         }
         View exportBtn = content.findViewById(R.id.bookmarksExportBtn);
         if (exportBtn != null) {
-            exportBtn.setOnClickListener(v -> host.requestExportBackup(MainActivity.BackupTarget.BOOKMARKS));
+            exportBtn.setOnClickListener(v -> host.requestExportBackup(BackupController.BackupTarget.BOOKMARKS));
         }
 
         populateBookmarksSheetList(list, emptyState, dialog);
@@ -247,11 +247,11 @@ final class HistoryBookmarksController {
 
         View importBtn = content.findViewById(R.id.historyImportBtn);
         if (importBtn != null) {
-            importBtn.setOnClickListener(v -> host.requestImportBackup(MainActivity.BackupTarget.HISTORY));
+            importBtn.setOnClickListener(v -> host.requestImportBackup(BackupController.BackupTarget.HISTORY));
         }
         View exportBtn = content.findViewById(R.id.historyExportBtn);
         if (exportBtn != null) {
-            exportBtn.setOnClickListener(v -> host.requestExportBackup(MainActivity.BackupTarget.HISTORY));
+            exportBtn.setOnClickListener(v -> host.requestExportBackup(BackupController.BackupTarget.HISTORY));
         }
 
         dialog.setContentView(content);

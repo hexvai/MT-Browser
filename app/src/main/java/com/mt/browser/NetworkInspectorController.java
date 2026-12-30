@@ -67,6 +67,7 @@ import java.util.concurrent.Executors;
 final class NetworkInspectorController {
 
     private final MainActivity host;
+    private InspectorExporter exporter;
     private final ExecutorService bg = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "inspector-bg");
         t.setDaemon(true);
@@ -92,16 +93,17 @@ final class NetworkInspectorController {
 
     NetworkInspectorController(@NonNull MainActivity host) {
         this.host = host;
+        this.exporter = new InspectorExporter(host, bg);
     }
 
     private boolean night() {
         return host.browserSettings.isNightModeActive();
     }
 
-    private int textColor() { return night() ? 0xFFE8EAED : 0xFF202124; }
-    private int mutedColor() { return night() ? 0xFF9AA0A6 : 0xFF5F6368; }
-    private int accent() { return night() ? 0xFF8AB4F8 : 0xFF1A56DB; }
-    private int dividerColor() { return night() ? 0xFF2A2D31 : 0xFFE3E5E8; }
+    private int textColor() { return UiTokens.textColor(night()); }
+    private int mutedColor() { return UiTokens.mutedColor(night()); }
+    private int accent() { return UiTokens.accentColor(night()); }
+    private int dividerColor() { return UiTokens.dividerColor(night()); }
 
     // ------------------------------------------------------------------ show
 
@@ -144,7 +146,7 @@ final class NetworkInspectorController {
             renderSection();
         });
         root.findViewById(R.id.inspectorHarBtn).setOnClickListener(v ->
-                exportHar(currentSession()));
+                exporter.exportHar(currentSession()));
         root.findViewById(R.id.inspectorClearBtn).setOnClickListener(v -> {
             if (viewingSessionId >= 0) {
                 tab.inspector.clearSession(viewingSessionId);
@@ -636,7 +638,7 @@ final class NetworkInspectorController {
         fill.run();
         LinearLayout actions = row();
         actions.setPadding(0, host.dp(12), 0, 0);
-        actions.addView(actionChip("Copy URL", v -> copy(entry.url)));
+        actions.addView(actionChip("Copy URL", v -> exporter.copy(entry.url)));
         actions.addView(actionChip("Compare…", v -> {
             compareA = entry;
             detailEntry = null;
@@ -859,16 +861,16 @@ final class NetworkInspectorController {
         if (withActions) {
             LinearLayout actions = row();
             actions.setPadding(host.dp(12), host.dp(6), host.dp(12), host.dp(10));
-            actions.addView(actionChip("Copy", v -> copy(body)));
+            actions.addView(actionChip("Copy", v -> exporter.copy(body)));
             actions.addView(actionChip("Copy pretty", v -> {
                 String pretty = InspectorLogic.prettyJson(body);
-                copy(pretty == null ? body : pretty);
+                exporter.copy(pretty == null ? body : pretty);
             }));
             actions.addView(actionChip("Download", v -> {
                 String pretty = InspectorLogic.prettyJson(body);
-                downloadText(entry, pretty == null ? body : pretty);
+                exporter.downloadText(entry, pretty == null ? body : pretty);
             }));
-            actions.addView(actionChip("Share", v -> share(body)));
+            actions.addView(actionChip("Share", v -> exporter.share(body)));
             root.addView(actions);
         }
 
@@ -916,14 +918,14 @@ final class NetworkInspectorController {
                 }
                 refresh.run();
             } else {
-                copy(row.node.type == InspectorLogic.JsonNode.Type.STRING
+                exporter.copy(row.node.type == InspectorLogic.JsonNode.Type.STRING
                         ? row.node.text : row.node.text);
                 Toast.makeText(host, R.string.inspector_copied,
                         Toast.LENGTH_SHORT).show();
             }
         };
         adapter.onLongRow = row -> {
-            copy(row.path);
+            exporter.copy(row.path);
             Toast.makeText(host, "Path copied: " + row.path,
                     Toast.LENGTH_SHORT).show();
         };
@@ -1135,7 +1137,7 @@ final class NetworkInspectorController {
             rowView.setBackgroundResource(
                     android.R.drawable.list_selector_background);
             rowView.setOnClickListener(v -> {
-                copy(match.copyValue());
+                exporter.copy(match.copyValue());
                 Toast.makeText(host, R.string.inspector_copied,
                         Toast.LENGTH_SHORT).show();
             });
@@ -1187,7 +1189,7 @@ final class NetworkInspectorController {
                 styleSectionChips();
                 renderSection();
             }));
-            actions.addView(actionChip("Export HAR", v -> exportHar(session)));
+            actions.addView(actionChip("Export HAR", v -> exporter.exportHar(session)));
             actions.addView(actionChip("Clear", v -> {
                 tab.inspector.clearSession(session.id);
                 if (viewingSessionId == session.id) {
@@ -1282,92 +1284,10 @@ final class NetworkInspectorController {
 
     // ------------------------------------------------------------ export/save
 
-    private void exportHar(InspectorLog.Session session) {
-        bg.execute(() -> {
-            String har = InspectorTools.buildHar(session.entries,
-                    session.pageUrl, session.startedAt);
-            saveToDownloads("inspector-" + session.startedAt + ".har",
-                    "application/json", har);
-        });
-    }
 
-    private void downloadText(InspectorLog.Entry entry, String text) {
-        boolean json = InspectorLogic.tryParseJson(text) != null;
-        String hostName = host.extractDomain(entry.url);
-        if (hostName == null || hostName.isEmpty()) {
-            hostName = "page";
-        }
-        String name = "inspector-"
-                + hostName.replaceAll("[^A-Za-z0-9._-]", "_")
-                + "-" + entry.seq + (json ? ".json" : ".txt");
-        bg.execute(() -> saveToDownloads(name,
-                json ? "application/json" : "text/plain", text));
-    }
 
-    private void saveToDownloads(String name, String mime, String text) {
-        boolean ok = false;
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-                values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
-                values.put(MediaStore.MediaColumns.RELATIVE_PATH,
-                        Environment.DIRECTORY_DOWNLOADS);
-                values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-                Uri uri = host.getContentResolver().insert(
-                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                if (uri != null) {
-                    try (OutputStream out = host.getContentResolver()
-                            .openOutputStream(uri)) {
-                        if (out != null) {
-                            out.write(text.getBytes(StandardCharsets.UTF_8));
-                            ok = true;
-                        }
-                    }
-                    ContentValues done = new ContentValues();
-                    done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                    host.getContentResolver().update(uri, done, null, null);
-                }
-            } else {
-                File dir = Environment.getExternalStoragePublicDirectory(
-                        Environment.DIRECTORY_DOWNLOADS);
-                if (dir != null && (dir.exists() || dir.mkdirs())) {
-                    try (OutputStream out = new FileOutputStream(
-                            new File(dir, name))) {
-                        out.write(text.getBytes(StandardCharsets.UTF_8));
-                        ok = true;
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-            ok = false;
-        }
-        boolean saved = ok;
-        host.runOnUiThread(() -> Toast.makeText(host, saved
-                ? host.getString(R.string.inspector_saved, name)
-                : host.getString(R.string.inspector_save_failed),
-                Toast.LENGTH_LONG).show());
-    }
 
-    private void share(String text) {
-        String capped = text.length() > 200_000
-                ? text.substring(0, 200_000) : text;
-        Intent intent = new Intent(Intent.ACTION_SEND);
-        intent.setType("text/plain");
-        intent.putExtra(Intent.EXTRA_TEXT, capped);
-        try {
-            host.startActivity(Intent.createChooser(intent, "Share response"));
-        } catch (Exception ignored) {
-            Toast.makeText(host, R.string.inspector_save_failed,
-                    Toast.LENGTH_SHORT).show();
-        }
-    }
 
-    private void copy(String text) {
-        host.copyToClipboard(text == null ? "" : text);
-        Toast.makeText(host, R.string.inspector_copied,
-                Toast.LENGTH_SHORT).show();
-    }
 
     // ------------------------------------------------------------ UI helpers
 
@@ -1400,19 +1320,11 @@ final class NetworkInspectorController {
     }
 
     private View divider() {
-        View view = new View(host);
-        view.setBackgroundColor(dividerColor());
-        view.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, host.dp(1)));
-        return view;
+        return UiTokens.divider(host, night());
     }
 
     private TextView smallText(String text) {
-        TextView view = new TextView(host);
-        view.setText(text);
-        view.setTextColor(mutedColor());
-        view.setTextSize(12f);
-        return view;
+        return UiTokens.smallText(host, text, night());
     }
 
     private TextView monoText(String text) {
@@ -1426,13 +1338,7 @@ final class NetworkInspectorController {
     }
 
     private TextView sectionTitle(String text) {
-        TextView view = new TextView(host);
-        view.setText(text);
-        view.setTextColor(textColor());
-        view.setTextSize(13f);
-        view.setTypeface(Typeface.DEFAULT_BOLD);
-        view.setPadding(0, host.dp(12), 0, host.dp(4));
-        return view;
+        return UiTokens.sectionTitle(host, text, night());
     }
 
     private TextView textButton(String text) {
@@ -1471,20 +1377,7 @@ final class NetworkInspectorController {
     }
 
     private TextView makeChip(String label, boolean selected) {
-        TextView chip = new TextView(host);
-        chip.setText(label);
-        chip.setTextSize(13f);
-        chip.setGravity(Gravity.CENTER);
-        chip.setMinHeight(host.dp(38));
-        chip.setPadding(host.dp(13), host.dp(5), host.dp(13), host.dp(5));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.setMarginEnd(host.dp(8));
-        params.bottomMargin = host.dp(6);
-        chip.setLayoutParams(params);
-        styleChip(chip, selected);
-        return chip;
+        return UiTokens.chip(host, label, selected, night());
     }
 
     private TextView actionChip(String label, View.OnClickListener click) {
@@ -1494,18 +1387,7 @@ final class NetworkInspectorController {
     }
 
     private void styleChip(TextView chip, boolean selected) {
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setCornerRadius(host.dp(19));
-        int accent = accent();
-        if (selected) {
-            bg.setColor(accent);
-            chip.setTextColor(night() ? 0xFF0B1B33 : 0xFFFFFFFF);
-        } else {
-            bg.setColor((accent & 0x00FFFFFF) | 0x1F000000);
-            chip.setTextColor(accent);
-        }
-        chip.setBackground(bg);
+        UiTokens.styleChip(chip, selected, night());
     }
 
     private void badgeColors(TextView view, int color) {
@@ -1867,7 +1749,7 @@ final class NetworkInspectorController {
                     }
                 }
                 if (event.preview != null) {
-                    copy(event.preview);
+                    exporter.copy(event.preview);
                 }
             });
         }
