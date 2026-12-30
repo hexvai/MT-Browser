@@ -133,6 +133,7 @@ public class MainActivity extends AppCompatActivity {
     final HomeController homeController = new HomeController(this);
     final BackupController backupController = new BackupController(this);
     final CookieController cookieController = new CookieController(this);
+    final SiteDataController siteDataController = new SiteDataController(this);
     final FloatingButtonController floatingButtonController = new FloatingButtonController(this);
     final ErrorPageController errorPageController = new ErrorPageController(this);
     final LinkMenuController linkMenuController = new LinkMenuController(this);
@@ -681,6 +682,7 @@ public class MainActivity extends AppCompatActivity {
     void applyCookieSettings() { cookieController.applyCookieSettings(); }
     void updateCookieSummary(@Nullable TextView v) { cookieController.updateCookieSummary(v); }
     void showSiteCookiesDialog() { cookieController.showSiteCookiesDialog(); }
+    void showWebsiteData() { siteDataController.show(); }
     void clearSiteDataFor(@Nullable String u) { cookieController.clearSiteDataFor(u); }
     private void flushCookies() { cookieController.flushCookies(); }
     void updateMediaButton(int c) { floatingButtonController.updateMediaButton(c); }

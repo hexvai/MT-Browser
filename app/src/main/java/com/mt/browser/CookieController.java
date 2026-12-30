@@ -2,7 +2,7 @@ package com.mt.browser;
 import android.net.Uri;import android.webkit.CookieManager;import android.webkit.WebStorage;
 import android.widget.TextView;import android.widget.Toast;
 import androidx.annotation.NonNull;import androidx.annotation.Nullable;
-import androidx.appcompat.app.AlertDialog;import androidx.webkit.Profile;
+import androidx.webkit.Profile;
 /** Cookie/profile scoping: normal vs isolated incognito profile stores. */
 final class CookieController {
     private final MainActivity host;
@@ -56,7 +56,7 @@ final class CookieController {
 
     /** CookieManager scoped to the tab's profile (default manager for normal host.tabs). */
     @NonNull
-    private CookieManager cookieManagerForTab(@Nullable Tab tab) {
+    CookieManager cookieManagerForTab(@Nullable Tab tab) {
         Profile profile = profileForTab(tab);
         if (profile != null) {
             try {
@@ -66,6 +66,20 @@ final class CookieController {
             }
         }
         return CookieManager.getInstance();
+    }
+
+    /** WebStorage scoped to the tab's profile (default for normal tabs). */
+    @NonNull
+    WebStorage webStorageForTab(@Nullable Tab tab) {
+        Profile profile = profileForTab(tab);
+        if (profile != null) {
+            try {
+                return profile.getWebStorage();
+            } catch (Exception ignored) {
+                // Fall through to the default store only if the provider failed.
+            }
+        }
+        return WebStorage.getInstance();
     }
 
     void clearIncognitoProfileData() {
@@ -115,76 +129,9 @@ final class CookieController {
         summary.setText(host.getString(R.string.cookie_summary, count, hostName));
     }
 
+    /** Site cookies now live in the unified Website Data inspector. */
     void showSiteCookiesDialog() {
-        final Tab originTab = host.getActiveTab();
-        String url = host.webView == null ? null : host.webView.getUrl();
-        if (url == null || url.isEmpty()) {
-            Toast.makeText(host, R.string.no_site_loaded, Toast.LENGTH_SHORT).show();
-            return;
-        }
-        String cookie = cookieManagerForTab(originTab).getCookie(url);
-        if (cookie == null || cookie.trim().isEmpty()) {
-            Toast.makeText(host, R.string.no_site_cookies, Toast.LENGTH_SHORT).show();
-            return;
-        }
-        String hostName = host.extractDomain(url);
-        if (hostName.isEmpty()) {
-            hostName = url;
-        }
-        new AlertDialog.Builder(host)
-                .setTitle(host.getString(R.string.site_cookies_title, hostName))
-                .setMessage(maskCookies(cookie))
-                .setPositiveButton(R.string.clear, (dialog, which) -> {
-                    clearCookiesForUrl(url, originTab);
-                    Toast.makeText(host, R.string.site_cookies_cleared,
-                            Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton(R.string.close, null)
-                .show();
-    }
-
-    @NonNull
-    private String maskCookies(@NonNull String cookie) {
-        StringBuilder out = new StringBuilder();
-        for (String part : cookie.split(";")) {
-            String name = part.split("=", 2)[0].trim();
-            if (!name.isEmpty()) {
-                if (out.length() > 0) out.append("\n");
-                out.append(name).append(" = ••••");
-            }
-        }
-        return out.toString();
-    }
-
-    private void clearCookiesForUrl(@Nullable String url, @Nullable Tab tab) {
-        if (url == null || url.isEmpty()) {
-            return;
-        }
-        try {
-            CookieManager manager = cookieManagerForTab(tab);
-            String cookie = manager.getCookie(url);
-            if (cookie != null) {
-                for (String part : cookie.split(";")) {
-                    String name = part.split("=", 2)[0].trim();
-                    if (!name.isEmpty()) {
-                        String hostName = Uri.parse(url).getHost();
-                        String[] paths = {"/", Uri.parse(url).getPath()};
-                        for (String path : paths) {
-                            if (path == null || path.isEmpty()) continue;
-                            manager.setCookie(url, name + "=; Max-Age=0; path=" + path);
-                            if (hostName != null) {
-                                manager.setCookie(url, name + "=; Max-Age=0; path=" + path
-                                        + "; domain=" + hostName);
-                                manager.setCookie(url, name + "=; Max-Age=0; path=" + path
-                                        + "; domain=." + hostName);
-                            }
-                        }
-                    }
-                }
-            }
-            manager.flush();
-        } catch (Exception ignored) {
-        }
+        host.showWebsiteData();
     }
 
     void clearSiteDataFor(@Nullable String url) {

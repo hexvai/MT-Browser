@@ -163,3 +163,25 @@ current-page match and private-tab opt-in on every call, and enforces
 caps both ways). No privileged native object is exposed to arbitrary pages
 beyond this token-gated channel. Installs (URL/import/paste) always show
 name/version/matches/grants with an untrusted-code warning first.
+
+### Website data inspector (Phase 1C)
+
+One screen (`SiteDataController`, sections Overview | Cookies | Local |
+Session | IndexedDB | Cache) reached from Settings ("Website data") and
+the shield/site dialog; it replaces the old site-cookies dialog.
+`SiteDataLogic` is the pure layer (cookie parse/merge, deletion-cookie
+strings, sensitive masking, domain derivation, size formatting).
+
+Honest WebView limits, stated in the UI: `CookieManager.getCookie(url)`
+returns only name=value pairs visible to a queried URL — attributes
+(domain/path/expiry/Secure/HttpOnly/SameSite) are not exposed and there
+is no global cookie enumeration, so cookie domains come from the current
+site, history, bookmarks or manual lookup. Deletion expires every
+domain/path variant and is verified by re-reading. Storage inspection
+(Local/Session viewer-editor, IndexedDB databases/stores/counts/sample
+keys, Cache Storage, `navigator.storage.estimate`) runs
+origin-restricted JS in the current tab only, with the returned origin
+checked against the tab host; record values are not read from IndexedDB.
+Sensitive-looking values are masked by default with per-item reveal and
+are never logged or persisted. Private tabs use their isolated profile's
+CookieManager/WebStorage and page storage only.

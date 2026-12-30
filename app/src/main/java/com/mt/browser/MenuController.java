@@ -454,6 +454,10 @@ final class MenuController {
             labels.add(host.getString(R.string.block_log));
             actions.add(() -> showBlockLog(tab));
         }
+        if (browsing) {
+            labels.add(host.getString(R.string.website_data));
+            actions.add(() -> host.showWebsiteData());
+        }
         labels.add(host.getString(R.string.manage_filter_lists));
         actions.add(() -> host.browserSettings.showFilterListsDialog());
         labels.add(host.getString(R.string.statistics));
