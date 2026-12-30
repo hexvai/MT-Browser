@@ -121,6 +121,43 @@ final class DownloadControls {
                 forcedName, forcedCookie, extraHeaders, allowGlobalCookieFallback);
     }
 
+    /**
+     * Existing task with the same URL + file name (active, paused, completed
+     * or failed), or null. The UI offers resume/open/re-download/cancel
+     * instead of silently starting a second copy.
+     */
+    @Nullable
+    public FastDownloadManager.Task findDuplicate(@NonNull String url,
+                                                  @Nullable String fileName) {
+        String name = fileName;
+        if (name == null || name.trim().isEmpty()) {
+            name = URLUtil.guessFileName(url, null, null);
+        }
+        FastDownloadManager.Task best = null;
+        for (FastDownloadManager.Task task : mgr.getTasks()) {
+            if (!DownloadLogic.isDuplicate(url, name, task.url, task.fileName)) {
+                continue;
+            }
+            // Prefer an active/paused copy over a completed/failed record.
+            if (best == null || (task.isActive() && !best.isActive())) {
+                best = task;
+            }
+        }
+        return best;
+    }
+
+    /** Re-download: a fresh task even when a duplicate already exists. */
+    @Nullable
+    public FastDownloadManager.Task startDownloadForceNew(
+            @NonNull String url, @Nullable String userAgent,
+            @Nullable String contentDisposition, @Nullable String mimeType,
+            @Nullable String referer, @Nullable Map<String, String> extraHeaders,
+            @Nullable String forcedName, @Nullable String forcedCookie,
+            boolean allowGlobalCookieFallback) {
+        return startTask(url, userAgent, contentDisposition, mimeType, referer,
+                forcedName, forcedCookie, extraHeaders, allowGlobalCookieFallback, true);
+    }
+
     @Nullable
     private FastDownloadManager.Task startTask(@NonNull String url, @Nullable String userAgent,
                            @Nullable String contentDisposition, @Nullable String mimeType,
@@ -128,6 +165,17 @@ final class DownloadControls {
                            @Nullable String forcedCookie,
                            @Nullable Map<String, String> extraHeaders,
                            boolean allowGlobalCookieLookup) {
+        return startTask(url, userAgent, contentDisposition, mimeType, referer,
+                forcedName, forcedCookie, extraHeaders, allowGlobalCookieLookup, false);
+    }
+
+    @Nullable
+    private FastDownloadManager.Task startTask(@NonNull String url, @Nullable String userAgent,
+                           @Nullable String contentDisposition, @Nullable String mimeType,
+                           @Nullable String referer, @Nullable String forcedName,
+                           @Nullable String forcedCookie,
+                           @Nullable Map<String, String> extraHeaders,
+                           boolean allowGlobalCookieLookup, boolean forceNew) {
         if (!mgr.isHttpUrl(url)) {
             return null;
         }
@@ -160,10 +208,13 @@ final class DownloadControls {
 
         FastDownloadManager.Task duplicate = null;
         synchronized (mgr.tasks) {
-            for (FastDownloadManager.Task active : mgr.tasks.values()) {
-                if (active.isActive() && url.equals(active.url)) {
-                    duplicate = active;
-                    break;
+            if (!forceNew) {
+                for (FastDownloadManager.Task active : mgr.tasks.values()) {
+                    if (active.isActive() && DownloadLogic.isDuplicate(
+                            url, fileName, active.url, active.fileName)) {
+                        duplicate = active;
+                        break;
+                    }
                 }
             }
             if (duplicate == null) {
@@ -197,10 +248,12 @@ final class DownloadControls {
         }
         List<Call> calls;
         synchronized (task) {
-            if (task.status == FastDownloadManager.STATUS_PAUSED && task.pauseReason == FastDownloadManager.PAUSE_WIFI) {
-                // Explicit user pause of a Wi-Fi-held download: it must no
-                // longer auto-resume when Wi-Fi returns.
+            if (task.status == FastDownloadManager.STATUS_PAUSED
+                    && task.pauseReason != FastDownloadManager.PAUSE_USER) {
+                // Explicit user pause of a held download (Wi-Fi / network /
+                // interrupted / scheduled): it must no longer auto-resume.
                 task.pauseReason = FastDownloadManager.PAUSE_USER;
+                task.scheduledAt = 0;
                 mgr.saveTask(task);
                 mgr.setWifiWaitingPersisted(task.id, false);
                 mgr.notifyChanged();
@@ -307,7 +360,8 @@ final class DownloadControls {
                     } else {
                         waitingChanged |= waitingIds.remove(task.id);
                     }
-                } else if (reason == FastDownloadManager.PAUSE_USER && task.isWaitingForWifi()) {
+                } else if (reason == FastDownloadManager.PAUSE_USER
+                        && (task.isWaitingForWifi() || task.isWaitingForNetwork())) {
                     task.pauseReason = FastDownloadManager.PAUSE_USER;
                     mgr.saveTask(task);
                     waitingChanged |= waitingIds.remove(task.id);
@@ -467,6 +521,71 @@ final class DownloadControls {
             mgr.deleteTask(task.id);
         }
         mgr.notifyChanged();
+    }
+
+    /**
+     * Renames a completed download: MediaStore DISPLAY_NAME for content://
+     * files, a real file rename for legacy file:// records. The record is
+     * updated only when the file rename actually succeeded.
+     */
+    public boolean renameCompleted(@Nullable String id, @Nullable String newName) {
+        FastDownloadManager.Task task = mgr.getTask(id);
+        if (task == null || task.status != FastDownloadManager.STATUS_COMPLETED
+                || task.fileUri == null || newName == null
+                || newName.trim().isEmpty()) {
+            return false;
+        }
+        String clean = mgr.sanitizeFileName(newName.trim());
+        if (clean.isEmpty() || clean.equals(task.fileName)) {
+            return false;
+        }
+        boolean renamed = false;
+        try {
+            Uri uri = Uri.parse(task.fileUri);
+            if ("file".equalsIgnoreCase(uri.getScheme()) && uri.getPath() != null) {
+                File source = new File(uri.getPath());
+                File target = new File(source.getParentFile(), clean);
+                if (source.isFile() && !target.exists()
+                        && source.renameTo(target)) {
+                    task.fileUri = Uri.fromFile(target).toString();
+                    renamed = true;
+                }
+            } else {
+                ContentValues values = new ContentValues();
+                values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, clean);
+                renamed = mgr.appContext.getContentResolver()
+                        .update(uri, values, null, null) > 0;
+            }
+        } catch (Exception e) {
+            renamed = false;
+        }
+        if (renamed) {
+            synchronized (task) {
+                task.fileName = clean;
+                task.keepFileName = true;
+            }
+            mgr.saveTask(task);
+            mgr.notifyChanged();
+        }
+        return renamed;
+    }
+
+    /** Deletes the downloaded file itself, then removes the record. */
+    public void deleteFileAndRecord(@Nullable String id) {
+        FastDownloadManager.Task task = mgr.getTask(id);
+        if (task != null && task.fileUri != null) {
+            try {
+                Uri uri = Uri.parse(task.fileUri);
+                if ("file".equalsIgnoreCase(uri.getScheme()) && uri.getPath() != null) {
+                    mgr.deleteQuietly(new File(uri.getPath()));
+                } else {
+                    mgr.appContext.getContentResolver().delete(uri, null, null);
+                }
+            } catch (Exception ignored) {
+                // Record removal still proceeds; a missing file is not an error.
+            }
+        }
+        remove(id);
     }
 
     public void shutdown() {

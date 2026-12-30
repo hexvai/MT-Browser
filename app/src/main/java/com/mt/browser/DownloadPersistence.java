@@ -99,7 +99,8 @@ final class DownloadPersistence {
                     if (object == null) {
                         continue;
                     }
-                    FastDownloadManager.Task task = FastDownloadManager.Task.fromJson(object);
+                    FastDownloadManager.Task task = FastDownloadManager.Task.fromJson(object,
+                            mgr.isAutoResumeInterrupted());
                     if (task.url != null && !task.url.isEmpty() && !mgr.tasks.containsKey(task.id)) {
                         mgr.tasks.put(task.id, task);
                         migrated.add(task);
@@ -155,6 +156,10 @@ final class DownloadPersistence {
                     File dir = mgr.workDir(task);
                     long onDisk = mgr.clampToTotal(task, mgr.partBytes(dir));
                     task.downloaded.set(onDisk);
+                    if (task.partsCount > 0) {
+                        task.partOffsets = DownloadWorkFiles.partOffsets(dir,
+                                task.partsCount);
+                    }
                     if (onDisk <= 0 && task.partsCount > 0) {
                         // The staged bytes vanished (e.g. user cleared app storage files)
                         // so the old part layout is no longer resumable.

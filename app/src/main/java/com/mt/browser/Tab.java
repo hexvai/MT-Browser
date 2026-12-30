@@ -77,6 +77,9 @@ final class Tab {
     volatile String mainPageUrl;
     /** Tab group id, or null when ungrouped. Private tabs are never grouped. */
     String groupId;
+    /** Pinned tabs sit in their own overview section and survive close-all.
+     *  Private tabs cannot be pinned (a pin must persist, private must not). */
+    boolean pinned;
     /** Requests blocked on the current page. */
     final java.util.concurrent.atomic.AtomicInteger blocked =
             new java.util.concurrent.atomic.AtomicInteger();

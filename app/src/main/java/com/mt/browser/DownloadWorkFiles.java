@@ -226,14 +226,18 @@ final class DownloadWorkFiles {
     }
 
     /**
-     * Re-schedules downloads that were queued/running when the process died, plus
-     * Wi-Fi-held downloads when the network now allows them. User-paused mgr.tasks stay
-     * paused (with their partial bytes) until the user taps Resume.
+     * Re-schedules downloads the user opted to auto-resume (queued after
+     * restore), connectivity-paused downloads when the network is back, and
+     * Wi-Fi-held downloads when the network now allows them. Interrupted and
+     * user-paused tasks stay paused until the user taps Resume.
      */
     void resumeRecoveredTasks() {
         List<FastDownloadManager.Task> recovered = new ArrayList<>();
         for (FastDownloadManager.Task task : mgr.getTasks()) {
             if (task.status == FastDownloadManager.STATUS_QUEUED) {
+                recovered.add(task);
+            } else if (task.isWaitingForNetwork() && mgr.isOnline()) {
+                // Connectivity-paused before process death, network is back.
                 recovered.add(task);
             } else if (task.isWaitingForWifi() && !mgr.shouldWaitForWifi()) {
                 // Held for Wi-Fi before the process died, but an unmetered
@@ -251,30 +255,63 @@ final class DownloadWorkFiles {
 
     @NonNull
     static String normalizeValidator(@NonNull String value) {
-        String v = value.trim();
-        if (v.startsWith("W/") || v.startsWith("w/")) {
-            v = v.substring(2).trim();
-        }
-        return v;
+        return DownloadLogic.normalizeValidator(value);
     }
 
     /** True when both the saved and the freshly probed validator are known and differ. */
     static boolean validatorChanged(@Nullable String saved, @Nullable String current) {
-        if (saved == null || saved.isEmpty() || current == null || current.isEmpty()) {
-            return false; // unknown validators can never prove the file changed
-        }
-        return !normalizeValidator(saved).equals(normalizeValidator(current));
+        return DownloadLogic.validatorChanged(saved, current);
     }
 
+    /**
+     * If-Range validator: a weak ETag is never sent (RFC 9110), so a weak
+     * ETag falls back to Last-Modified, and with neither the resume relies
+     * on strict Content-Range validation alone.
+     */
     @Nullable
     static String firstValidator(@NonNull FastDownloadManager.Task task) {
-        if (task.etag != null && !task.etag.isEmpty()) {
-            return task.etag;
+        return DownloadLogic.ifRangeValidator(task.etag, task.lastModified);
+    }
+
+    /** Current part-file lengths as the persisted offset snapshot. */
+    @NonNull
+    static String partOffsets(@Nullable File dir, int parts) {
+        if (dir == null || parts <= 0) {
+            return "";
         }
-        if (task.lastModified != null && !task.lastModified.isEmpty()) {
-            return task.lastModified;
+        long[] offsets = new long[parts];
+        for (int i = 0; i < parts; i++) {
+            File part = new File(dir, "part_" + i);
+            offsets[i] = part.isFile() ? part.length() : 0;
         }
-        return null;
+        return DownloadLogic.encodeOffsets(offsets);
+    }
+
+    /**
+     * Streams {@code file} once computing {SHA-256 hex, MD5 Base64}.
+     * Returns nulls on IO failure so the caller can fail the download
+     * instead of saving an unverified file.
+     */
+    @NonNull
+    static String[] checksums(@NonNull File file) {
+        try {
+            java.security.MessageDigest sha =
+                    java.security.MessageDigest.getInstance("SHA-256");
+            java.security.MessageDigest md5 =
+                    java.security.MessageDigest.getInstance("MD5");
+            byte[] buffer = new byte[FastDownloadManager.BUFFER_SIZE];
+            try (InputStream in = new BufferedInputStream(new FileInputStream(file))) {
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    sha.update(buffer, 0, read);
+                    md5.update(buffer, 0, read);
+                }
+            }
+            return new String[]{DownloadLogic.hex(sha.digest()),
+                    DownloadLogic.base64Encode(md5.digest())};
+        } catch (Exception e) {
+            return new String[]{null, null};
+        }
     }
 
     /** "-1" or "/TOTAL" tail of a Content-Range header, or -1 when unknown. */
@@ -310,36 +347,72 @@ final class DownloadWorkFiles {
         cancelCalls(new ArrayList<>(task.calls));
     }
 
-    /** Checks the cache volume (parts + merged copy) and the Downloads volume (final copy). */
-    boolean hasEnoughSpace(long totalBytes) {
-        long payload = totalBytes > 0 ? totalBytes : 64L * 1024L * 1024L;
-        long cacheNeeded = payload * 2 + FastDownloadManager.STORAGE_HEADROOM;
-        long targetNeeded = payload + FastDownloadManager.STORAGE_HEADROOM;
-        try {
-            StatFs cache = new StatFs(mgr.appContext.getFilesDir().getAbsolutePath());
-            if (cache.getAvailableBytes() < cacheNeeded) {
-                return false;
-            }
-        } catch (Exception ignored) {
-            // Can't measure: let the write mgr.fail later instead of blocking the download.
+    /**
+     * Free-space check before start/resume: remaining payload (+ merged copy
+     * for multi-part) + headroom on the app-storage volume, full file +
+     * headroom on the Downloads volume. Unmeasurable volumes never block.
+     */
+    boolean hasEnoughSpace(long totalBytes, long alreadyDownloaded, boolean multiPart) {
+        return DownloadLogic.storageOk(freeBytes(mgr.appContext.getFilesDir()),
+                freeBytes(downloadsDir()), totalBytes, alreadyDownloaded, multiPart,
+                FastDownloadManager.STORAGE_HEADROOM);
+    }
+
+    /** Clear storage error with the numbers, e.g. "need 500 MB, 120 MB free". */
+    @NonNull
+    String storageError(long totalBytes, long alreadyDownloaded, boolean multiPart) {
+        long needWork = DownloadLogic.neededOnWorkVolume(totalBytes,
+                alreadyDownloaded, multiPart, FastDownloadManager.STORAGE_HEADROOM);
+        long freeWork = freeBytes(mgr.appContext.getFilesDir());
+        long needTarget = DownloadLogic.neededOnTargetVolume(totalBytes,
+                FastDownloadManager.STORAGE_HEADROOM);
+        long freeTarget = freeBytes(downloadsDir());
+        long need = needWork;
+        long free = freeWork;
+        if (freeTarget >= 0 && freeTarget < needTarget
+                && (freeWork < 0 || freeWork >= needWork)) {
+            need = needTarget;
+            free = freeTarget;
         }
+        return FastDownloadManager.ERROR_STORAGE + " (need " + formatBytes(need)
+                + ", " + formatBytes(Math.max(0, free)) + " free)";
+    }
+
+    private static long freeBytes(@Nullable File dir) {
         try {
-            File dir = Environment.getExternalStoragePublicDirectory(
-                    Environment.DIRECTORY_DOWNLOADS);
             File existing = dir;
             while (existing != null && !existing.exists()) {
                 existing = existing.getParentFile();
             }
-            if (existing != null) {
-                StatFs target = new StatFs(existing.getAbsolutePath());
-                if (target.getAvailableBytes() < targetNeeded) {
-                    return false;
-                }
-            }
-        } catch (Exception ignored) {
-            // Same as above.
+            return existing == null ? -1
+                    : new StatFs(existing.getAbsolutePath()).getAvailableBytes();
+        } catch (Exception e) {
+            return -1;
         }
-        return true;
+    }
+
+    @Nullable
+    private static File downloadsDir() {
+        try {
+            return Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    @NonNull
+    static String formatBytes(long bytes) {
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        if (bytes < 1024L * 1024) {
+            return (bytes / 1024) + " KB";
+        }
+        if (bytes < 1024L * 1024 * 1024) {
+            return String.format(Locale.US, "%.0f MB", bytes / (1024.0 * 1024));
+        }
+        return String.format(Locale.US, "%.1f GB", bytes / (1024.0 * 1024 * 1024));
     }
 
     @NonNull

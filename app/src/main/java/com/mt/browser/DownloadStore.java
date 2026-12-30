@@ -29,7 +29,7 @@ final class DownloadStore extends SQLiteOpenHelper {
 
     private static final String TAG = "DownloadStore";
     private static final String DB_NAME = "fast_downloads.db";
-    private static final int DB_VERSION = 2;
+    private static final int DB_VERSION = 3;
     private static final String TABLE = "downloads";
 
     private static final String COL_ID = "id";
@@ -56,10 +56,24 @@ final class DownloadStore extends SQLiteOpenHelper {
     private static final String COL_KIND = "kind";
     private static final String COL_FORMAT_SELECTOR = "format_selector";
     private static final String COL_AUDIO_ONLY = "audio_only";
+    // Phase 3: pause reason/schedule survive process death, integrity data,
+    // user notice and the part-offset snapshot beside the task row.
+    private static final String COL_PAUSE_REASON = "pause_reason";
+    private static final String COL_SCHEDULED_AT = "scheduled_at";
+    private static final String COL_SHA256 = "sha256";
+    private static final String COL_CONTENT_MD5 = "content_md5";
+    private static final String COL_NOTICE = "notice";
+    private static final String COL_PART_OFFSETS = "part_offsets";
+
+    /** Read once at open: decides interrupted vs auto-resumed on restore. */
+    private final boolean autoResumeInterrupted;
 
     DownloadStore(@NonNull Context context) {
         super(context.getApplicationContext(), DB_NAME, null, DB_VERSION);
         setWriteAheadLoggingEnabled(true);
+        autoResumeInterrupted = context.getApplicationContext()
+                .getSharedPreferences(FastDownloadManager.PREFS, Context.MODE_PRIVATE)
+                .getBoolean(FastDownloadManager.KEY_AUTO_RESUME, false);
     }
 
     @Override
@@ -87,7 +101,13 @@ final class DownloadStore extends SQLiteOpenHelper {
                 + COL_COOKIE_FALLBACK + " INTEGER NOT NULL DEFAULT 1, "
                 + COL_KIND + " INTEGER NOT NULL DEFAULT 0, "
                 + COL_FORMAT_SELECTOR + " TEXT, "
-                + COL_AUDIO_ONLY + " INTEGER NOT NULL DEFAULT 0"
+                + COL_AUDIO_ONLY + " INTEGER NOT NULL DEFAULT 0, "
+                + COL_PAUSE_REASON + " INTEGER NOT NULL DEFAULT 0, "
+                + COL_SCHEDULED_AT + " INTEGER NOT NULL DEFAULT 0, "
+                + COL_SHA256 + " TEXT, "
+                + COL_CONTENT_MD5 + " TEXT, "
+                + COL_NOTICE + " TEXT, "
+                + COL_PART_OFFSETS + " TEXT"
                 + ")");
         db.execSQL("CREATE INDEX idx_downloads_created_at ON " + TABLE
                 + " (" + COL_CREATED_AT + ")");
@@ -106,6 +126,22 @@ final class DownloadStore extends SQLiteOpenHelper {
                         + " INTEGER NOT NULL DEFAULT 0");
             } catch (Exception ignored) {
                 // Columns may already exist on a partially migrated install.
+            }
+        }
+        if (oldVersion < 3) {
+            String[] columns = {
+                    COL_PAUSE_REASON + " INTEGER NOT NULL DEFAULT 0",
+                    COL_SCHEDULED_AT + " INTEGER NOT NULL DEFAULT 0",
+                    COL_SHA256 + " TEXT",
+                    COL_CONTENT_MD5 + " TEXT",
+                    COL_NOTICE + " TEXT",
+                    COL_PART_OFFSETS + " TEXT"};
+            for (String column : columns) {
+                try {
+                    db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN " + column);
+                } catch (Exception ignored) {
+                    // Column may already exist on a partially migrated install.
+                }
             }
         }
         if (oldVersion < 1) {
@@ -170,12 +206,20 @@ final class DownloadStore extends SQLiteOpenHelper {
      * so a delayed write can never overwrite a pause/cancel/completion state.
      */
     void updateProgress(@Nullable String id, long downloaded) {
+        updateProgress(id, downloaded, null);
+    }
+
+    void updateProgress(@Nullable String id, long downloaded,
+                        @Nullable String partOffsets) {
         if (id == null || id.isEmpty()) {
             return;
         }
         try {
             ContentValues values = new ContentValues();
             values.put(COL_DOWNLOADED, Math.max(0, downloaded));
+            if (partOffsets != null) {
+                values.put(COL_PART_OFFSETS, partOffsets);
+            }
             getWritableDatabase().update(TABLE, values,
                     COL_ID + "=? AND " + COL_STATUS + " IN (?,?)",
                     new String[]{id,
@@ -210,6 +254,12 @@ final class DownloadStore extends SQLiteOpenHelper {
         values.put(COL_KEEP_FILE_NAME, task.keepFileName ? 1 : 0);
         values.put(COL_COOKIE_FALLBACK, task.allowGlobalCookieFallback ? 1 : 0);
         // Legacy columns (removed feature): always written back as defaults.
+        values.put(COL_PAUSE_REASON, task.pauseReason);
+        values.put(COL_SCHEDULED_AT, task.scheduledAt);
+        values.put(COL_SHA256, task.sha256);
+        values.put(COL_CONTENT_MD5, task.contentMd5);
+        values.put(COL_NOTICE, task.notice);
+        values.put(COL_PART_OFFSETS, task.partOffsets);
         values.put(COL_KIND, 0);
         values.put(COL_FORMAT_SELECTOR, (String) null);
         values.put(COL_AUDIO_ONLY, 0);
@@ -217,7 +267,7 @@ final class DownloadStore extends SQLiteOpenHelper {
     }
 
     @Nullable
-    private static FastDownloadManager.Task taskFromCursor(@NonNull Cursor cursor) {
+    private FastDownloadManager.Task taskFromCursor(@NonNull Cursor cursor) {
         String id = getString(cursor, COL_ID);
         String url = getString(cursor, COL_URL);
         if (id == null || id.isEmpty() || url == null || url.isEmpty()) {
@@ -240,6 +290,10 @@ final class DownloadStore extends SQLiteOpenHelper {
         task.finalUrl = finalUrl != null && isHttpUrl(finalUrl) ? finalUrl : null;
         task.etag = emptyToNull(getString(cursor, COL_ETAG));
         task.lastModified = emptyToNull(getString(cursor, COL_LAST_MODIFIED));
+        task.sha256 = emptyToNull(getString(cursor, COL_SHA256));
+        task.contentMd5 = emptyToNull(getString(cursor, COL_CONTENT_MD5));
+        task.notice = emptyToNull(getString(cursor, COL_NOTICE));
+        task.partOffsets = emptyToNull(getString(cursor, COL_PART_OFFSETS));
         task.fileUri = emptyToNull(getString(cursor, COL_FILE_URI));
         task.error = emptyToNull(getString(cursor, COL_ERROR));
         task.totalBytes = getLong(cursor, COL_TOTAL_BYTES, -1L);
@@ -261,19 +315,18 @@ final class DownloadStore extends SQLiteOpenHelper {
             task.error = FastDownloadManager.ERROR_INTERRUPTED;
             task.speedBps = 0;
         }
-        // Unfinished work survives a process restart: running/queued tasks are
-        // auto-resumed from their part files, paused tasks stay paused, and
-        // completed/failed/canceled remain in their terminal state.
-        if (restoredStatus == FastDownloadManager.STATUS_QUEUED
-                || restoredStatus == FastDownloadManager.STATUS_RUNNING) {
-            task.status = FastDownloadManager.STATUS_QUEUED;
-            task.speedBps = 0;
-        } else if (restoredStatus == FastDownloadManager.STATUS_PAUSED) {
-            task.status = FastDownloadManager.STATUS_PAUSED;
-            task.speedBps = 0;
-        } else {
-            task.status = restoredStatus;
-        }
+        // Unfinished work survives a process restart with its part files.
+        // Queued/running tasks were interrupted: Paused/Interrupted with a
+        // manual Resume by default (auto-resume is an opt-in setting);
+        // paused tasks keep their persisted reason.
+        int[] restored = DownloadLogic.restoredState(restoredStatus,
+                getInt(cursor, COL_PAUSE_REASON, FastDownloadManager.PAUSE_USER),
+                autoResumeInterrupted);
+        task.status = restored[0];
+        task.pauseReason = restored[1];
+        task.speedBps = 0;
+        task.scheduledAt = task.pauseReason == FastDownloadManager.PAUSE_SCHEDULED
+                ? getLong(cursor, COL_SCHEDULED_AT, 0L) : 0L;
         return task;
     }
 

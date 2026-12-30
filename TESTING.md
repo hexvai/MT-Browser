@@ -25,3 +25,13 @@
 - Menu shortcuts: View page source → DevTools Source; View page
   resources → DevTools Media; floating button → media sheet unchanged.
 - Downloads, player playback, adblock, incognito, settings.
+- Phase 3 downloads: kill app mid-download -> Interrupted + Resume
+  (notification and list), auto-resume chip on/off, pause/resume/cancel
+  from notification, completion Open/Share, duplicate prompt
+  (active/paused/completed), detail SHA-256 copy, rename, delete file,
+  missing-file state, airplane-mode mid-download -> waiting-for-network
+  auto-resume, low-storage error, server-changed-file restart notice.
+- Phase 3 tabs: pin/unpin + Pinned section, close-all keeps pinned,
+  private tab has no pin action, search filter, multi-select bulk
+  close/move-to-group, close duplicates, save/restore/delete named
+  session (restore stays lazy), session restore keeps pins.

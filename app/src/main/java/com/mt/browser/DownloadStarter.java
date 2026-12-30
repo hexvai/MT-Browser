@@ -93,12 +93,40 @@ final class DownloadStarter {
                                     @Nullable String referer, @Nullable String cookie,
                                     boolean allowGlobalCookie) {
         host.permissionManager.requestNotificationPermission();
+        // Duplicate check (same URL + file name): offer resume/open/
+        // re-download/cancel instead of a silent second copy.
+        String guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+        FastDownloadManager.Task duplicate =
+                FastDownloadManager.get(host).findDuplicate(url, guessedName);
+        if (duplicate != null) {
+            DuplicateDownloadDialog.show(host, duplicate,
+                    new DuplicateDownloadDialog.Actions() {
+                        @Override
+                        public void onRedownload() {
+                            startFastDownload(url, userAgent, contentDisposition,
+                                    mimeType, referer, cookie, allowGlobalCookie, true);
+                        }
+                    });
+            return;
+        }
+        startFastDownload(url, userAgent, contentDisposition, mimeType, referer,
+                cookie, allowGlobalCookie, false);
+    }
+
+    private void startFastDownload(String url, String userAgent,
+                                   String contentDisposition, String mimeType,
+                                   @Nullable String referer, @Nullable String cookie,
+                                   boolean allowGlobalCookie, boolean forceNew) {
         FastDownloadManager.Task task = null;
         try {
-            // For isolated private host.tabs the already-resolved cookie is forced (even
-            // when null/empty) and global fallback stays disabled. Normal host.tabs keep
+            // For isolated private tabs the already-resolved cookie is forced (even
+            // when null/empty) and global fallback stays disabled. Normal tabs keep
             // the original allow-fallback behaviour so resume can restore the cookie.
-            task = FastDownloadManager.get(host).startDownload(
+            task = forceNew
+                    ? FastDownloadManager.get(host).startDownloadForceNew(
+                    url, userAgent, contentDisposition, mimeType, referer,
+                    null, null, allowGlobalCookie ? null : cookie, allowGlobalCookie)
+                    : FastDownloadManager.get(host).startDownload(
                     url, userAgent, contentDisposition, mimeType, referer,
                     null, null, allowGlobalCookie ? null : cookie, allowGlobalCookie);
         } catch (Exception e) {

@@ -211,7 +211,12 @@ final class DownloadEngine {
                 lastCheckpoint[0] = now;
                 // Periodic durable progress checkpoint for display after process death;
                 // actual mgr.resume bytes always come from the part files on disk.
-                mgr.store.updateProgress(task.id, downloaded);
+                String offsets = task.partsCount > 0
+                        ? DownloadWorkFiles.partOffsets(tempDir, task.partsCount) : null;
+                if (offsets != null) {
+                    task.partOffsets = offsets;
+                }
+                mgr.store.updateProgress(task.id, downloaded, offsets);
             }
             mgr.notifyChanged();
         }, 0, 500, TimeUnit.MILLISECONDS);
@@ -260,8 +265,12 @@ final class DownloadEngine {
                 }
             }
             if (remoteChanged) {
-                // The file on the server was replaced; old partial bytes are unusable.
+                // The file on the server was replaced; old partial bytes are
+                // unusable and must never merge with the new representation.
                 mgr.resetWorkDir(tempDir, task);
+                task.notice = FastDownloadManager.NOTICE_REMOTE_CHANGED;
+                task.sha256 = null;
+                task.contentMd5 = null;
             }
 
             if (probe.totalBytes > 0 || task.totalBytes <= 0) {
@@ -275,6 +284,9 @@ final class DownloadEngine {
             }
             if (probe.lastModified != null && !probe.lastModified.isEmpty()) {
                 task.lastModified = probe.lastModified;
+            }
+            if (probe.contentMd5 != null && !probe.contentMd5.trim().isEmpty()) {
+                task.contentMd5 = probe.contentMd5.trim();
             }
             if (probe.contentDisposition != null
                     && !(task.keepFileName && mgr.hasFileExtension(task.fileName))) {
@@ -291,8 +303,12 @@ final class DownloadEngine {
                     || task.mimeType.contains("*"))) {
                 task.mimeType = probeMime;
             }
-            if (!mgr.hasEnoughSpace(task.totalBytes)) {
-                throw new IOException(FastDownloadManager.ERROR_STORAGE);
+            long alreadyOnDisk = mgr.partBytes(tempDir);
+            boolean likelyMulti = task.connections > 1
+                    && task.totalBytes >= FastDownloadManager.MIN_MULTI_BYTES;
+            if (!mgr.hasEnoughSpace(task.totalBytes, alreadyOnDisk, likelyMulti)) {
+                throw new IOException(mgr.storageError(task.totalBytes,
+                        alreadyOnDisk, likelyMulti));
             }
 
             hadPartial = task.partsCount > 0 && mgr.partBytes(tempDir) > 0;
@@ -342,6 +358,10 @@ final class DownloadEngine {
                         }
                         // Server ignored Range or the remote file changed. Restart as
                         // one stream instead of merging a full 200 body into a part.
+                        if (e.getMessage() != null
+                                && e.getMessage().contains("changed")) {
+                            task.notice = FastDownloadManager.NOTICE_REMOTE_CHANGED;
+                        }
                         mgr.resetWorkDir(tempDir, task);
                         task.partsCount = 1;
                         task.connections = 1;
@@ -376,6 +396,19 @@ final class DownloadEngine {
             if (task.totalBytes > 0 && merged.length() != task.totalBytes) {
                 throw new IOException(FastDownloadManager.ERROR_INCOMPLETE);
             }
+            // Integrity: SHA-256 is always computed for the detail view; a
+            // server Content-MD5, when provided, must match or the file is
+            // corrupt — discard the parts so Retry fetches a clean copy.
+            String[] sums = DownloadWorkFiles.checksums(merged);
+            if (sums[0] == null) {
+                throw new IOException(FastDownloadManager.ERROR_INCOMPLETE);
+            }
+            if (!DownloadLogic.contentMd5Matches(task.contentMd5, sums[1])) {
+                mgr.resetWorkDir(tempDir, task);
+                task.sha256 = null;
+                throw new IOException(FastDownloadManager.ERROR_CORRUPT);
+            }
+            task.sha256 = sums[0];
             if (isStale(task, token) || task.cancelRequested) {
                 throw new IOException(FastDownloadManager.ERROR_CANCELED);
             }
@@ -409,6 +442,12 @@ final class DownloadEngine {
                         task.status = FastDownloadManager.STATUS_CANCELED;
                         task.error = FastDownloadManager.ERROR_CANCELED;
                         task.partsCount = 0;
+                    } else if (DownloadLogic.isConnectivityError(e) && !mgr.isOnline()) {
+                        // Connectivity went away mid-download: auto-pause and
+                        // resume by itself when a network returns.
+                        task.status = FastDownloadManager.STATUS_PAUSED;
+                        task.pauseReason = FastDownloadManager.PAUSE_NETWORK;
+                        task.error = null;
                     } else {
                         task.status = FastDownloadManager.STATUS_FAILED;
                         task.error = mgr.describe(e);
@@ -495,7 +534,11 @@ final class DownloadEngine {
                     }
                 }
                 String acceptRanges = response.header("Accept-Ranges");
-                boolean ranges = response.code() == 206
+                // A 206 without a matching Content-Range (bytes 0-0/TOTAL)
+                // does not prove range support.
+                boolean ranges = (response.code() == 206
+                        && DownloadLogic.validateRangeResponse(206, contentRange,
+                        0, 0, -1) == DownloadLogic.RangeVerdict.OK)
                         || "bytes".equalsIgnoreCase(acceptRanges);
                 String finalUrl = response.request().url().toString();
                 return new FastDownloadManager.Probe(total, ranges,
@@ -503,7 +546,8 @@ final class DownloadEngine {
                         response.header("ETag"),
                         response.header("Last-Modified"),
                         response.header("Content-Disposition"),
-                        response.header("Content-Type"));
+                        response.header("Content-Type"),
+                        response.header("Content-MD5"));
             }
         } finally {
             task.calls.remove(call);
@@ -514,7 +558,11 @@ final class DownloadEngine {
             throws IOException {
         File part = new File(dir, "part_0");
         IOException last = null;
-        for (int attempt = 0; attempt < FastDownloadManager.MAX_ATTEMPTS; attempt++) {
+        // Bounded retries, but an attempt that made progress (capped range
+        // chunk, flaky connection) does not burn the budget.
+        int failuresWithoutProgress = 0;
+        long lastExisting = -1;
+        for (int attempt = 0; attempt < FastDownloadManager.MAX_ATTEMPTS * 8; attempt++) {
             if (isStale(task, token)) {
                 throw new IOException(FastDownloadManager.ERROR_CANCELED);
             }
@@ -542,7 +590,15 @@ final class DownloadEngine {
                     throw e;
                 }
                 last = e;
-                sleepBackoff(attempt);
+                long nowExisting = part.isFile() ? part.length() : 0;
+                if (nowExisting > lastExisting && lastExisting >= 0) {
+                    failuresWithoutProgress = 0;
+                } else if (++failuresWithoutProgress
+                        >= FastDownloadManager.MAX_ATTEMPTS) {
+                    break;
+                }
+                lastExisting = nowExisting;
+                sleepBackoff(failuresWithoutProgress);
             }
         }
         throw last != null ? last : new IOException("Download failed");
@@ -585,19 +641,27 @@ final class DownloadEngine {
                     offset = 0;
                     String freshEtag = response.header("ETag");
                     String freshModified = response.header("Last-Modified");
+                    String freshMd5 = response.header("Content-MD5");
+                    task.contentMd5 = freshMd5 != null && !freshMd5.trim().isEmpty()
+                            ? freshMd5.trim() : null;
                     task.etag = freshEtag != null && !freshEtag.isEmpty() ? freshEtag : null;
                     task.lastModified = freshModified != null && !freshModified.isEmpty()
                             ? freshModified : null;
                 } else if (code == 206) {
                     String contentRange = response.header("Content-Range");
-                    long rangeStart = mgr.parseRangeStart(contentRange);
-                    if (rangeStart >= 0 && rangeStart != offset) {
-                        // Cannot safely append: drop the partial and restart cleanly.
+                    // Strict: 206 must carry a Content-Range starting exactly
+                    // at our offset, ending at total-1, with the known total.
+                    // Missing/mismatched headers mean the bytes cannot be
+                    // trusted as a continuation of the partial file.
+                    if (DownloadLogic.validateRangeResponse(code, contentRange,
+                            offset, -1, task.totalBytes)
+                            != DownloadLogic.RangeVerdict.OK) {
                         mgr.deleteQuietly(part);
                         task.downloaded.set(0);
                         task.totalBytes = -1;
                         task.etag = null;
                         task.lastModified = null;
+                        task.contentMd5 = null;
                         throw new IOException(FastDownloadManager.ERROR_INCOMPLETE);
                     }
                     long rangeTotal = mgr.parseRangeTotal(contentRange);
@@ -607,6 +671,7 @@ final class DownloadEngine {
                             || mgr.validatorChanged(task.lastModified, respModified)) {
                         // Server ignored If-Range and sent bytes from a different
                         // representation: discard the partial file and restart.
+                        task.notice = FastDownloadManager.NOTICE_REMOTE_CHANGED;
                         mgr.deleteQuietly(part);
                         task.downloaded.set(0);
                         task.etag = respEtag != null && !respEtag.isEmpty() ? respEtag : null;
@@ -793,7 +858,9 @@ final class DownloadEngine {
             throws IOException {
         long expected = end - start + 1;
         IOException last = null;
-        for (int attempt = 0; attempt < FastDownloadManager.MAX_ATTEMPTS; attempt++) {
+        int failuresWithoutProgress = 0;
+        long lastExisting = -1;
+        for (int attempt = 0; attempt < FastDownloadManager.MAX_ATTEMPTS * 8; attempt++) {
             if (isStale(task, token) || abort.get()) {
                 throw new IOException(FastDownloadManager.ERROR_CANCELED);
             }
@@ -820,7 +887,15 @@ final class DownloadEngine {
                     throw e;
                 }
                 last = e;
-                sleepBackoff(attempt);
+                long nowExisting = part.isFile() ? part.length() : 0;
+                if (nowExisting > lastExisting && lastExisting >= 0) {
+                    failuresWithoutProgress = 0;
+                } else if (++failuresWithoutProgress
+                        >= FastDownloadManager.MAX_ATTEMPTS) {
+                    break;
+                }
+                lastExisting = nowExisting;
+                sleepBackoff(failuresWithoutProgress);
             }
         }
         throw last != null ? last : new IOException("Part download failed");
@@ -864,13 +939,15 @@ final class DownloadEngine {
                     throw new IOException("HTTP " + response.code());
                 }
                 String contentRange = response.header("Content-Range");
-                long respStart = mgr.parseRangeStart(contentRange);
-                if (respStart >= 0 && respStart != rangeStart) {
-                    throw new IOException("Unexpected range");
-                }
-                long respTotal = mgr.parseRangeTotal(contentRange);
-                if (respTotal > 0 && task.totalBytes > 0 && respTotal != task.totalBytes) {
-                    throw new FastDownloadManager.RangeUnsupportedException("Remote size changed");
+                // Strict: Content-Range must exactly match the requested
+                // start/end and the known total; a missing or shifted range
+                // would splice wrong bytes into the merged file. Fall back
+                // to a clean single-stream fetch instead.
+                if (DownloadLogic.validateRangeResponse(response.code(), contentRange,
+                        rangeStart, end, task.totalBytes)
+                        != DownloadLogic.RangeVerdict.OK) {
+                    throw new FastDownloadManager.RangeUnsupportedException(
+                            "Unexpected range");
                 }
                 String respEtag = response.header("ETag");
                 String respModified = response.header("Last-Modified");
@@ -932,7 +1009,7 @@ final class DownloadEngine {
 
     static void sleepBackoff(int attempt) {
         try {
-            Thread.sleep(FastDownloadManager.RETRY_BASE_DELAY_MS * (attempt + 1L));
+            Thread.sleep(DownloadLogic.backoffMs(attempt));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

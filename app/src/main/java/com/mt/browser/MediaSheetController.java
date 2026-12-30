@@ -878,9 +878,51 @@ final class MediaSheetController {
         String fileName = mediaDownloadFileName(item);
         String mimeType = mediaMimeType(item);
 
+        FastDownloadManager.Task duplicate =
+                FastDownloadManager.get(host).findDuplicate(item.url, fileName);
+        if (duplicate != null) {
+            DuplicateDownloadDialog.show(host, duplicate,
+                    new DuplicateDownloadDialog.Actions() {
+                        @Override
+                        public void onRedownload() {
+                            startMediaDownloadNow(item, row, userAgent, referer,
+                                    cookie, headers, fileName, mimeType, true);
+                        }
+
+                        @Override
+                        public void onExistingUsed(
+                                @NonNull FastDownloadManager.Task existing) {
+                            MediaDownloadRow target = row != null ? row
+                                    : mediaDownloadRows.get(item.url);
+                            if (target != null) {
+                                target.taskId = existing.id;
+                                target.terminalShown = false;
+                                mediaDownloadRows.put(item.url, target);
+                                applyMediaTaskState(target, existing);
+                            }
+                        }
+                    });
+            return;
+        }
+        startMediaDownloadNow(item, row, userAgent, referer, cookie, headers,
+                fileName, mimeType, false);
+    }
+
+    private void startMediaDownloadNow(@NonNull MediaItem item,
+                                       @Nullable MediaDownloadRow row,
+                                       @Nullable String userAgent,
+                                       @Nullable String referer,
+                                       @Nullable String cookie,
+                                       @NonNull Map<String, String> headers,
+                                       @NonNull String fileName,
+                                       @Nullable String mimeType, boolean forceNew) {
         FastDownloadManager.Task task = null;
         try {
-            task = FastDownloadManager.get(host).startDownload(
+            task = forceNew
+                    ? FastDownloadManager.get(host).startDownloadForceNew(
+                    item.url, userAgent, null, mimeType, referer,
+                    headers, fileName, cookie, false)
+                    : FastDownloadManager.get(host).startDownload(
                     item.url, userAgent, null, mimeType, referer,
                     headers, fileName, cookie);
         } catch (Exception e) {

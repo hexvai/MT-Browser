@@ -228,3 +228,84 @@ Website Data cookie logic for cookie counts (values never shown). Counts
 are intercept-observed requests only; private-tab hosts are never stored;
 data-saved is a labelled estimate. Site settings: per-site adblock
 allow, third-party cookies (global per profile), site permissions link.
+
+## Phase 3 — Download engine hardening + Advanced Tab Manager (v1.0.8)
+
+Audit first: the engine already had SQLite task persistence, part files in
+app storage, ETag/Last-Modified + If-Range resume, 200-vs-206 protection,
+bounded executors (3 tasks / 16 part connections), per-part retries,
+Wi-Fi-only/schedule/speed-limit/type-folder rules and a foreground
+`DownloadService`. Phase 3 closes the gaps; no second downloader.
+
+### Foreground service vs WorkManager
+
+WorkManager is not a dependency and was not added. Downloads here are
+user-initiated, long-running, multi-connection transfers with live progress,
+pause/resume/cancel and byte-exact part-file resume — exactly the
+foreground-service (`dataSync`) use case, with an ongoing notification the
+user controls. WorkManager is built for deferrable, guaranteed background
+work with system-chosen timing and expedited-work quotas; it would add a
+dependency, fight the existing bounded executor/part layout, and still need
+a foreground notification for long transfers. Process-death recovery is
+handled by the persisted queue below, so WorkManager's guarantee buys
+nothing here. The existing FGS stays.
+
+### Downloads
+
+- **Persistence (DB v3):** task row now also stores pause reason, schedule
+  time, SHA-256, server Content-MD5, user notice and a part-offset snapshot
+  (`part_offsets`, checkpointed every 2 s; part files remain byte truth).
+- **Process death:** queued/running tasks restore as **Paused/Interrupted**
+  with a Resume action in the list and a notification (manual resume is the
+  default; "Auto-resume" chip in Downloads opts into automatic resume).
+  Wi-Fi/schedule/network pause reasons survive restore exactly.
+- **Range validation (`DownloadLogic`, pure + tested):** a 206 must carry a
+  Content-Range matching the expected start, the exact end for bounded part
+  ranges, and the known total; missing/mismatched headers are never
+  appended. A 200 restarts that part/file from byte zero. Open-ended
+  resumes may end early (capped chunks) and continue from the new offset.
+- **Validators:** weak ETags (`W/…`) are never sent in If-Range
+  (Last-Modified fallback, else strict Content-Range only). ETag/
+  Last-Modified/size change discards all partials, restarts, and shows
+  "File changed on server - download restarted" — bytes from different
+  representations are never merged.
+- **Integrity:** final size check (existing) + SHA-256 always computed
+  before saving, shown and copyable in the download detail (tap a row);
+  server Content-MD5 verified when provided — mismatch fails as corrupt,
+  discards parts, Retry fetches clean.
+- **Storage:** free-space check before start/resume uses remaining bytes
+  (+ merged copy for multi-part) + headroom, with a clear
+  "need X, Y free" error.
+- **Duplicates:** same URL + file name already active/paused/completed/
+  failed prompts resume/open/re-download/cancel (both entry points:
+  page downloads and the media sheet). Re-download forces a fresh task.
+- **Connection recovery:** bounded per-part retry with exponential backoff
+  (progress-making attempts don't burn the budget); connectivity loss
+  auto-pauses as Waiting-for-network and resumes when a network returns.
+- **Notifications:** progress with Pause/Resume + Cancel for the primary
+  download; interrupted notification with Resume/Cancel; completion with
+  Open/Share, per-task ids so completions don't overwrite each other.
+- **History:** open/share (existing), detail with SHA-256, rename
+  (MediaStore DISPLAY_NAME / file rename), delete file + record vs
+  remove-record-only, missing-file state shown. Wi-Fi-only, schedule,
+  speed limit, type folders, pause/resume-all, search/sort unchanged.
+
+### Advanced Tab Manager
+
+- **Pin tabs:** Pinned section at the top of the overview, pin icon on the
+  card, persisted in the session (and instance-state bundle), survives
+  close-all and close-others. **Private tabs cannot be pinned** — a pin
+  must persist to survive, private tabs must never persist.
+- **Duplicate tab** (existing action; copy joins the same group, unpinned).
+- **Search open tabs** by title/URL in the overview.
+- **Multi-select** (overflow or long-press action): bulk close (explicit
+  selection closes pinned too) and bulk move-to-group; single
+  move-to-group action including No group / New group. Private tabs are
+  skipped for grouping.
+- **Named sessions:** save current normal tabs under a name (max 20, per
+  profile namespace, private tabs excluded), list/restore/delete; restore
+  appends lazily (`pendingUrl`, loaded on first select) within MAX_TABS.
+- **Close duplicate tabs:** one copy per URL stays (pinned keeper
+  preferred, pinned never closed; private duplicates only match private).
+- Lazy restoration and hibernation (max ~5 live normal WebViews, private
+  exempt) unchanged; searching/selecting never loads tabs.

@@ -266,15 +266,40 @@ final class DownloadGate {
     }
 
     void scheduleNetworkEvaluate() {
-        if (!mgr.wifiOnly) {
-            return;
-        }
         mgr.mainHandler.removeCallbacks(mgr.networkEvaluateRunnable);
         mgr.mainHandler.postDelayed(mgr.networkEvaluateRunnable, 500);
     }
 
-    /** Holds active downloads on metered networks; resumes held ones on Wi-Fi. */
+    /** Any usable internet network right now (metered or not). */
+    boolean isOnline() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    mgr.appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return true; // cannot tell: never brick downloads on a lookup failure
+            }
+            Network network = cm.getActiveNetwork();
+            if (network == null) {
+                return false;
+            }
+            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            return caps != null
+                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    /**
+     * Network-regain recovery plus Wi-Fi-only gating: downloads auto-paused
+     * by connectivity loss resume when a network returns (enqueueRun still
+     * re-checks Wi-Fi-only/schedule), Wi-Fi-held ones resume on unmetered
+     * Wi-Fi, and active ones are held when the network turns metered.
+     */
     void evaluateNetworkForWifiOnly() {
+        if (isOnline()) {
+            resumeNetworkWaiting();
+        }
         if (!mgr.wifiOnly) {
             return;
         }
@@ -283,6 +308,17 @@ final class DownloadGate {
         } else {
             mgr.pauseActiveInternal(FastDownloadManager.PAUSE_WIFI);
         }
+    }
+
+    /** Resumes only connectivity-paused downloads; other pauses untouched. */
+    int resumeNetworkWaiting() {
+        int resumed = 0;
+        for (FastDownloadManager.Task task : mgr.getTasks()) {
+            if (task.isWaitingForNetwork() && mgr.resume(task.id)) {
+                resumed++;
+            }
+        }
+        return resumed;
     }
 
     /** Resumes only Wi-Fi-held downloads; user-paused ones are untouched. */
@@ -311,7 +347,11 @@ final class DownloadGate {
                 if (task.status == FastDownloadManager.STATUS_PAUSED && waiting.contains(task.id)) {
                     task.pauseReason = FastDownloadManager.PAUSE_WIFI;
                     kept.add(task.id);
-                } else if (task.status == FastDownloadManager.STATUS_PAUSED) {
+                } else if (task.status == FastDownloadManager.STATUS_PAUSED
+                        && task.pauseReason == FastDownloadManager.PAUSE_WIFI) {
+                    // Legacy row: Wi-Fi reason without the persisted waiting
+                    // marker was a user pause. Interrupted/network/scheduled
+                    // reasons from the database are kept exactly as stored.
                     task.pauseReason = FastDownloadManager.PAUSE_USER;
                 }
             }

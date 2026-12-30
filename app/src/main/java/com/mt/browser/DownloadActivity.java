@@ -98,6 +98,10 @@ public class DownloadActivity extends AppCompatActivity {
     private TextView downloadResumeAll;
     private TextView downloadSortBtn;
     private TextView downloadWifiOnlyBtn;
+    private TextView downloadAutoResumeBtn;
+    /** Completed-file existence cache, refreshed at most every 10 seconds. */
+    private final Map<String, Boolean> fileExistsCache = new HashMap<>();
+    private long fileExistsCacheAt = 0;
     private int sortMode = DownloadSort.MODE_NEWEST;
     private String searchQuery = "";
     /** Last unfiltered rows; search/sort re-render from these without re-querying. */
@@ -144,6 +148,7 @@ public class DownloadActivity extends AppCompatActivity {
         downloadResumeAll = findViewById(R.id.downloadResumeAll);
         downloadSortBtn = findViewById(R.id.downloadSortBtn);
         downloadWifiOnlyBtn = findViewById(R.id.downloadWifiOnlyBtn);
+        downloadAutoResumeBtn = findViewById(R.id.downloadAutoResumeBtn);
         sortMode = DownloadSort.normalizeMode(
                 getSharedPreferences(UI_PREFS, MODE_PRIVATE)
                         .getInt(KEY_SORT_MODE, DownloadSort.MODE_NEWEST));
@@ -223,6 +228,11 @@ public class DownloadActivity extends AppCompatActivity {
             @Override
             public void onRemove(DownloadRow item) {
                 confirmRemove(item);
+            }
+
+            @Override
+            public void onDetail(DownloadRow item) {
+                showDownloadDetail(item);
             }
         });
         downloadList.setAdapter(adapter);
@@ -311,6 +321,13 @@ public class DownloadActivity extends AppCompatActivity {
                     Toast.LENGTH_SHORT).show();
             refreshList();
         });
+        downloadAutoResumeBtn.setOnClickListener(v -> {
+            boolean enabled = !fastDownloads.isAutoResumeInterrupted();
+            fastDownloads.setAutoResumeInterrupted(enabled);
+            Toast.makeText(this, R.string.download_auto_resume_hint,
+                    Toast.LENGTH_LONG).show();
+            refreshList();
+        });
         updateControlChips();
     }
 
@@ -341,6 +358,11 @@ public class DownloadActivity extends AppCompatActivity {
         downloadWifiOnlyBtn.setText(wifiOnly
                 ? R.string.wifi_only_on_chip : R.string.wifi_only_off_chip);
         downloadWifiOnlyBtn.setTextColor(ContextCompat.getColor(this, wifiOnly
+                ? R.color.mt_primary : R.color.mt_on_surface_variant));
+        boolean autoResume = fastDownloads.isAutoResumeInterrupted();
+        downloadAutoResumeBtn.setText(autoResume
+                ? R.string.download_auto_resume_on : R.string.download_auto_resume_off);
+        downloadAutoResumeBtn.setTextColor(ContextCompat.getColor(this, autoResume
                 ? R.color.mt_primary : R.color.mt_on_surface_variant));
     }
 
@@ -544,6 +566,12 @@ public class DownloadActivity extends AppCompatActivity {
         row.date = task.createdAt;
         row.waitingForWifi = task.isWaitingForWifi();
         row.scheduledAt = task.isScheduled() ? task.scheduledAt : 0L;
+        row.notice = task.notice;
+        row.sha256 = task.sha256;
+        row.interrupted = task.isInterrupted();
+        row.waitingForNetwork = task.isWaitingForNetwork();
+        row.fileMissing = task.status == FastDownloadManager.STATUS_COMPLETED
+                && !completedFileExists(task);
         switch (task.status) {
             case FastDownloadManager.STATUS_RUNNING:
                 row.status = DownloadManager.STATUS_RUNNING;
@@ -701,24 +729,143 @@ public class DownloadActivity extends AppCompatActivity {
                 .show();
     }
 
-    private void confirmRemove(@NonNull DownloadRow item) {
-        String name = item.fileName == null || item.fileName.isEmpty()
-                ? "download" : item.fileName;
+    /** Missing-file state for completed rows (cached; MediaStore query). */
+    private boolean completedFileExists(@NonNull FastDownloadManager.Task task) {
+        if (task.fileUri == null || task.fileUri.isEmpty()) {
+            return false;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (now - fileExistsCacheAt > 10000) {
+            fileExistsCache.clear();
+            fileExistsCacheAt = now;
+        }
+        Boolean cached = fileExistsCache.get(task.id);
+        if (cached != null) {
+            return cached;
+        }
+        boolean exists;
+        try {
+            Uri uri = Uri.parse(task.fileUri);
+            if ("file".equalsIgnoreCase(uri.getScheme())) {
+                exists = uri.getPath() != null && new File(uri.getPath()).isFile();
+            } else {
+                try (Cursor cursor = getContentResolver().query(uri,
+                        new String[]{android.provider.OpenableColumns.DISPLAY_NAME},
+                        null, null, null)) {
+                    exists = cursor != null && cursor.moveToFirst();
+                }
+            }
+        } catch (Exception e) {
+            exists = false;
+        }
+        fileExistsCache.put(task.id, exists);
+        return exists;
+    }
+
+    /** Tap a row: details with copyable SHA-256 and file actions. */
+    private void showDownloadDetail(@NonNull DownloadRow item) {
+        StringBuilder message = new StringBuilder();
+        if (item.url != null) {
+            message.append(item.url).append("\n\n");
+        }
+        if (item.totalBytes > 0) {
+            message.append(formatSize(item.totalBytes)).append("\n");
+        }
+        if (item.fileMissing) {
+            message.append(getString(R.string.download_file_missing_state)).append("\n");
+        }
+        if (item.notice != null && !item.notice.isEmpty()) {
+            message.append(item.notice).append("\n");
+        }
+        if (item.error != null && !item.error.isEmpty()) {
+            message.append(item.error).append("\n");
+        }
+        message.append("\n").append(getString(R.string.download_sha256)).append(":\n")
+                .append(item.sha256 != null && !item.sha256.isEmpty()
+                        ? item.sha256
+                        : getString(R.string.download_sha256_unavailable));
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(item.fileName != null ? item.fileName
+                        : getString(R.string.download_detail))
+                .setMessage(message.toString())
+                .setNegativeButton(R.string.cancel, null);
+        if (item.sha256 != null && !item.sha256.isEmpty()) {
+            builder.setPositiveButton(R.string.download_copy_sha256, (d, w) -> {
+                android.content.ClipboardManager clipboard =
+                        (android.content.ClipboardManager)
+                                getSystemService(Context.CLIPBOARD_SERVICE);
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(
+                            ClipData.newPlainText("SHA-256", item.sha256));
+                    Toast.makeText(this, R.string.download_sha256_copied,
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+        if (item.fast && item.status == DownloadManager.STATUS_SUCCESSFUL) {
+            builder.setNeutralButton(R.string.download_rename,
+                    (d, w) -> promptRename(item));
+        }
+        builder.show();
+        // Long-press still offers remove/delete; detail keeps the hash front.
+    }
+
+    private void promptRename(@NonNull DownloadRow item) {
+        EditText input = new EditText(this);
+        input.setText(item.fileName);
+        input.setSingleLine(true);
         new AlertDialog.Builder(this)
-                .setTitle(R.string.remove_download_title)
-                .setMessage(item.fast
-                        ? getString(R.string.remove_download_message, name)
-                        : getString(R.string.remove_system_download_message, name))
-                .setPositiveButton(R.string.remove, (dialog, which) -> {
-                    if (item.fast) {
-                        fastDownloads.remove(item.fastId);
-                    } else {
-                        downloadManager.remove(item.systemId);
+                .setTitle(R.string.download_rename)
+                .setView(input)
+                .setPositiveButton(R.string.save, (d, w) -> {
+                    boolean ok = fastDownloads.renameCompleted(item.fastId,
+                            input.getText().toString());
+                    if (!ok) {
+                        Toast.makeText(this, R.string.download_rename_failed,
+                                Toast.LENGTH_SHORT).show();
                     }
+                    fileExistsCache.clear();
                     refreshList();
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
+    }
+
+    private void confirmRemove(@NonNull DownloadRow item) {
+        String name = item.fileName == null || item.fileName.isEmpty()
+                ? "download" : item.fileName;
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(R.string.remove_download_title)
+                .setMessage(item.fast
+                        ? getString(R.string.remove_download_message, name)
+                        : getString(R.string.remove_system_download_message, name))
+                .setPositiveButton(item.fast
+                                ? R.string.download_remove_record : R.string.remove,
+                        (dialog, which) -> {
+                            if (item.fast) {
+                                fastDownloads.remove(item.fastId);
+                            } else {
+                                downloadManager.remove(item.systemId);
+                            }
+                            refreshList();
+                        })
+                .setNegativeButton(R.string.cancel, null);
+        if (item.fast && item.status == DownloadManager.STATUS_SUCCESSFUL
+                && !item.fileMissing) {
+            builder.setNeutralButton(R.string.download_delete_file, (dialog, which) ->
+                    new AlertDialog.Builder(this)
+                            .setTitle(R.string.download_delete_file)
+                            .setMessage(getString(
+                                    R.string.download_delete_file_message, name))
+                            .setPositiveButton(R.string.delete, (d, w) -> {
+                                fastDownloads.deleteFileAndRecord(item.fastId);
+                                fileExistsCache.clear();
+                                refreshList();
+                            })
+                            .setNegativeButton(R.string.cancel, null)
+                            .show());
+        }
+        builder.show();
     }
 
     private void retrySystemDownload(DownloadRow item) {
@@ -992,6 +1139,11 @@ public class DownloadActivity extends AppCompatActivity {
         long scheduledAt;
         boolean canceled;
         String error;
+        String notice;
+        String sha256;
+        boolean interrupted;
+        boolean waitingForNetwork;
+        boolean fileMissing;
 
         /** Size for sorting: total when known, else bytes so far, else unknown. */
         long effectiveSize() {
@@ -1030,7 +1182,11 @@ public class DownloadActivity extends AppCompatActivity {
                     && eq(fileName, o.fileName)
                     && eq(mimeType, o.mimeType)
                     && eq(fileUri, o.fileUri)
-                    && eq(error, o.error);
+                    && eq(error, o.error)
+                    && eq(notice, o.notice)
+                    && interrupted == o.interrupted
+                    && waitingForNetwork == o.waitingForNetwork
+                    && fileMissing == o.fileMissing;
         }
 
         private static boolean eq(String a, String b) {
@@ -1056,6 +1212,8 @@ public class DownloadActivity extends AppCompatActivity {
             void onShare(DownloadRow item);
 
             void onRemove(DownloadRow item);
+
+            void onDetail(DownloadRow item);
         }
 
         private final Listener listener;
@@ -1207,6 +1365,7 @@ public class DownloadActivity extends AppCompatActivity {
                         ? R.color.mt_error : R.color.mt_primary;
                 icon.setColorFilter(ContextCompat.getColor(ctx, tint));
 
+                itemView.setOnClickListener(v -> listener.onDetail(item));
                 itemView.setOnLongClickListener(v -> {
                     listener.onRemove(item);
                     return true;
@@ -1252,13 +1411,24 @@ public class DownloadActivity extends AppCompatActivity {
                                                 .format(new java.util.Date(item.scheduledAt)))
                                 : item.waitingForWifi
                                 ? ctx.getString(R.string.download_waiting_for_wifi)
+                                : item.interrupted
+                                ? ctx.getString(R.string.download_interrupted_resume)
+                                : item.waitingForNetwork
+                                ? ctx.getString(R.string.download_waiting_network_resume)
                                 : item.fast
                                 ? ctx.getString(R.string.download_paused)
                                 : pausedReason(ctx, item.reason);
                         color = R.color.mt_secondary;
                         break;
                     case DownloadManager.STATUS_SUCCESSFUL:
-                        status = ctx.getString(R.string.download_completed);
+                        status = item.fileMissing
+                                ? ctx.getString(R.string.download_file_missing_state)
+                                : ctx.getString(R.string.download_completed);
+                        if (item.fileMissing) {
+                            color = R.color.mt_error;
+                        } else if (item.notice != null && !item.notice.isEmpty()) {
+                            status += " \u00b7 " + item.notice;
+                        }
                         break;
                     case DownloadManager.STATUS_FAILED:
                         status = ctx.getString(item.canceled

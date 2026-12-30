@@ -89,6 +89,7 @@ public final class FastDownloadManager {
     static final String KEY_TASKS = "tasks";
     static final String KEY_CONNECTIONS = "connections";
     static final String KEY_WIFI_ONLY = "wifi_only";
+    static final String KEY_AUTO_RESUME = "auto_resume_interrupted";
     /**
      * Ids of tasks paused only because Wi-Fi-only is on and the current network
      * is metered. Kept in prefs (not the task table) so the pause reason
@@ -100,27 +101,35 @@ public final class FastDownloadManager {
     static final String KEY_DNT = "dnt";
     static final String WORK_ROOT = "fastdl_work";
 
-    public static final int STATUS_QUEUED = 0;
-    public static final int STATUS_RUNNING = 1;
-    public static final int STATUS_PAUSED = 2;
-    public static final int STATUS_COMPLETED = 3;
-    public static final int STATUS_FAILED = 4;
-    public static final int STATUS_CANCELED = 5;
+    public static final int STATUS_QUEUED = DownloadLogic.STATUS_QUEUED;
+    public static final int STATUS_RUNNING = DownloadLogic.STATUS_RUNNING;
+    public static final int STATUS_PAUSED = DownloadLogic.STATUS_PAUSED;
+    public static final int STATUS_COMPLETED = DownloadLogic.STATUS_COMPLETED;
+    public static final int STATUS_FAILED = DownloadLogic.STATUS_FAILED;
+    public static final int STATUS_CANCELED = DownloadLogic.STATUS_CANCELED;
 
     /** Why a task is {@link #STATUS_PAUSED}. */
-    public static final int PAUSE_NONE = 0;
+    public static final int PAUSE_NONE = DownloadLogic.PAUSE_NONE;
     /** Paused by the user (per-task or pause all); never auto-resumes. */
-    public static final int PAUSE_USER = 1;
+    public static final int PAUSE_USER = DownloadLogic.PAUSE_USER;
     /** Held by Wi-Fi-only on a metered network; auto-resumes on unmetered Wi-Fi. */
-    public static final int PAUSE_WIFI = 2;
+    public static final int PAUSE_WIFI = DownloadLogic.PAUSE_WIFI;
     /** Held by the download schedule until its start window. */
-    public static final int PAUSE_SCHEDULED = 3;
+    public static final int PAUSE_SCHEDULED = DownloadLogic.PAUSE_SCHEDULED;
+    /** Was queued/running when the process died; Resume is manual by default. */
+    public static final int PAUSE_INTERRUPTED = DownloadLogic.PAUSE_INTERRUPTED;
+    /** Auto-paused on connectivity loss; auto-resumes when network returns. */
+    public static final int PAUSE_NETWORK = DownloadLogic.PAUSE_NETWORK;
 
     /** User-facing task error values that the downloads screen translates. */
     public static final String ERROR_INTERRUPTED = "Interrupted";
     public static final String ERROR_CANCELED = "Canceled";
     public static final String ERROR_STORAGE = "Not enough storage space";
     public static final String ERROR_INCOMPLETE = "Incomplete download";
+    public static final String ERROR_CORRUPT = "File corrupted (checksum mismatch)";
+    /** Notice shown when partial bytes were discarded after a remote change. */
+    public static final String NOTICE_REMOTE_CHANGED =
+            "File changed on server - download restarted";
 
     static final long MIN_MULTI_BYTES = 1024L * 1024L;
     static final long MIN_PART_BYTES = 512L * 1024L;
@@ -163,6 +172,14 @@ public final class FastDownloadManager {
         public volatile String finalUrl;
         public volatile String etag;
         public volatile String lastModified;
+        /** SHA-256 hex of the completed file, computed before saving. */
+        public volatile String sha256;
+        /** Server-provided Content-MD5 (Base64), verified before saving. */
+        public volatile String contentMd5;
+        /** One-line notice for the list/detail (e.g. remote file changed). */
+        public volatile String notice;
+        /** Persisted part-offset snapshot ("1024,2048"); files stay truth. */
+        public volatile String partOffsets;
         /**
          * Number of part files currently owned by this task (1 = single stream,
          * 2..16 = parallel ranges). Persisted so a process restart resumes the same
@@ -237,6 +254,14 @@ public final class FastDownloadManager {
             return status == STATUS_PAUSED && pauseReason == PAUSE_SCHEDULED;
         }
 
+        public boolean isInterrupted() {
+            return status == STATUS_PAUSED && pauseReason == PAUSE_INTERRUPTED;
+        }
+
+        public boolean isWaitingForNetwork() {
+            return status == STATUS_PAUSED && pauseReason == PAUSE_NETWORK;
+        }
+
         /** Adds (or subtracts) counted bytes without ever going below zero. */
         void adjustDownloaded(long delta) {
             while (true) {
@@ -275,12 +300,16 @@ public final class FastDownloadManager {
                 o.put("cookieFallback", allowGlobalCookieFallback);
                 o.put("pauseReason", pauseReason);
                 o.put("scheduledAt", scheduledAt);
+                o.put("sha256", sha256 == null ? "" : sha256);
+                o.put("contentMd5", contentMd5 == null ? "" : contentMd5);
+                o.put("notice", notice == null ? "" : notice);
+                o.put("partOffsets", partOffsets == null ? "" : partOffsets);
             } catch (Exception ignored) {
             }
             return o;
         }
 
-        static Task fromJson(JSONObject o) {
+        static Task fromJson(JSONObject o, boolean autoResumeInterrupted) {
             String id = o.optString("id", UUID.randomUUID().toString());
             String url = o.optString("url", "");
             String name = o.optString("fileName", "download");
@@ -295,6 +324,10 @@ public final class FastDownloadManager {
                     ? restoredFinal : null;
             t.etag = emptyToNull(o.optString("etag", ""));
             t.lastModified = emptyToNull(o.optString("lastModified", ""));
+            t.sha256 = emptyToNull(o.optString("sha256", ""));
+            t.contentMd5 = emptyToNull(o.optString("contentMd5", ""));
+            t.notice = emptyToNull(o.optString("notice", ""));
+            t.partOffsets = emptyToNull(o.optString("partOffsets", ""));
             t.keepFileName = o.optBoolean("keepFileName", false);
             t.allowGlobalCookieFallback = o.optBoolean("cookieFallback", true);
             t.partsCount = Math.max(0, Math.min(16, o.optInt("partsCount", 0)));
@@ -314,22 +347,16 @@ public final class FastDownloadManager {
                 t.error = ERROR_INTERRUPTED;
                 t.speedBps = 0;
             }
-            // Unfinished work survives a process restart: partial part files stay
-            // on disk, so running/queued tasks are auto-resumed and paused tasks
-            // stay paused for the user to resume. A finished/canceled status is kept.
-            if (restoredStatus == STATUS_QUEUED || restoredStatus == STATUS_RUNNING) {
-                t.status = STATUS_QUEUED;
-                t.speedBps = 0;
-            } else if (restoredStatus == STATUS_PAUSED) {
-                t.status = STATUS_PAUSED;
-                t.speedBps = 0;
-                int reason = o.optInt("pauseReason", PAUSE_USER);
-                t.pauseReason = reason == PAUSE_WIFI || reason == PAUSE_SCHEDULED
-                        ? reason : PAUSE_USER;
-                t.scheduledAt = o.optLong("scheduledAt", 0L);
-            } else {
-                t.status = restoredStatus;
-            }
+            // Unfinished work survives a process restart with its part files.
+            // Queued/running tasks were interrupted: Paused/Interrupted with a
+            // manual Resume by default, auto-resumed only when the user opted in.
+            int[] restored = DownloadLogic.restoredState(restoredStatus,
+                    o.optInt("pauseReason", PAUSE_USER), autoResumeInterrupted);
+            t.status = restored[0];
+            t.pauseReason = restored[1];
+            t.speedBps = 0;
+            t.scheduledAt = t.pauseReason == PAUSE_SCHEDULED
+                    ? o.optLong("scheduledAt", 0L) : 0L;
             return t;
         }
 
@@ -404,6 +431,14 @@ public final class FastDownloadManager {
         // keep their part files for Retry, Wi-Fi-held tasks follow Wi-Fi-only).
         registerNetworkCallback();
         mainHandler.post(this::resumeRecoveredTasks);
+        // Interrupted downloads wait for a manual Resume; surface them in a
+        // notification with a Resume action instead of silently sitting paused.
+        for (Task task : getTasks()) {
+            if (task.isInterrupted()) {
+                mainHandler.post(this::ensureService);
+                break;
+            }
+        }
         if (isScheduleEnabled()) {
             armScheduleAlarm();
         }
@@ -430,6 +465,16 @@ public final class FastDownloadManager {
 
     public int getConnections() {
         return Math.max(1, Math.min(16, prefs.getInt(KEY_CONNECTIONS, 8)));
+    }
+
+    /** Auto-resume interrupted downloads after process death (default off). */
+    public boolean isAutoResumeInterrupted() {
+        return prefs.getBoolean(KEY_AUTO_RESUME, false);
+    }
+
+    public void setAutoResumeInterrupted(boolean enabled) {
+        prefs.edit().putBoolean(KEY_AUTO_RESUME, enabled).apply();
+        notifyChanged();
     }
 
     public void setConnections(int connections) {
@@ -470,6 +515,8 @@ public final class FastDownloadManager {
         gate.setWifiWaitingPersisted(id, waiting);
     }
     void evaluateNetworkForWifiOnly() { gate.evaluateNetworkForWifiOnly(); }
+    boolean isOnline() { return gate.isOnline(); }
+    int resumeNetworkWaiting() { return gate.resumeNetworkWaiting(); }
     Set<String> readWifiWaitingIds() { return gate.readWifiWaitingIds(); }
     void writeWifiWaitingIds(@NonNull Set<String> ids) { gate.writeWifiWaitingIds(ids); }
 
@@ -551,6 +598,29 @@ public final class FastDownloadManager {
         return controls.startDownload(url, userAgent, contentDisposition, mimeType, referer,
                 extraHeaders, forcedName, forcedCookie, allowGlobalCookieFallback);
     }
+    /** Existing task with the same URL+file name, for the duplicate dialog. */
+    @Nullable
+    public Task findDuplicate(@NonNull String url, @Nullable String fileName) {
+        return controls.findDuplicate(url, fileName);
+    }
+    /** Starts a fresh copy even when a duplicate exists (re-download). */
+    @Nullable
+    public Task startDownloadForceNew(@NonNull String url, @Nullable String userAgent,
+                              @Nullable String contentDisposition, @Nullable String mimeType,
+                              @Nullable String referer, @Nullable Map<String, String> extraHeaders,
+                              @Nullable String forcedName, @Nullable String forcedCookie,
+                              boolean allowGlobalCookieFallback) {
+        return controls.startDownloadForceNew(url, userAgent, contentDisposition, mimeType,
+                referer, extraHeaders, forcedName, forcedCookie, allowGlobalCookieFallback);
+    }
+    /** Renames a completed download's file + record. False when not possible. */
+    public boolean renameCompleted(@Nullable String id, @Nullable String newName) {
+        return controls.renameCompleted(id, newName);
+    }
+    /** Deletes a completed download's file and its record. */
+    public void deleteFileAndRecord(@Nullable String id) {
+        controls.deleteFileAndRecord(id);
+    }
     public boolean pause(@Nullable String id) { return controls.pause(id); }
     public boolean resume(@Nullable String id) { return controls.resume(id); }
     public int pauseAll() { return controls.pauseAll(); }
@@ -623,7 +693,12 @@ public final class FastDownloadManager {
         DownloadWorkFiles.cancelCalls(calls);
     }
     static void cancelCalls(@NonNull Task task) { DownloadWorkFiles.cancelCalls(task); }
-    boolean hasEnoughSpace(long total) { return workFiles.hasEnoughSpace(total); }
+    boolean hasEnoughSpace(long total, long downloaded, boolean multiPart) {
+        return workFiles.hasEnoughSpace(total, downloaded, multiPart);
+    }
+    String storageError(long total, long downloaded, boolean multiPart) {
+        return workFiles.storageError(total, downloaded, multiPart);
+    }
     Request.Builder baseRequest(@NonNull Task task) { return workFiles.baseRequest(task); }
     static Map<String, String> sanitizeExtraHeaders(
             @Nullable Map<String, String> headers) {
@@ -678,10 +753,12 @@ public final class FastDownloadManager {
         @Nullable final String lastModified;
         @Nullable final String contentDisposition;
         @Nullable final String mimeType;
+        @Nullable final String contentMd5;
 
         Probe(long totalBytes, boolean rangeSupported, @Nullable String finalUrl,
               @Nullable String etag, @Nullable String lastModified,
-              @Nullable String contentDisposition, @Nullable String mimeType) {
+              @Nullable String contentDisposition, @Nullable String mimeType,
+              @Nullable String contentMd5) {
             this.totalBytes = totalBytes;
             this.rangeSupported = rangeSupported;
             this.finalUrl = finalUrl;
@@ -689,6 +766,7 @@ public final class FastDownloadManager {
             this.lastModified = lastModified;
             this.contentDisposition = contentDisposition;
             this.mimeType = mimeType;
+            this.contentMd5 = contentMd5;
         }
     }
 

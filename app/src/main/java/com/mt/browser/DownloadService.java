@@ -5,7 +5,9 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ClipData;
 import android.content.Intent;
+import android.net.Uri;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
@@ -33,7 +35,12 @@ public final class DownloadService extends Service {
     private static final String CHANNEL_ID = "mt_downloads";
     private static final int NOTIFICATION_ID = 0x4D54;
     private static final String ACTION_CANCEL_ALL = "com.mt.browser.action.CANCEL_ALL";
+    private static final String ACTION_PAUSE = "com.mt.browser.action.DL_PAUSE";
+    private static final String ACTION_RESUME = "com.mt.browser.action.DL_RESUME";
+    private static final String ACTION_CANCEL = "com.mt.browser.action.DL_CANCEL";
+    private static final String EXTRA_TASK_ID = "task_id";
     private static final int TERMINAL_NOTIFICATION_ID = NOTIFICATION_ID + 1;
+    private static final int INTERRUPTED_NOTIFICATION_ID = NOTIFICATION_ID + 2;
 
     @Nullable
     private FastDownloadManager manager;
@@ -42,6 +49,7 @@ public final class DownloadService extends Service {
     private boolean foregroundStarted = false;
     /** Terminal tasks already reported (seeded with pre-existing history). */
     private final Set<String> terminalNotified = new HashSet<>();
+    private boolean interruptedNotified = false;
 
     @Override
     public void onCreate() {
@@ -62,6 +70,35 @@ public final class DownloadService extends Service {
         if (intent != null && ACTION_CANCEL_ALL.equals(intent.getAction())) {
             cancelAll();
             return START_NOT_STICKY;
+        }
+        if (intent != null && manager != null
+                && (ACTION_PAUSE.equals(intent.getAction())
+                || ACTION_RESUME.equals(intent.getAction())
+                || ACTION_CANCEL.equals(intent.getAction()))) {
+            String taskId = intent.getStringExtra(EXTRA_TASK_ID);
+            if (ACTION_PAUSE.equals(intent.getAction())) {
+                manager.pause(taskId);
+            } else if (ACTION_RESUME.equals(intent.getAction())) {
+                if (taskId != null) {
+                    manager.resume(taskId);
+                } else {
+                    // Resume every interrupted download from one tap.
+                    for (FastDownloadManager.Task task : manager.getTasks()) {
+                        if (task.isInterrupted()) {
+                            manager.resume(task.id);
+                        }
+                    }
+                }
+                interruptedNotified = false;
+                dismissInterruptedNotification();
+            } else {
+                if (taskId != null) {
+                    terminalNotified.add(taskId);
+                    manager.cancel(taskId);
+                }
+                dismissInterruptedNotification();
+            }
+            // Fall through: promote + refresh (or stop when nothing is active).
         }
         FastDownloadManager current = manager;
         if (current == null) {
@@ -106,10 +143,12 @@ public final class DownloadService extends Service {
         notifyTerminal(current);
         // Paused-only downloads do not need the foreground service; resuming starts it again.
         if (active == 0) {
+            notifyInterrupted(current);
             stopForegroundCompat();
             stopSelf();
             return;
         }
+        interruptedNotified = false;
         Notification notification = buildNotification();
         if (foregroundStarted) {
             // Already foreground: plain notify avoids re-promotion churn.
@@ -121,6 +160,80 @@ public final class DownloadService extends Service {
             }
         } else {
             startForegroundCompat(notification);
+        }
+    }
+
+    private int pendingFlags() {
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return flags;
+    }
+
+    private PendingIntent taskAction(String action, String taskId, int requestCode) {
+        Intent intent = new Intent(this, DownloadService.class);
+        intent.setAction(action);
+        if (taskId != null) {
+            intent.putExtra(EXTRA_TASK_ID, taskId);
+        }
+        return PendingIntent.getService(this, requestCode, intent, pendingFlags());
+    }
+
+    private void dismissInterruptedNotification() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) {
+            nm.cancel(INTERRUPTED_NOTIFICATION_ID);
+        }
+    }
+
+    /**
+     * Interrupted downloads (process died mid-download) wait for a manual
+     * Resume by default: one notification with Resume/Cancel actions.
+     */
+    private void notifyInterrupted(@NonNull FastDownloadManager current) {
+        if (interruptedNotified) {
+            return;
+        }
+        FastDownloadManager.Task first = null;
+        int count = 0;
+        for (FastDownloadManager.Task task : current.getTasks()) {
+            if (task.isInterrupted()) {
+                count++;
+                if (first == null) {
+                    first = task;
+                }
+            }
+        }
+        if (first == null) {
+            return;
+        }
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) {
+            return;
+        }
+        interruptedNotified = true;
+        Intent open = new Intent(this, DownloadActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_download)
+                .setContentTitle(count == 1 && first.fileName != null
+                        ? first.fileName
+                        : getString(R.string.download_notification_title))
+                .setContentText(getString(R.string.download_interrupted_resume))
+                .setContentIntent(PendingIntent.getActivity(this, 3, open, pendingFlags()))
+                .setAutoCancel(false)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                .addAction(R.drawable.ic_play, getString(R.string.download_resume),
+                        taskAction(ACTION_RESUME, count == 1 ? first.id : null, 4))
+                .addAction(R.drawable.ic_close, getString(R.string.download_cancel),
+                        taskAction(ACTION_CANCEL, first.id, 5))
+                .build();
+        try {
+            nm.notify(INTERRUPTED_NOTIFICATION_ID, notification);
+        } catch (Exception ignored) {
         }
     }
 
@@ -143,12 +256,15 @@ public final class DownloadService extends Service {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 pendingFlags |= PendingIntent.FLAG_IMMUTABLE;
             }
-            Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+            NotificationCompat.Builder builder =
+                    new NotificationCompat.Builder(this, CHANNEL_ID)
                     .setSmallIcon(R.drawable.ic_download)
                     .setContentTitle(task.fileName != null && !task.fileName.isEmpty()
                             ? task.fileName
                             : getString(R.string.download_notification_title))
-                    .setContentText(getString(done
+                    .setContentText(done && task.notice != null
+                            ? task.notice
+                            : getString(done
                             ? R.string.download_completed
                             : R.string.download_failed_short))
                     .setContentIntent(PendingIntent.getActivity(
@@ -156,10 +272,38 @@ public final class DownloadService extends Service {
                     .setAutoCancel(true)
                     .setOnlyAlertOnce(true)
                     .setPriority(NotificationCompat.PRIORITY_LOW)
-                    .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-                    .build();
+                    .setCategory(NotificationCompat.CATEGORY_PROGRESS);
+            if (done && task.fileUri != null) {
+                Uri uri = Uri.parse(task.fileUri);
+                Intent view = new Intent(Intent.ACTION_VIEW);
+                view.setDataAndType(uri, task.mimeType != null
+                        && task.mimeType.contains("/") && !task.mimeType.contains("*")
+                        ? task.mimeType.split(";", 2)[0].trim() : "*/*");
+                view.setClipData(ClipData.newUri(getContentResolver(),
+                        task.fileName != null ? task.fileName : "download", uri));
+                view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_ACTIVITY_NEW_TASK);
+                builder.addAction(R.drawable.ic_download,
+                        getString(R.string.download_open),
+                        PendingIntent.getActivity(this,
+                                1000 + (task.id.hashCode() & 0x3FFF), view, pendingFlags));
+                Intent share = new Intent(Intent.ACTION_SEND);
+                share.setType(view.getType());
+                share.setClipData(ClipData.newUri(getContentResolver(),
+                        task.fileName != null ? task.fileName : "download", uri));
+                share.putExtra(Intent.EXTRA_STREAM, uri);
+                share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Intent chooser = Intent.createChooser(share, getString(R.string.share));
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_ACTIVITY_NEW_TASK);
+                builder.addAction(R.drawable.ic_share, getString(R.string.share),
+                        PendingIntent.getActivity(this,
+                                20000 + (task.id.hashCode() & 0x3FFF), chooser, pendingFlags));
+            }
             try {
-                nm.notify(TERMINAL_NOTIFICATION_ID, notification);
+                // Per-task id: completions no longer overwrite each other.
+                nm.notify(TERMINAL_NOTIFICATION_ID + 16
+                        + (task.id.hashCode() & 0x3FFF), builder.build());
             } catch (Exception ignored) {
                 // POST_NOTIFICATIONS denied: the in-app list still shows it.
             }
@@ -243,8 +387,24 @@ public final class DownloadService extends Service {
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-                .addAction(R.drawable.ic_close, getString(R.string.download_cancel_all),
-                        cancelIntent);
+                ;
+        if (primary != null) {
+            // Pause/resume/cancel act on the primary (title) download.
+            if (primary.status == FastDownloadManager.STATUS_PAUSED) {
+                builder.addAction(R.drawable.ic_play,
+                        getString(R.string.download_resume),
+                        taskAction(ACTION_RESUME, primary.id, 8));
+            } else {
+                builder.addAction(R.drawable.ic_close,
+                        getString(R.string.download_pause),
+                        taskAction(ACTION_PAUSE, primary.id, 8));
+            }
+            builder.addAction(R.drawable.ic_close, getString(R.string.download_cancel),
+                    taskAction(ACTION_CANCEL, primary.id, 9));
+        } else {
+            builder.addAction(R.drawable.ic_close,
+                    getString(R.string.download_cancel_all), cancelIntent);
+        }
         if (progress >= 0) {
             builder.setProgress(100, progress, false);
         } else {

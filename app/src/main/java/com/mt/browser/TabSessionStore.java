@@ -20,6 +20,7 @@ final class TabSessionStore {
     private static final String KEY_TABS = "tabs";
     private static final String KEY_ACTIVE = "active";
     private static final String KEY_CLOSED = "recently_closed";
+    private static final String KEY_NAMED = "named_sessions";
 
     private final SharedPreferences prefs;
     private final Context app;
@@ -80,6 +81,7 @@ final class TabSessionStore {
                 object.put("title", entry.title);
                 object.put("start", entry.start);
                 object.put("desktop", entry.desktop);
+                object.put("pinned", entry.pinned);
                 if (entry.groupId != null) {
                     object.put("groupId", entry.groupId);
                 }
@@ -107,6 +109,7 @@ final class TabSessionStore {
                 entry.title = object.optString("title", "");
                 entry.start = object.optBoolean("start", entry.url.isEmpty());
                 entry.desktop = object.optBoolean("desktop", false);
+                entry.pinned = object.optBoolean("pinned", false);
                 String groupId = object.optString("groupId", "");
                 entry.groupId = groupId.isEmpty() ? null : groupId;
                 entries.add(entry);
@@ -160,6 +163,77 @@ final class TabSessionStore {
     }
 
     void clearRecentlyClosed() {
-        prefs.edit().remove(KEY_CLOSED).apply();
+        prefs.edit().remove(key(KEY_CLOSED)).apply();
+    }
+
+    // ---- Named sessions (per profile; normal tabs only) ----
+
+    @NonNull
+    java.util.List<TabSession.NamedSession> namedSessions() {
+        java.util.List<TabSession.NamedSession> out = new ArrayList<>();
+        try {
+            JSONArray array = new JSONArray(prefs.getString(key(KEY_NAMED), "[]"));
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject object = array.optJSONObject(i);
+                if (object == null || object.optString("id", "").isEmpty()) {
+                    continue;
+                }
+                TabSession.NamedSession session = new TabSession.NamedSession();
+                session.id = object.optString("id");
+                session.name = object.optString("name", "Session");
+                session.createdAt = object.optLong("createdAt", 0L);
+                JSONArray tabs = object.optJSONArray("tabs");
+                if (tabs != null) {
+                    for (int j = 0; j < tabs.length(); j++) {
+                        JSONObject tab = tabs.optJSONObject(j);
+                        if (tab == null) {
+                            continue;
+                        }
+                        TabSession.Entry entry = new TabSession.Entry();
+                        entry.url = tab.optString("url", "");
+                        entry.title = tab.optString("title", "");
+                        entry.start = tab.optBoolean("start", entry.url.isEmpty());
+                        entry.desktop = tab.optBoolean("desktop", false);
+                        entry.pinned = tab.optBoolean("pinned", false);
+                        String groupId = tab.optString("groupId", "");
+                        entry.groupId = groupId.isEmpty() ? null : groupId;
+                        session.entries.add(entry);
+                    }
+                }
+                out.add(session);
+            }
+        } catch (JSONException ignored) {
+        }
+        return out;
+    }
+
+    void saveNamedSessions(@NonNull java.util.List<TabSession.NamedSession> sessions) {
+        JSONArray array = new JSONArray();
+        for (TabSession.NamedSession session : sessions) {
+            JSONObject object = new JSONObject();
+            try {
+                object.put("id", session.id);
+                object.put("name", session.name);
+                object.put("createdAt", session.createdAt);
+                JSONArray tabs = new JSONArray();
+                for (TabSession.Entry entry : session.entries) {
+                    JSONObject tab = new JSONObject();
+                    tab.put("url", entry.url);
+                    tab.put("title", entry.title);
+                    tab.put("start", entry.start);
+                    tab.put("desktop", entry.desktop);
+                    tab.put("pinned", entry.pinned);
+                    if (entry.groupId != null) {
+                        tab.put("groupId", entry.groupId);
+                    }
+                    tabs.put(tab);
+                }
+                object.put("tabs", tabs);
+            } catch (JSONException ignored) {
+                continue;
+            }
+            array.put(object);
+        }
+        prefs.edit().putString(key(KEY_NAMED), array.toString()).apply();
     }
 }
