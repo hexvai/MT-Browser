@@ -230,9 +230,9 @@ final class SettingsExtras {
                         host.webViewFactory.onAdblockChanged();
                     }
                 });
-        addNavRow(group, R.string.user_scripts, null, v -> {
+        addNavRow(group, R.string.userscripts, null, v -> {
             dialog.dismiss();
-            showUserScriptsDialog();
+            host.userscriptManager.show();
         });
         addNavRow(group, R.string.introduction, null, v -> {
             dialog.dismiss();
@@ -455,92 +455,6 @@ final class SettingsExtras {
                     downloads.setSpeedLimitBps(values[which]);
                     d.dismiss();
                 })
-                .show();
-    }
-
-    // ---- user scripts ----
-    void showUserScriptsDialog() {
-        UserScripts store = new UserScripts(host);
-        List<UserScripts.Script> scripts = store.all();
-        List<String> labels = new ArrayList<>();
-        for (UserScripts.Script script : scripts) {
-            labels.add((script.enabled ? "● " : "○ ")
-                    + (script.name.isEmpty() ? script.pattern : script.name));
-        }
-        labels.add(host.getString(R.string.user_script_add));
-        new AlertDialog.Builder(host)
-                .setTitle(R.string.user_scripts)
-                .setItems(labels.toArray(new CharSequence[0]), (d, which) -> {
-                    if (which == scripts.size()) {
-                        editUserScript(store, scripts, null);
-                    } else {
-                        UserScripts.Script script = scripts.get(which);
-                        new AlertDialog.Builder(host)
-                                .setTitle(script.name)
-                                .setItems(new CharSequence[]{
-                                        host.getString(script.enabled
-                                                ? R.string.state_off : R.string.state_on),
-                                        host.getString(R.string.edit),
-                                        host.getString(R.string.delete)}, (dd, w) -> {
-                                    if (w == 0) {
-                                        script.enabled = !script.enabled;
-                                        store.save(scripts);
-                                        host.webViewFactory.onAdblockChanged();
-                                    } else if (w == 1) {
-                                        editUserScript(store, scripts, script);
-                                    } else {
-                                        scripts.remove(script);
-                                        store.save(scripts);
-                                        host.webViewFactory.onAdblockChanged();
-                                    }
-                                })
-                                .show();
-                    }
-                })
-                .show();
-    }
-
-    private void editUserScript(UserScripts store, List<UserScripts.Script> scripts,
-                                UserScripts.Script existing) {
-        ScrollView scroll = new ScrollView(host);
-        LinearLayout box = formBox();
-        scroll.addView(box);
-        EditText name = field(box, R.string.user_script_name,
-                existing == null ? "" : existing.name);
-        EditText pattern = field(box, R.string.user_script_pattern,
-                existing == null ? "" : existing.pattern);
-        EditText js = field(box, R.string.user_script_js,
-                existing == null ? "" : existing.js);
-        js.setMinLines(4);
-        EditText css = field(box, R.string.user_script_css,
-                existing == null ? "" : existing.css);
-        css.setMinLines(2);
-        SwitchMaterial atStart = new SwitchMaterial(host);
-        atStart.setText(R.string.user_script_at_start);
-        atStart.setChecked(existing == null || existing.atStart);
-        box.addView(atStart);
-        SwitchMaterial allowPrivate = new SwitchMaterial(host);
-        allowPrivate.setText(R.string.user_script_allow_private);
-        allowPrivate.setChecked(existing != null && existing.allowPrivate);
-        box.addView(allowPrivate);
-        new AlertDialog.Builder(host)
-                .setTitle(R.string.user_scripts)
-                .setView(scroll)
-                .setPositiveButton(R.string.save, (d, w) -> {
-                    UserScripts.Script script = existing == null
-                            ? new UserScripts.Script() : existing;
-                    if (script.id == null) script.id = "s" + System.currentTimeMillis();
-                    script.name = name.getText().toString().trim();
-                    script.pattern = pattern.getText().toString().trim();
-                    script.js = js.getText().toString();
-                    script.css = css.getText().toString();
-                    script.atStart = atStart.isChecked();
-                    script.allowPrivate = allowPrivate.isChecked();
-                    if (existing == null) scripts.add(script);
-                    store.save(scripts);
-                    host.webViewFactory.onAdblockChanged();
-                })
-                .setNegativeButton(R.string.cancel, null)
                 .show();
     }
 

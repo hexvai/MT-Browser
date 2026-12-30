@@ -9,6 +9,9 @@
 -keepclassmembers class com.mt.browser.MediaBridge {
     @android.webkit.JavascriptInterface public *;
 }
+-keepclassmembers class com.mt.browser.UserScriptBridge {
+    @android.webkit.JavascriptInterface public *;
+}
 -keepattributes JavascriptInterface
 
 # Media3 / ExoPlayer: keep the public API surface the app + renderers use;

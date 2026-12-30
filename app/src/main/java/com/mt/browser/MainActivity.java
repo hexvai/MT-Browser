@@ -125,6 +125,8 @@ public class MainActivity extends AppCompatActivity {
     final BrowserSettings browserSettings = new BrowserSettings(this);
     final MenuController menuController = new MenuController(this);
     final SettingsExtras settingsExtras = new SettingsExtras(this);
+    final UserscriptManagerController userscriptManager =
+            new UserscriptManagerController(this);
     // Phase 0 extracted controllers. Constructors only store the host reference;
     // no Context/SharedPreferences access before attachBaseContext (see ARCHITECTURE.md).
     final ChromeController chromeController = new ChromeController(this);
@@ -166,6 +168,15 @@ public class MainActivity extends AppCompatActivity {
     final ActivityResultLauncher<String[]> backupImportLauncher =
             registerForActivityResult(new ActivityResultContracts.OpenDocument(),
                     uri -> backupController.onImportResult(uri));
+
+    final ActivityResultLauncher<String[]> userscriptImportLauncher =
+            registerForActivityResult(new ActivityResultContracts.OpenDocument(),
+                    uri -> userscriptManager.onImportResult(uri));
+
+    final ActivityResultLauncher<String> userscriptExportLauncher =
+            registerForActivityResult(
+                    new ActivityResultContracts.CreateDocument("application/octet-stream"),
+                    uri -> userscriptManager.onExportResult(uri));
 
     private final ActivityResultLauncher<Intent> downloadsLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(),

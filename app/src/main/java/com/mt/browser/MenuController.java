@@ -154,6 +154,10 @@ final class MenuController {
                 host.getString(R.string.settings_short), false, v -> {
             dialog.dismiss(); host.browserSettings.showSettingsDialog();
         }));
+        utility.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
+                host.getString(R.string.userscripts), false, v -> {
+            dialog.dismiss(); host.userscriptManager.show();
+        }));
         utility.add(new MenuGlassSpec(R.drawable.ic_lucide_search,
                 host.getString(R.string.search_engine), false, v -> {
             dialog.dismiss(); host.browserSettings.showSearchEngineDialog();

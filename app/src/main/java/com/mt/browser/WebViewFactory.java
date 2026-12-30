@@ -35,6 +35,9 @@ import androidx.webkit.WebViewFeature;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Map;
+import java.util.UUID;
+import java.util.WeakHashMap;
 
 /**
  * Creates configured WebViews and attaches browser clients, the media bridge,
@@ -44,6 +47,9 @@ import java.util.Collections;
 final class WebViewFactory {
 
     private final MainActivity host;
+    /** Userscript GM bridges by WebView (bound to a tab in installScriptlets). */
+    private final Map<WebView, UserScriptBridge> userScriptBridges =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     WebViewFactory(@NonNull MainActivity host) {
         this.host = host;
@@ -241,6 +247,13 @@ final class WebViewFactory {
                     tab.preview = null;
                     tab.previewUnavailable = false;
                     host.tabManager.refreshTabCard(tab);
+                    if (!WebViewFeature.isFeatureSupported(
+                            WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                        // Safe fallback: document-start scripts run as early
+                        // as the platform allows (page started).
+                        injectUserScripts(view, tab,
+                                UserScriptMeta.RunAt.DOCUMENT_START);
+                    }
                 }
                 host.onFloatingUrlChanged(tab);
                 if (view == host.webView) {
@@ -295,10 +308,8 @@ final class WebViewFactory {
                 if (host.browserSettings.isForceZoomEnabled()) {
                     view.evaluateJavascript(FORCE_ZOOM_JS, null);
                 }
-                if (host.browserSettings.isUserScriptsEnabled() && tab != null) {
-                    String userJs = new UserScripts(host).buildJs(false, tab.incognito);
-                    view.evaluateJavascript(userJs, null);
-                }
+                injectUserScripts(view, tab, UserScriptMeta.RunAt.DOCUMENT_END);
+                injectUserScripts(view, tab, UserScriptMeta.RunAt.DOCUMENT_IDLE);
                 host.tabManager.scheduleSessionSave();
                 if (tab != null) {
                     // Preview off the tab-switch path: capture once loaded.
@@ -319,6 +330,9 @@ final class WebViewFactory {
                         // a video appearing minutes later is caught without reload.
                         view.evaluateJavascript(
                                 "window.__mtmRestart&&window.__mtmRestart()", null);
+                        // Userscripts: re-evaluate matches for the new route;
+                        // the wrapper guard prevents duplicate runs per URL.
+                        injectUserScripts(view, tab, null);
                     }
                     tab.pageHost = host.extractDomain(url);
                     if (!isReload && !tab.start && !tab.incognito && url != null
@@ -345,6 +359,7 @@ final class WebViewFactory {
                     view.setWebChromeClient(null);
                     view.setWebViewClient(null);
                     view.removeJavascriptInterface(MediaBridge.NAME);
+                    view.removeJavascriptInterface(UserScriptBridge.NAME);
                     view.destroy();
                     return true;
                 }
@@ -362,6 +377,7 @@ final class WebViewFactory {
                 view.setWebChromeClient(null);
                 view.setWebViewClient(null);
                 view.removeJavascriptInterface(MediaBridge.NAME);
+                view.removeJavascriptInterface(UserScriptBridge.NAME);
                 view.destroy();
 
                 // Remove script handler reference
@@ -710,6 +726,10 @@ final class WebViewFactory {
         MediaBridge bridge = new MediaBridge();
         wv.addJavascriptInterface(bridge, MediaBridge.NAME);
         wv.setTag(bridge);
+        // Userscript GM write-back: token-gated, see UserScriptBridge.
+        UserScriptBridge userScriptBridge = new UserScriptBridge(host, wv);
+        wv.addJavascriptInterface(userScriptBridge, UserScriptBridge.NAME);
+        userScriptBridges.put(wv, userScriptBridge);
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             try {
                 WebViewCompat.addDocumentStartJavaScript(
@@ -1032,38 +1052,106 @@ final class WebViewFactory {
             return; // hibernated tab: scriptlets install when it wakes
         }
         removeScriptlets(tab);
+        // Bind the GM bridge to this tab (also after renderer-crash recreate).
+        UserScriptBridge bridge = userScriptBridges.get(tab.webView);
+        if (bridge != null) {
+            bridge.setTab(tab);
+            tab.userScriptBridge = bridge;
+        }
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            return;
+            return; // fallback injection happens in onPageStarted/onPageFinished
         }
-        String js = "";
         if (host.adBlocker.isEnabled()) {
-            js += EARLY_CSS_JS + host.adBlocker.getScriptletJs();
+            String js = EARLY_CSS_JS + host.adBlocker.getScriptletJs();
+            if (!js.isEmpty()) {
+                try {
+                    tab.scriptHandler = WebViewCompat.addDocumentStartJavaScript(
+                            tab.webView, js, Collections.singleton("*"));
+                } catch (Exception ignored) {
+                    tab.scriptHandler = null;
+                }
+            }
         }
-        if (host.browserSettings.isUserScriptsEnabled()) {
-            js += new UserScripts(host).buildJs(true, tab.incognito);
-        }
-        if (js.isEmpty()) {
+        installUserScripts(tab);
+    }
+
+    /**
+     * Register each enabled document-start userscript separately with origin
+     * rules derived from its @match/@include hosts. The wrapper re-checks
+     * the full match (path/exclude/allow-deny) in JS before running.
+     */
+    private void installUserScripts(@NonNull Tab tab) {
+        if (!host.browserSettings.isUserScriptsEnabled() || tab.webView == null) {
             return;
         }
-        try {
-            tab.scriptHandler = WebViewCompat.addDocumentStartJavaScript(
-                    tab.webView, js, Collections.singleton("*"));
-        } catch (Exception ignored) {
-            tab.scriptHandler = null;
+        UserScripts store = new UserScripts(host);
+        for (UserScripts.Script script : store.all()) {
+            if (!script.enabled || (tab.incognito && !script.allowPrivate)) continue;
+            if (script.meta().runAt != UserScriptMeta.RunAt.DOCUMENT_START) continue;
+            String token = UUID.randomUUID().toString();
+            if (tab.userScriptBridge != null) {
+                tab.userScriptBridge.registerToken(token, script.id);
+            }
+            try {
+                tab.userScriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(
+                        tab.webView, store.buildWrapper(script, token),
+                        UserScriptMeta.originRules(script.meta(), script.extraAllow)));
+            } catch (Exception ignored) {
+                // Origin-rule rejection: SPA/finished injection still covers it.
+            }
+        }
+    }
+
+    /**
+     * Inject userscripts for a lifecycle phase via evaluateJavascript:
+     * document-end/idle on page finished, document-start as fallback when
+     * document-start scripts are unsupported, and all phases on SPA route
+     * change (the wrapper's guard prevents duplicate execution per URL).
+     */
+    void injectUserScripts(@Nullable WebView view, @Nullable Tab tab,
+                           @Nullable UserScriptMeta.RunAt phase) {
+        if (view == null || tab == null
+                || !host.browserSettings.isUserScriptsEnabled()) return;
+        String url = tab.mainPageUrl != null ? tab.mainPageUrl : tab.url;
+        if (!UserScriptMeta.isWebUrl(url)) return;
+        UserScripts store = new UserScripts(host);
+        for (UserScripts.Script script : store.all()) {
+            if (phase != null && script.meta().runAt != phase) continue;
+            if (!script.shouldRun(url, tab.incognito)) continue;
+            String token = UUID.randomUUID().toString();
+            if (tab.userScriptBridge != null) {
+                tab.userScriptBridge.registerToken(token, script.id);
+            }
+            String js = store.buildWrapper(script, token);
+            if (script.meta().runAt == UserScriptMeta.RunAt.DOCUMENT_IDLE
+                    && phase == UserScriptMeta.RunAt.DOCUMENT_IDLE) {
+                js = "(function(){var run=function(){" + js + "};"
+                        + "if(window.requestIdleCallback)requestIdleCallback(run,{timeout:2000});"
+                        + "else setTimeout(run,50);})();";
+            }
+            try {
+                view.evaluateJavascript(js, null);
+            } catch (Exception ignored) {}
         }
     }
 
 
     void removeScriptlets(@NonNull Tab tab) {
-        if (tab.scriptHandler == null) {
-            return;
+        if (tab.scriptHandler != null) {
+            try {
+                tab.scriptHandler.remove();
+            } catch (Exception ignored) {
+                // The WebView may already be gone.
+            }
+            tab.scriptHandler = null;
         }
-        try {
-            tab.scriptHandler.remove();
-        } catch (Exception ignored) {
-            // The WebView may already be gone.
+        for (androidx.webkit.ScriptHandler handler : tab.userScriptHandlers) {
+            try {
+                handler.remove();
+            } catch (Exception ignored) {}
         }
-        tab.scriptHandler = null;
+        tab.userScriptHandlers.clear();
+        if (tab.userScriptBridge != null) tab.userScriptBridge.clearTokens();
     }
 
 

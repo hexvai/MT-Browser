@@ -20,6 +20,10 @@ final class Tab {
     boolean incognitoProfile;
     String mobileUserAgent;
     ScriptHandler scriptHandler;
+    /** Document-start handlers for enabled userscripts (one per script). */
+    final java.util.List<ScriptHandler> userScriptHandlers = new java.util.ArrayList<>();
+    /** GM write-back bridge bound to this tab's current WebView. */
+    UserScriptBridge userScriptBridge;
     MediaSniffer sniffer;
     /** Playable media count from this tab's sniffer (floating button badge). */
     volatile int mediaCount;

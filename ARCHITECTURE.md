@@ -137,3 +137,29 @@ payloads are dropped, never crash the bridge. Crypto analysis reads only
 algorithm/mode names and parameter *lengths* (iv/counter/tag/key bits),
 never key or IV bytes. Sensitive headers/tokens are masked in lists and
 always in HAR; reveal is per-detail-view only.
+
+### Userscript manager (Phase 1B)
+
+Tampermonkey-inspired, local only. `UserScriptMeta` is the pure metadata +
+match engine (@match/@include/@exclude, @run-at, @grant, @connect, domain
+allow/deny; exclude and deny win). `UserScripts` stores scripts, per-script
+GM storage and per-script logs in app-private prefs; pre-metadata scripts
+migrate to a synthesized metadata block preserving enabled/private flags.
+Execution: each enabled document-start script is registered separately via
+AndroidX WebKit `addDocumentStartJavaScript` with origin rules derived from
+its @match/@include hosts (scheme+host granularity; the wrapper re-checks
+the full match including path in JS). document-end/idle inject on page
+finished (idle via requestIdleCallback), SPA route changes re-evaluate all
+phases, and a per-script+document-URL guard prevents duplicate execution.
+Without document-start support, start scripts fall back to page-started
+injection. Master switch defaults OFF; private tabs need per-script opt-in.
+
+GM APIs are a JS shim inside the script's closure (granted APIs only).
+Write-back (`GM_setValue`/`GM_deleteValue`/`GM_log`/`GM_xmlhttpRequest`)
+goes through `UserScriptBridge`, which requires the per-install token
+embedded in that script's wrapper, re-validates enabled state, @grant,
+current-page match and private-tab opt-in on every call, and enforces
+@connect for XHR (no cookies forwarded, credential headers stripped, size
+caps both ways). No privileged native object is exposed to arbitrary pages
+beyond this token-gated channel. Installs (URL/import/paste) always show
+name/version/matches/grants with an untrusted-code warning first.
