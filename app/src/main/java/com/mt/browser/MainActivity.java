@@ -983,6 +983,7 @@ public class MainActivity extends AppCompatActivity {
         if (bridge instanceof MediaBridge) {
             ((MediaBridge) bridge).setSniffer(sniffer);
             ((MediaBridge) bridge).setResourceLog(tab.resources);
+            ((MediaBridge) bridge).setInspectorLog(tab.inspector);
         }
         return sniffer;
     }

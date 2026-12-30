@@ -182,6 +182,7 @@ final class WebViewFactory {
                     tab.pageHost = host.extractDomain(request.getUrl().toString());
                     tab.clearBlocked();
                     tab.resources.clear();
+                    tab.inspector.clear();
                     host.browserController.notifyBlockedCountChanged();
                     if (tab.sniffer != null) {
                         // New top-level navigation: reset here, in request order, so the new
@@ -379,6 +380,7 @@ final class WebViewFactory {
                     if (bridge instanceof MediaBridge) {
                         ((MediaBridge) bridge).setSniffer(tab.sniffer);
                         ((MediaBridge) bridge).setResourceLog(tab.resources);
+                        ((MediaBridge) bridge).setInspectorLog(tab.inspector);
                     }
                 } else {
                     tab.sniffer = host.createSniffer(tab);
@@ -754,6 +756,34 @@ final class WebViewFactory {
         tab.resources.add(request.getUrl().toString(), request.getMethod(),
                 request.isForMainFrame(), blocked, accept, secFetchDest,
                 System.currentTimeMillis());
+        // Network inspector: document + API-looking requests only, so the
+        // bounded ring is not flooded with images/scripts. WebView exposes
+        // no response body/status here; JS fetch/XHR entries carry those
+        // and replace this placeholder when they arrive.
+        boolean apiLike = request.isForMainFrame()
+                || "empty".equalsIgnoreCase(secFetchDest == null ? "" : secFetchDest)
+                || (accept != null && accept.toLowerCase(java.util.Locale.ROOT)
+                        .contains("application/json"));
+        if (apiLike && !blocked) {
+            StringBuilder formatted = new StringBuilder();
+            if (headers != null) {
+                for (java.util.Map.Entry<String, String> header : headers.entrySet()) {
+                    if (header.getKey() == null) {
+                        continue;
+                    }
+                    formatted.append(header.getKey()).append(": ")
+                            .append("cookie".equalsIgnoreCase(header.getKey())
+                                    ? "•••" : header.getValue())
+                            .append('\n');
+                    if (formatted.length() > InspectorLog.MAX_HEADER_CHARS) {
+                        break;
+                    }
+                }
+            }
+            tab.inspector.addIntercept(request.getUrl().toString(),
+                    request.getMethod(), formatted.toString().trim(),
+                    System.currentTimeMillis());
+        }
     }
 
     /** Injects the filter list's cosmetic (element-hiding) CSS into the page. */

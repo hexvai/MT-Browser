@@ -480,6 +480,7 @@ final class TabManager {
             if (bridge instanceof MediaBridge) {
                 ((MediaBridge) bridge).setSniffer(tab.sniffer);
                 ((MediaBridge) bridge).setResourceLog(tab.resources);
+                ((MediaBridge) bridge).setInspectorLog(tab.inspector);
             }
         } else {
             tab.sniffer = host.createSniffer(tab);

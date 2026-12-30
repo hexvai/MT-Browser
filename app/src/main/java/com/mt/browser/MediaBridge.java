@@ -6,6 +6,8 @@ import android.webkit.JavascriptInterface;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import org.json.JSONObject;
+
 /**
  * JS -> Java bridge for media detection that the network layer cannot see on its own:
  * extension-less URLs (detected by response Content-Type), the real src of
@@ -40,6 +42,102 @@ public final class MediaBridge {
 
     public void setResourceLog(@Nullable PageResourceLog value) {
         resourceLog = value;
+    }
+
+    @Nullable
+    private volatile InspectorLog inspectorLog;
+
+    public void setInspectorLog(@Nullable InspectorLog value) {
+        inspectorLog = value;
+    }
+
+    /**
+     * One fetch/XHR exchange captured by the page hook, as a JSON payload.
+     * Runs on a WebView binder thread: parsing/classification stay off the
+     * UI thread. Bodies are capped in JS and again in {@link InspectorLog}.
+     */
+    @JavascriptInterface
+    public void reportNet(String payload) {
+        InspectorLog log = inspectorLog;
+        if (log == null || payload == null || payload.length() > 900_000) {
+            return;
+        }
+        try {
+            JSONObject o = new JSONObject(payload);
+            String url = o.optString("u", "");
+            InspectorLog.Source source = "xhr".equals(o.optString("src"))
+                    ? InspectorLog.Source.XHR : InspectorLog.Source.FETCH;
+            log.addApi(url, o.optString("m", "GET"), o.optInt("st", -1), source,
+                    maskCookies(o.optString("rh", "")),
+                    maskCookies(o.optString("sh", "")),
+                    emptyToNull(o.optString("rb", "")),
+                    emptyToNull(o.optString("body", "")),
+                    emptyToNull(o.optString("ct", "")),
+                    o.optLong("size", -1), o.optBoolean("trunc", false),
+                    System.currentTimeMillis());
+        } catch (Exception ignored) {
+            // Malformed page payload: drop it, never crash the bridge.
+        }
+    }
+
+    /**
+     * Plaintext the site's own JS produced (decrypted/decoded). Only the
+     * result text is reported — never keys or key material.
+     */
+    @JavascriptInterface
+    public void reportPlain(String kind, String text, String pageUrl) {
+        InspectorLog log = inspectorLog;
+        if (log == null || kind == null || text == null
+                || text.length() > InspectorLog.MAX_BODY_CHARS + 1024
+                || (pageUrl != null && pageUrl.length() > 4096)) {
+            return;
+        }
+        String via;
+        boolean decoded = false;
+        switch (kind) {
+            case "cryptojs":
+                via = "CryptoJS AES.decrypt (site JS)";
+                break;
+            case "subtle":
+                via = "WebCrypto subtle.decrypt (site JS)";
+                break;
+            case "atob":
+                via = "atob decode (site JS)";
+                decoded = true;
+                break;
+            case "jsonparse":
+                via = "JSON.parse (site JS)";
+                break;
+            default:
+                return;
+        }
+        log.addPlaintext(text, via, decoded, pageUrl, System.currentTimeMillis());
+    }
+
+    /** Cookie values are never shown/stored; page-set headers otherwise are. */
+    @Nullable
+    private static String maskCookies(@Nullable String headers) {
+        if (headers == null || headers.isEmpty()) {
+            return null;
+        }
+        String[] lines = headers.split("\n");
+        StringBuilder out = new StringBuilder(headers.length());
+        for (String line : lines) {
+            int colon = line.indexOf(':');
+            String name = colon > 0 ? line.substring(0, colon).trim() : "";
+            if ("cookie".equalsIgnoreCase(name)
+                    || "set-cookie".equalsIgnoreCase(name)) {
+                out.append(name).append(": •••\n");
+            } else {
+                out.append(line).append('\n');
+            }
+        }
+        return out.toString().trim();
+    }
+
+    @Nullable
+    private static String emptyToNull(@Nullable String value) {
+        return value == null || value.isEmpty() ? null : value;
     }
 
     /** fetch/XHR seen by the page hook; deduped against intercept entries. */
@@ -163,20 +261,130 @@ public final class MediaBridge {
                 + "if(!u||ajaxCnt>=200||!B.reportAjax){return;}"
                 + "var a=abs(u);if(!a||a.indexOf('http')!==0||a.length>4096){return;}"
                 + "ajaxCnt++;try{B.reportAjax(a);}catch(e){}}"
+                // ---- Network inspector capture: fetch/XHR detail + plaintext
+                // the site's own JS produces. Bounded everywhere, try/catch
+                // around every hook, original behavior/return preserved.
+                // Only result plaintext is reported — never keys.
+                + "var netCnt=0,plainCnt=0,lastPlain='';"
+                + "function capS(s,n){return s&&s.length>n?s.slice(0,n):(s||'');}"
+                + "function isTextCt(ct){ct=(ct||'').toLowerCase();"
+                + "return !ct||ct.indexOf('json')>=0||ct.indexOf('text/')===0"
+                + "||ct.indexOf('xml')>=0||ct.indexOf('javascript')>=0"
+                + "||ct.indexOf('x-www-form-urlencoded')>=0||ct.indexOf('graphql')>=0;}"
+                + "function hdrsToStr(h){var out=[];try{"
+                + "if(h&&h.forEach){h.forEach(function(v,k){out.push(k+': '+v);});}"
+                + "else if(h){for(var k in h){"
+                + "if(Object.prototype.hasOwnProperty.call(h,k)){out.push(k+': '+h[k]);}}}}"
+                + "catch(e){}return capS(out.join('\\n'),16384);}"
+                + "function bodyToStr(b){try{"
+                + "if(b==null){return '';}"
+                + "if(typeof b==='string'){return capS(b,65536);}"
+                + "if(typeof URLSearchParams!=='undefined'&&b instanceof URLSearchParams)"
+                + "{return capS(b.toString(),65536);}"
+                + "if(typeof FormData!=='undefined'&&b instanceof FormData){var o=[];"
+                + "b.forEach(function(v,k){o.push(k+'='+(typeof v==='string'?capS(v,4096):'[file]'));});"
+                + "return capS(o.join('&'),65536);}"
+                + "return '[non-text body]';}catch(e){return '';}}"
+                + "function sendNet(o){if(netCnt>=300||!B.reportNet){return;}"
+                + "netCnt++;try{B.reportNet(JSON.stringify(o));}catch(e){}}"
+                + "function sendPlain(kind,text){try{"
+                + "if(!text||text.length<2||plainCnt>=100||!B.reportPlain){return;}"
+                + "var t=capS(text,524288);"
+                + "var sig=kind+'|'+t.length+'|'+t.slice(0,80);"
+                + "if(sig===lastPlain){return;}"
+                + "lastPlain=sig;plainCnt++;B.reportPlain(kind,t,location.href);"
+                + "}catch(e){}}"
                 + "var of=window.fetch;"
                 + "if(of){window.fetch=function(i,o){"
                 + "var u=(typeof i==='string')?i:(i&&i.url);"
                 + "sendAjax(u);"
+                + "var method='GET',rh='',rb='';"
+                + "try{method=((o&&o.method)||(i&&i.method)||'GET').toUpperCase();"
+                + "rh=hdrsToStr((o&&o.headers)||(i&&i.headers));"
+                + "rb=bodyToStr(o&&o.body);"
+                + "if(!rb&&i&&i.clone&&method!=='GET'&&method!=='HEAD'){"
+                + "i.clone().text().then(function(t){rb=capS(t,65536);},function(){});}"
+                + "}catch(e){}"
                 + "var p=of.apply(this,arguments);"
-                + "try{p.then(function(r){try{inspect(r.url||u,r.headers.get('content-type'));}catch(e){}},function(){});}catch(e){}"
+                + "try{p.then(function(r){try{"
+                + "inspect(r.url||u,r.headers.get('content-type'));"
+                + "var ct=r.headers.get('content-type')||'';"
+                + "var len=parseInt(r.headers.get('content-length')||'-1',10);"
+                + "var base={u:abs(r.url||u)||'',m:method,rh:rh,rb:rb,st:r.status,"
+                + "sh:hdrsToStr(r.headers),ct:ct,src:'fetch',size:len};"
+                + "if(!isTextCt(ct)||len>2097152){base.body='';sendNet(base);return;}"
+                + "r.clone().text().then(function(t){"
+                + "base.body=capS(t,524288);base.trunc=t.length>524288;"
+                + "if(base.size<0){base.size=t.length;}sendNet(base);},"
+                + "function(){base.body='';sendNet(base);});"
+                + "}catch(e){}},function(){try{"
+                + "sendNet({u:abs(u)||'',m:method,rh:rh,rb:rb,st:0,sh:'',ct:'',"
+                + "src:'fetch',size:-1,body:''});}catch(e){}});}catch(e){}"
                 + "return p;};}"
-                + "var xo=XMLHttpRequest.prototype.open,xs=XMLHttpRequest.prototype.send;"
-                + "XMLHttpRequest.prototype.open=function(m,u){this.__mtu=u;return xo.apply(this,arguments);};"
+                + "var xo=XMLHttpRequest.prototype.open,xs=XMLHttpRequest.prototype.send,"
+                + "xsh=XMLHttpRequest.prototype.setRequestHeader;"
+                + "XMLHttpRequest.prototype.open=function(m,u){"
+                + "this.__mtu=u;this.__mtm=(m||'GET').toUpperCase();this.__mtrh=[];"
+                + "return xo.apply(this,arguments);};"
+                + "XMLHttpRequest.prototype.setRequestHeader=function(k,v){"
+                + "try{if(this.__mtrh){this.__mtrh.push(k+': '+v);}}catch(e){}"
+                + "return xsh.apply(this,arguments);};"
                 + "XMLHttpRequest.prototype.send=function(){var x=this;"
                 + "sendAjax(x.__mtu);"
+                + "var rb=bodyToStr(arguments[0]);"
                 + "x.addEventListener('readystatechange',function(){"
-                + "if(x.readyState===2){try{inspect(x.responseURL||x.__mtu,x.getResponseHeader('content-type'));}catch(e){}}});"
+                + "if(x.readyState===2){try{inspect(x.responseURL||x.__mtu,"
+                + "x.getResponseHeader('content-type'));}catch(e){}}});"
+                + "x.addEventListener('loadend',function(){try{"
+                + "var ct='';try{ct=x.getResponseHeader('content-type')||'';}catch(e){}"
+                + "var body='';"
+                + "if(isTextCt(ct)){"
+                + "if(!x.responseType||x.responseType==='text'){body=x.responseText||'';}"
+                + "else if(x.responseType==='json'&&x.response){"
+                + "try{body=JSON.stringify(x.response);}catch(e){}}}"
+                + "sendNet({u:abs(x.responseURL||x.__mtu)||'',m:x.__mtm||'GET',"
+                + "rh:capS((x.__mtrh||[]).join('\\n'),16384),rb:rb,st:x.status,"
+                + "sh:capS(x.getAllResponseHeaders()||'',16384),ct:ct,src:'xhr',"
+                + "size:body?body.length:-1,body:capS(body,524288),"
+                + "trunc:body.length>524288});"
+                + "}catch(e){}});"
                 + "return xs.apply(this,arguments);};"
+                // JSON.parse: plaintext the page parsed that did not arrive
+                // as a plain captured response is likely decrypted output;
+                // the Java side drops repeats of captured plain bodies.
+                + "try{var ojp=JSON.parse;"
+                + "JSON.parse=function(t){var out=ojp.apply(this,arguments);"
+                + "try{if(typeof t==='string'&&t.length>=20&&t.length<=524288"
+                + "&&out&&typeof out==='object'){sendPlain('jsonparse',t);}}catch(e){}"
+                + "return out;};}catch(e){}"
+                + "try{var oatob=window.atob;"
+                + "window.atob=function(s){var out=oatob.apply(this,arguments);"
+                + "try{var tr=out&&out.trim();"
+                + "if(tr&&(tr.charAt(0)==='{'||tr.charAt(0)==='[')){sendPlain('atob',out);}}"
+                + "catch(e){}return out;};}catch(e){}"
+                // CryptoJS may load after document start: poll briefly.
+                + "try{var cjTries=0;"
+                + "var cjTimer=setInterval(function(){cjTries++;try{"
+                + "if(window.CryptoJS&&CryptoJS.AES&&CryptoJS.AES.decrypt"
+                + "&&!CryptoJS.AES.__mtWrapped){"
+                + "var od=CryptoJS.AES.decrypt;"
+                + "CryptoJS.AES.decrypt=function(){var out=od.apply(this,arguments);"
+                + "try{var txt=out&&out.toString(CryptoJS.enc.Utf8);"
+                + "if(txt){sendPlain('cryptojs',txt);}}catch(e){}return out;};"
+                + "CryptoJS.AES.__mtWrapped=1;clearInterval(cjTimer);}}catch(e){}"
+                + "if(cjTries>=600){clearInterval(cjTimer);}},100);}catch(e){}"
+                + "try{if(window.crypto&&crypto.subtle&&crypto.subtle.decrypt){"
+                + "var osd=crypto.subtle.decrypt;"
+                + "crypto.subtle.decrypt=function(){var p=osd.apply(this,arguments);"
+                + "try{p.then(function(buf){try{"
+                + "var bytes=new Uint8Array(buf);"
+                + "if(bytes.length>524288){return;}"
+                + "var txt=new TextDecoder('utf-8').decode(bytes);"
+                + "var tr=txt.trim();"
+                + "if(tr&&(tr.charAt(0)==='{'||tr.charAt(0)==='['"
+                + "||/^[\\x20-\\x7E\\s]+$/.test(tr.slice(0,200))))"
+                + "{sendPlain('subtle',txt);}"
+                + "}catch(e){}},function(){});}catch(e){}return p;};}}catch(e){}"
                 + "function media(el){"
                 + "if(!el||el.tagName!=='VIDEO'){return;}"
                 + "var s=el.currentSrc||el.src;"

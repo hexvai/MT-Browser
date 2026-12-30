@@ -209,6 +209,10 @@ final class MenuController {
                     host.getString(R.string.add_bookmark), false, v -> {
                 dialog.dismiss(); if (browsing) host.browserController.showBookmarkDialog(null);
             }));
+            page.add(new MenuGlassSpec(R.drawable.ic_lucide_activity,
+                    host.getString(R.string.network_inspector), false, v -> {
+                dialog.dismiss(); host.browserController.showNetworkInspector();
+            }));
             addGlassMenuSection(container, host.getString(R.string.menu_section_page),
                     page, compact, wide);
         }

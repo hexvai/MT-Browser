@@ -29,6 +29,12 @@ final class Tab {
      * while hibernated, dropped when the tab closes.
      */
     final PageResourceLog resources = new PageResourceLog();
+    /**
+     * Network inspector capture for the current page. Memory only
+     * (private tabs included), cleared on main-frame navigation,
+     * dropped when the tab closes. Never written to disk.
+     */
+    final InspectorLog inspector = new InspectorLog();
     boolean clearHistoryPending;
     boolean cosmeticInjected;
     String pendingUrl; // lazy-restore: loaded on first select
