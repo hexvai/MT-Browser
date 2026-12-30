@@ -801,6 +801,9 @@ final class BrowserController {
     void showPageResources() { pageResources.show(); }
     final NetworkInspectorController networkInspector;
     void showNetworkInspector() { networkInspector.show(); }
+    void showDevTools(NetworkInspectorController.Section section) {
+        networkInspector.show(section);
+    }
     void enqueueDownload(String url, String userAgent,
                          String contentDisposition, String mimeType) {
         mediaSheet.enqueueDownload(url, userAgent, contentDisposition, mimeType);

@@ -279,4 +279,69 @@ public class InspectorToolsTest {
         assertTrue(rows.get(rows.size() - 1).isShowMore());
         assertEquals(150, rows.get(rows.size() - 1).hiddenCount);
     }
+
+    @Test
+    public void originValidation() {
+        // Top frame matching page host: accepted.
+        assertTrue(InspectorTools.originAccepted("https://example.com",
+                "https://example.com/page", true, "https://example.com/"));
+        // Spoofed top-frame claim from another host: dropped.
+        assertFalse(InspectorTools.originAccepted("https://evil.com",
+                "https://evil.com/x", true, "https://example.com/"));
+        // Cross-origin iframe: accepted, labelled with its own origin.
+        assertTrue(InspectorTools.originAccepted("https://ads.example.net",
+                "https://ads.example.net/frame", false,
+                "https://example.com/"));
+        // Origin host must match frame URL host.
+        assertFalse(InspectorTools.originAccepted("https://example.com",
+                "https://other.com/frame", false, "https://example.com/"));
+        // Non-http origin and missing origin.
+        assertFalse(InspectorTools.originAccepted("javascript:alert(1)",
+                "https://example.com/", true, "https://example.com/"));
+        assertTrue(InspectorTools.originAccepted(null, null, true,
+                "https://example.com/"));
+    }
+
+    @Test
+    public void captureSourceFilterAndLabels() {
+        InspectorLog log = new InspectorLog();
+        log.newSession("https://example.com/", 1000);
+        InspectorLog.Entry api = log.addApi("https://example.com/api", "GET",
+                200, InspectorLog.Source.FETCH, null, null, null,
+                "{\"a\":1}", "application/json", 7, false, 1100,
+                50, null, -1, "https://example.com",
+                "https://example.com/page", true);
+        assertNotNull(api);
+        assertEquals("JS-observed · fetch", api.captureLabel());
+        assertEquals("top frame · https://example.com", api.frameLabel());
+        InspectorLog.Entry nativeEntry = log.addIntercept(
+                "https://example.com/doc", "GET", null, 1200);
+        assertNotNull(nativeEntry);
+        assertEquals("Native · WebView intercept",
+                nativeEntry.captureLabel());
+        // Spoofed top-frame report is dropped.
+        assertNull(log.addApi("https://example.com/api2", "GET", 200,
+                InspectorLog.Source.XHR, null, null, null, "{}",
+                "application/json", 2, false, 1300, 10, null, -1,
+                "https://evil.com", "https://evil.com/x", true));
+        InspectorTools.FilterSpec spec = new InspectorTools.FilterSpec();
+        spec.capture = "Native";
+        List<InspectorLog.Entry> out =
+                InspectorTools.applyFilter(log.snapshot(), spec);
+        assertEquals(1, out.size());
+        assertEquals(nativeEntry.seq, out.get(0).seq);
+        spec.capture = "JS-observed";
+        out = InspectorTools.applyFilter(log.snapshot(), spec);
+        assertEquals(1, out.size());
+        assertEquals(api.seq, out.get(0).seq);
+    }
+
+    @Test
+    public void base64Score() {
+        assertEquals(0, InspectorLogic.base64Score("hello world!"));
+        assertTrue(InspectorLogic.base64Score(
+                "U2FsdGVkX1+abcDEF1234567890+/xyzAB==") >= 80);
+        assertTrue(InspectorLogic.base64Score(
+                "aGVsbG8gd29ybGQh") > InspectorLogic.base64Score("abcd"));
+    }
 }

@@ -130,11 +130,13 @@ final class MenuController {
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
                 host.getString(R.string.view_page_source), false, v -> {
-            dialog.dismiss(); if (browsing) host.browserController.showPageSourceDialog();
+            dialog.dismiss(); if (browsing) host.browserController.showDevTools(
+                    NetworkInspectorController.Section.SOURCE);
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_film,
                 host.getString(R.string.view_page_resources), false, v -> {
-            dialog.dismiss(); host.browserController.showMediaListDialog();
+            dialog.dismiss(); host.browserController.showDevTools(
+                    NetworkInspectorController.Section.MEDIA);
         }));
         primary.add(new MenuGlassSpec(R.drawable.ic_lucide_list,
                 host.getString(R.string.page_resources), false, v -> {

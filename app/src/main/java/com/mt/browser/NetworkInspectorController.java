@@ -53,8 +53,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Professional Network inspector: Network | Decryption | JSON Explorer |
- * History sections over the per-tab, memory-only capture.
+ * Developer Tools shell (Phase 1): Network | Response | Decryption |
+ * JSON | Source | Media | History over the per-tab, memory-only capture.
+ * Page Source and the media sniffer list are embedded here instead of
+ * living in separate tools; their menu entries open this shell at the
+ * matching tab. Lime-green accent (UiTokens.devToolsAccent).
  *
  * <p>Honest labels throughout: <b>Captured</b> = observed request/response
  * or crypto call, <b>Decrypted</b> = plaintext the site's own JS produced
@@ -74,7 +77,7 @@ final class NetworkInspectorController {
         return t;
     });
 
-    private enum Section { NETWORK, DECRYPTION, JSON, HISTORY }
+    enum Section { NETWORK, RESPONSE, DECRYPTION, JSON, SOURCE, MEDIA, HISTORY }
 
     // Per-show state, reset in show().
     private Tab tab;
@@ -90,6 +93,8 @@ final class NetworkInspectorController {
     private TextView pauseBtn;
     private boolean open;
     private String lastLiveSignature = "";
+    private String sourceCache;
+    private final boolean[] mediaAlive = {false};
 
     NetworkInspectorController(@NonNull MainActivity host) {
         this.host = host;
@@ -102,18 +107,22 @@ final class NetworkInspectorController {
 
     private int textColor() { return UiTokens.textColor(night()); }
     private int mutedColor() { return UiTokens.mutedColor(night()); }
-    private int accent() { return UiTokens.accentColor(night()); }
+    private int accent() { return UiTokens.devToolsAccent(night()); }
     private int dividerColor() { return UiTokens.dividerColor(night()); }
 
     // ------------------------------------------------------------------ show
 
     void show() {
+        show(Section.NETWORK);
+    }
+
+    void show(Section startSection) {
         Tab active = host.getActiveTab();
         if (active == null) {
             return;
         }
         tab = active;
-        section = Section.NETWORK;
+        section = startSection;
         viewingSessionId = -1;
         compareA = null;
         detailEntry = null;
@@ -123,6 +132,9 @@ final class NetworkInspectorController {
         filter.method = null;
         filter.statusClass = null;
         filter.type = null;
+        filter.capture = null;
+        sourceCache = null;
+        mediaAlive[0] = false;
 
         dialog = new Dialog(host,
                 com.google.android.material.R.style.ThemeOverlay_Material3_BottomSheetDialog);
@@ -162,14 +174,14 @@ final class NetworkInspectorController {
         LinearLayout sections = root.findViewById(R.id.inspectorSections);
         sections.removeAllViews();
         sectionChips.clear();
-        String[] labels = {"Network", "Decryption", "JSON Explorer", "History"};
+        String[] labels = {"Network", "Response", "Decryption", "JSON",
+                "Source", "Media", "History"};
         Section[] values = Section.values();
         for (int i = 0; i < values.length; i++) {
             final Section value = values[i];
             TextView chip = makeChip(labels[i], value == section);
             chip.setOnClickListener(v -> {
                 section = value;
-                detailEntry = null;
                 styleSectionChips();
                 renderSection();
             });
@@ -181,7 +193,10 @@ final class NetworkInspectorController {
         renderSection();
         dialog.show();
         open = true;
-        dialog.setOnDismissListener(d -> open = false);
+        dialog.setOnDismissListener(d -> {
+            open = false;
+            mediaAlive[0] = false;
+        });
         Handler handler = new Handler(Looper.getMainLooper());
         Runnable poll = new Runnable() {
             @Override public void run() {
@@ -252,8 +267,20 @@ final class NetworkInspectorController {
         if (liveRefresh && content.findFocus() instanceof EditText) {
             return;
         }
+        if (section != Section.MEDIA) {
+            mediaAlive[0] = false;
+        }
         content.removeAllViews();
         switch (section) {
+            case RESPONSE:
+                content.addView(buildResponseSection());
+                break;
+            case SOURCE:
+                content.addView(buildSource());
+                break;
+            case MEDIA:
+                content.addView(buildMedia());
+                break;
             case DECRYPTION:
                 content.addView(buildDecryption());
                 break;
@@ -352,12 +379,18 @@ final class NetworkInspectorController {
             types.add("Text");
             root.addView(filterRow("Type", null, types, filter.type,
                     v -> filter.type = v));
+            List<String> captures = new ArrayList<>();
+            captures.add("JS-observed"); captures.add("Native");
+            captures.add("Decrypted"); captures.add("Inferred");
+            root.addView(filterRow("Capture", null, captures, filter.capture,
+                    v -> filter.capture = v));
             root.addView(divider());
         }
 
         TextView summary = smallText(visible.size() + " of " + all.size()
-                + " requests · memory only · long-press to compare · "
-                + "decrypted only when site JS decrypts");
+                + " requests · memory only · JS-observed = fetch/XHR hook, "
+                + "Native = WebView intercept (no body/status) · "
+                + "long-press to compare");
         summary.setPadding(host.dp(14), host.dp(6), host.dp(14), host.dp(2));
         root.addView(summary);
 
@@ -467,8 +500,9 @@ final class NetworkInspectorController {
         if (wide && section == Section.NETWORK) {
             renderSection();
         } else {
-            content.removeAllViews();
-            content.addView(buildDetail(entry, true));
+            section = Section.RESPONSE;
+            styleSectionChips();
+            renderSection();
         }
     }
 
@@ -496,7 +530,8 @@ final class NetworkInspectorController {
         if (withBack) {
             TextView back = textButton("‹ Back");
             back.setOnClickListener(v -> {
-                detailEntry = null;
+                section = Section.NETWORK;
+                styleSectionChips();
                 renderSection();
             });
             titleRow.addView(back);
@@ -513,7 +548,7 @@ final class NetworkInspectorController {
         titleRow.addView(title, weightParams(1));
         root.addView(titleRow);
         TextView sub = smallText(entry.badge() + " · "
-                + labelFor(entry) + " · "
+                + entry.captureLabel() + " · " + entry.frameLabel() + " · "
                 + InspectorLogic.formatSize(InspectorTools.sizeOf(entry))
                 + " · " + InspectorTools.formatDuration(entry.durationMs)
                 + " · " + timeText(entry.timeMillis));
@@ -592,8 +627,11 @@ final class NetworkInspectorController {
                 + "\nMethod: " + entry.method
                 + "\nStatus: " + (entry.status > 0 ? entry.status
                 : entry.status == 0 ? "error" : "— (not exposed by WebView)")
-                + "\nSource: " + entry.source.name().toLowerCase(Locale.ROOT)
-                + " (" + labelFor(entry) + ")"
+                                + "\nCapture: " + entry.captureLabel()
+                + "\nFrame: " + entry.frameLabel()
+                + (entry.source == InspectorLog.Source.INTERCEPT
+                ? "\nNote: native WebView intercept — response body and "
+                + "status are not exposed by WebView" : "")
                 + "\nType: " + entry.classification.label
                 + (entry.contentType != null
                 ? "\nContent-Type: " + entry.contentType : "")
@@ -722,9 +760,39 @@ final class NetworkInspectorController {
         TextView capturedChip = makeChip("Captured response", false);
         TextView plainChip = makeChip(entry.decryptedBody != null
                 ? "Decrypted (site JS)" : "Decoded", true);
+        TextView bothChip = makeChip("Side by side", false);
+        final boolean[] both = {false};
         Runnable render = () -> {
-            styleChip(capturedChip, !plain[0]);
-            styleChip(plainChip, plain[0]);
+            styleChip(capturedChip, !plain[0] && !both[0]);
+            styleChip(plainChip, plain[0] && !both[0]);
+            styleChip(bothChip, both[0]);
+            if (both[0]) {
+                pane.removeAllViews();
+                LinearLayout split = row();
+                split.setGravity(Gravity.TOP);
+                LinearLayout left = column();
+                left.addView(sectionTitle("Encrypted / captured"));
+                left.addView(buildBodyView(entry, entry.responseBody,
+                        entry.classification.label, true));
+                LinearLayout right = column();
+                right.addView(sectionTitle(entry.decryptedBody != null
+                        ? "Decrypted (site JS)" : "Decoded (inferred)"));
+                right.addView(buildBodyView(entry,
+                        entry.decryptedBody != null ? entry.decryptedBody
+                                : entry.classification.decodedPreview,
+                        entry.decryptedVia != null
+                                ? "via " + entry.decryptedVia : null, true));
+                split.addView(left, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+                View sep = new View(host);
+                sep.setBackgroundColor(dividerColor());
+                split.addView(sep, new LinearLayout.LayoutParams(
+                        host.dp(1), ViewGroup.LayoutParams.MATCH_PARENT));
+                split.addView(right, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+                pane.addView(split, matchParams());
+                return;
+            }
             pane.removeAllViews();
             if (plain[0]) {
                 String body = entry.decryptedBody != null
@@ -743,14 +811,21 @@ final class NetworkInspectorController {
         };
         capturedChip.setOnClickListener(v -> {
             plain[0] = false;
+            both[0] = false;
             render.run();
         });
         plainChip.setOnClickListener(v -> {
             plain[0] = true;
+            both[0] = false;
+            render.run();
+        });
+        bothChip.setOnClickListener(v -> {
+            both[0] = true;
             render.run();
         });
         sourceRow.addView(capturedChip);
         sourceRow.addView(plainChip);
+        sourceRow.addView(bothChip);
         root.addView(sourceRow);
         root.addView(pane);
         render.run();
@@ -973,6 +1048,217 @@ final class NetworkInspectorController {
     }
 
     // ------------------------------------------------------------ decryption
+
+    /** Response tab: detail of the selected entry, or a picker hint. */
+    private View buildResponseSection() {
+        if (detailEntry != null) {
+            return buildDetail(detailEntry, true);
+        }
+        InspectorLog.Session session = currentSession();
+        for (InspectorLog.Entry e : session.entries) {
+            if (e.isApi()) {
+                detailEntry = e;
+                return buildDetail(e, true);
+            }
+        }
+        LinearLayout root = column();
+        TextView empty = UiTokens.emptyState(host,
+                "No response selected yet.\nCapture a fetch/XHR request, "
+                        + "then tap it in Network.", night());
+        root.addView(empty);
+        return root;
+    }
+
+    /**
+     * Source tab: page HTML via the existing page-source fetch, with
+     * search, wrap toggle, copy, save and share. Token-bearing URLs in
+     * the header line are masked; the source itself is the page's own.
+     */
+    private View buildSource() {
+        LinearLayout root = column();
+        LinearLayout bar = row();
+        bar.setPadding(host.dp(12), host.dp(4), host.dp(12), host.dp(2));
+        EditText search = new EditText(host);
+        search.setHint("Search source");
+        search.setSingleLine(true);
+        search.setTextColor(textColor());
+        search.setHintTextColor(mutedColor());
+        search.setTextSize(14f);
+        search.setBackground(null);
+        bar.addView(search, weightParams(1));
+        TextView wrapChip = makeChip("Wrap", true);
+        bar.addView(wrapChip);
+        root.addView(bar);
+        LinearLayout actions = row();
+        actions.setPadding(host.dp(12), 0, host.dp(12), host.dp(2));
+        TextView meta = smallText("Loading source…");
+        actions.addView(meta, weightParams(1));
+        root.addView(actions);
+        root.addView(divider());
+
+        ScrollView vScroll = new ScrollView(host);
+        vScroll.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        HorizontalScrollView hScroll = new HorizontalScrollView(host);
+        TextView sourceView = new TextView(host);
+        sourceView.setTypeface(Typeface.MONOSPACE);
+        sourceView.setTextSize(12f);
+        sourceView.setTextColor(textColor());
+        sourceView.setTextIsSelectable(true);
+        sourceView.setPadding(host.dp(14), host.dp(8), host.dp(14), host.dp(14));
+        hScroll.addView(sourceView);
+        vScroll.addView(hScroll);
+        root.addView(vScroll);
+
+        final boolean[] wrap = {true};
+        Runnable applySource = () -> {
+            String src = sourceCache == null ? "" : sourceCache;
+            String query = search.getText().toString();
+            sourceView.setText(highlightHtml(src, query));
+            long lines = src.isEmpty() ? 0
+                    : src.chars().filter(c -> c == '\n').count() + 1;
+            meta.setText(InspectorTools.maskUrlForList(
+                    tab == null ? "" : tab.mainPageUrl)
+                    + " · " + InspectorLogic.formatSize(src.length())
+                    + " · " + lines + " lines"
+                    + (query.isEmpty() ? "" : " · "
+                    + countOccurrences(src, query) + " matches"));
+        };
+        wrapChip.setOnClickListener(v -> {
+            wrap[0] = !wrap[0];
+            styleChip(wrapChip, wrap[0]);
+            // Wrap = constrain to viewport width; no-wrap = horizontal scroll.
+            sourceView.setLayoutParams(wrap[0]
+                    ? new FrameLayout.LayoutParams(
+                    host.getResources().getDisplayMetrics().widthPixels,
+                    ViewGroup.LayoutParams.WRAP_CONTENT)
+                    : new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        });
+        search.addTextChangedListener(simpleWatcher(text -> applySource.run()));
+        actions.addView(actionChip("Copy", v -> {
+            if (sourceCache != null) {
+                exporter.copy(sourceCache);
+            }
+        }));
+        actions.addView(actionChip("Save", v -> {
+            if (sourceCache != null) {
+                exporter.saveText("page-source.html", sourceCache);
+            }
+        }));
+        actions.addView(actionChip("Share", v -> {
+            if (sourceCache != null) {
+                exporter.shareText(sourceCache);
+            }
+        }));
+        actions.addView(actionChip("Reload", v -> {
+            sourceCache = null;
+            renderSection();
+        }));
+
+        if (sourceCache != null) {
+            applySource.run();
+        } else {
+            host.browserController.pageActions.fetchPageSource(tab, html -> {
+                if (!open || section != Section.SOURCE) {
+                    return;
+                }
+                sourceCache = html == null ? "" : html;
+                if (sourceCache.isEmpty()) {
+                    meta.setText(host.getString(R.string.page_source_unavailable));
+                }
+                applySource.run();
+            });
+        }
+        return root;
+    }
+
+    private static int countOccurrences(String haystack, String needle) {
+        if (needle.isEmpty()) {
+            return 0;
+        }
+        String h = haystack.toLowerCase(Locale.ROOT);
+        String n = needle.toLowerCase(Locale.ROOT);
+        int count = 0;
+        int from = 0;
+        while ((from = h.indexOf(n, from)) >= 0 && count < 10000) {
+            count++;
+            from += n.length();
+        }
+        return count;
+    }
+
+    /** Basic HTML tint: tags lime, attributes muted, search highlighted. */
+    private CharSequence highlightHtml(String src, String query) {
+        if (src.length() > 200_000) {
+            return highlight(src, false, query);
+        }
+        SpannableStringBuilder out = new SpannableStringBuilder(src);
+        int tagColor = accent();
+        int i = 0;
+        int spans = 0;
+        while (i < src.length() && spans < 4000) {
+            int lt = src.indexOf('<', i);
+            if (lt < 0) {
+                break;
+            }
+            int gt = src.indexOf('>', lt);
+            if (gt < 0) {
+                break;
+            }
+            out.setSpan(new ForegroundColorSpan(tagColor), lt,
+                    Math.min(gt + 1, src.length()),
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            spans++;
+            i = gt + 1;
+        }
+        if (query != null && !query.isEmpty()) {
+            String haystack = src.toLowerCase(Locale.ROOT);
+            String needle = query.toLowerCase(Locale.ROOT);
+            int from = 0;
+            int found = 0;
+            while (found < 500) {
+                int at = haystack.indexOf(needle, from);
+                if (at < 0) {
+                    break;
+                }
+                out.setSpan(new BackgroundColorSpan(0x66FFEB3B), at,
+                        at + needle.length(),
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                from = at + needle.length();
+                found++;
+            }
+        }
+        return out;
+    }
+
+    /** Media tab: the existing sniffer list, embedded. */
+    private View buildMedia() {
+        mediaAlive[0] = true;
+        View media = host.browserController.mediaSheet.buildMediaView(
+                dialog,
+                () -> {
+                    if (dialog != null) {
+                        dialog.dismiss();
+                    }
+                },
+                () -> {
+                    if (open && section == Section.MEDIA) {
+                        renderSection();
+                    }
+                },
+                mediaAlive);
+        if (media != null) {
+            return media;
+        }
+        LinearLayout root = column();
+        root.addView(UiTokens.emptyState(host,
+                host.getString(R.string.media_none)
+                        + "\nPlay a video on the page; captured HLS/DASH/MP4 "
+                        + "and ClearKeys appear here.", night()));
+        return root;
+    }
 
     private View buildDecryption() {
         InspectorLog.Session session = currentSession();
@@ -1377,7 +1663,9 @@ final class NetworkInspectorController {
     }
 
     private TextView makeChip(String label, boolean selected) {
-        return UiTokens.chip(host, label, selected, night());
+        TextView chip = UiTokens.chip(host, label, selected, night());
+        UiTokens.styleChipAccent(chip, selected, night(), accent());
+        return chip;
     }
 
     private TextView actionChip(String label, View.OnClickListener click) {
@@ -1387,7 +1675,7 @@ final class NetworkInspectorController {
     }
 
     private void styleChip(TextView chip, boolean selected) {
-        UiTokens.styleChip(chip, selected, night());
+        UiTokens.styleChipAccent(chip, selected, night(), accent());
     }
 
     private void badgeColors(TextView view, int color) {
@@ -1602,7 +1890,8 @@ final class NetworkInspectorController {
             holder.badge.setText(entry.badge());
             badgeColors(holder.badge, badgeColor(entry.badge()));
             long size = InspectorTools.sizeOf(entry);
-            holder.meta.setText(InspectorTools.hostOf(entry.url)
+            holder.meta.setText(entry.captureLabel() + " · "
+                    + InspectorTools.hostOf(entry.url)
                     + " · " + timeText(entry.timeMillis)
                     + " · " + InspectorLogic.formatSize(size)
                     + " · " + InspectorTools.formatDuration(entry.durationMs)
@@ -1726,6 +2015,11 @@ final class NetworkInspectorController {
                         .append("out ").append(InspectorLogic.formatSize(
                                 event.outputLength));
             }
+            if (event.frameOrigin != null) {
+                detail.append(detail.length() > 0 ? " · " : "")
+                        .append(event.topFrame ? "top frame · " : "iframe · ")
+                        .append(event.frameOrigin);
+            }
             if (detail.length() > 0) {
                 holder.root.addView(smallText(detail.toString()));
             }
@@ -1742,8 +2036,9 @@ final class NetworkInspectorController {
                     for (InspectorLog.Entry e : session.entries) {
                         if (e.seq == event.entrySeq) {
                             detailEntry = e;
-                            content.removeAllViews();
-                            content.addView(buildDetail(e, true));
+                            section = Section.RESPONSE;
+                            styleSectionChips();
+                            renderSection();
                             return;
                         }
                     }

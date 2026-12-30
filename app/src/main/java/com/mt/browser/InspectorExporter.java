@@ -90,6 +90,15 @@ final class InspectorExporter {
         }
     }
 
+    void saveText(String name, String text) {
+        bg.execute(() -> saveToDownloads(name,
+                name.endsWith(".html") ? "text/html" : "text/plain", text));
+    }
+
+    void shareText(String text) {
+        share(text);
+    }
+
     void copy(String text) {
         host.copyToClipboard(text == null ? "" : text);
         Toast.makeText(host, R.string.inspector_copied,

@@ -108,12 +108,45 @@ final class MediaSheetController {
         if (tab == null || tab.sniffer == null) {
             return;
         }
+        BottomSheetDialog dialog = new MTBottomSheetDialog(host);
+        final boolean[] alive = {true};
+        View content = buildMediaView(dialog, dialog::dismiss, () -> {
+            dialog.dismiss();
+            showMediaListDialog();
+        }, alive);
+        if (content == null) {
+            Toast.makeText(host, R.string.media_none, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        dialog.setOnDismissListener(d -> {
+            alive[0] = false;
+            mediaDownloadRows.clear();
+        });
+        dialog.setContentView(content);
+        dialog.show();
+    }
+
+    /**
+     * The captured-media list as a reusable view: used by the media sheet
+     * dialog (floating button / menu) and embedded in the DevTools Media
+     * tab. Same grouping, ClearKey cards and play/download/copy actions.
+     * Returns null when nothing is captured. {@code alive[0]} must be set
+     * false when the host surface goes away (stops the refresh poll).
+     */
+    @Nullable
+    View buildMediaView(@Nullable android.app.Dialog dialog,
+                        @NonNull Runnable close,
+                        @NonNull Runnable refresh,
+                        @NonNull boolean[] alive) {
+        Tab tab = host.getActiveTab();
+        if (tab == null || tab.sniffer == null) {
+            return null;
+        }
         final MediaSniffer sniffer = tab.sniffer;
         final List<MediaItem> items = sniffer.getItems();
         final List<MediaSniffer.ClearKeyEntry> keys = sniffer.getClearKeyEntries();
         if (items.isEmpty() && keys.isEmpty()) {
-            Toast.makeText(host, R.string.media_none, Toast.LENGTH_SHORT).show();
-            return;
+            return null;
         }
 
         // One row per captured video: quality versions of the same video are
@@ -121,7 +154,6 @@ final class MediaSheetController {
         // HLS content fingerprints and MP4 size+filename (see MediaDedupe).
         final List<List<MediaItem>> grouped = sniffer.groupedItems();
 
-        BottomSheetDialog dialog = new MTBottomSheetDialog(host);
         View content = host.getLayoutInflater().inflate(R.layout.dialog_media_list, null);
         LinearLayout mediaList = content.findViewById(R.id.mediaList);
         TextView titleView = content.findViewById(R.id.dialogTitle);
@@ -168,16 +200,12 @@ final class MediaSheetController {
 
         clearAllBtn.setOnClickListener(v -> {
             sniffer.reset();
-            dialog.dismiss();
+            close.run();
             host.updateMediaButton(0);
         });
 
         mediaDownloadRows.clear();
-        final boolean[] sheetOpen = {true};
-        dialog.setOnDismissListener(d -> {
-            sheetOpen[0] = false;
-            mediaDownloadRows.clear();
-        });
+        final boolean[] sheetOpen = alive;
 
         // Only unmatched ClearKeys get their own row.
         for (ClearKeyMatcher.KeyInfo key : keyMatch.unmatched) {
@@ -251,7 +279,7 @@ final class MediaSheetController {
             final MediaItem[] defaultItem = {pickDefaultVersion(versions, sniffer)};
             mediaType.setText(defaultItem[0].type);
             mediaTitle.setText(mediaName(defaultItem[0].url));
-            mediaUrl.setText(shortUrl(defaultItem[0].url));
+            mediaUrl.setText(shortUrl(InspectorTools.maskUrlForList(defaultItem[0].url)));
             boolean hasClearKey = false;
             for (MediaItem v : versions) {
                 hasClearKey |= v.hasClearKey();
@@ -342,7 +370,7 @@ final class MediaSheetController {
                 }
                 final String cardUrl = mpdUrl;
                 TextView urlLine = new TextView(host);
-                urlLine.setText(cardUrl);
+                urlLine.setText(InspectorTools.maskUrlForList(cardUrl));
                 urlLine.setTextSize(12);
                 urlLine.setTextIsSelectable(true);
                 urlLine.setTextColor(host.resolveThemeColor(
@@ -373,30 +401,28 @@ final class MediaSheetController {
             cardParent.addView(itemView);
         }
 
-        dialog.setContentView(content);
-        dialog.show();
         // Refresh if a ClearKey arrives, an .mpd is detected, or background
-        // MPD parsing prunes segment items while the sheet is open
-        // (coalesced poll; ordinary captures do not reopen the sheet).
+        // MPD parsing prunes segment items while the surface is open
+        // (coalesced poll; ordinary captures do not rebuild the list).
         final String keySignature = keySignature(keys)
                 + "#" + sniffer.dashDisplayVersion();
         final android.os.Handler pollHandler =
                 new android.os.Handler(android.os.Looper.getMainLooper());
         Runnable poll = new Runnable() {
             @Override public void run() {
-                if (!sheetOpen[0] || !dialog.isShowing()) {
+                if (!sheetOpen[0]) {
                     return;
                 }
                 if (!(keySignature(sniffer.getClearKeyEntries())
                         + "#" + sniffer.dashDisplayVersion()).equals(keySignature)) {
-                    dialog.dismiss();
-                    showMediaListDialog();
+                    refresh.run();
                     return;
                 }
                 pollHandler.postDelayed(this, 1500L);
             }
         };
         pollHandler.postDelayed(poll, 1500L);
+        return content;
     }
 
     private android.widget.Button copyButton(int labelRes, View.OnClickListener click) {

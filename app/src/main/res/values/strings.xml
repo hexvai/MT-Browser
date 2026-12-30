@@ -187,7 +187,7 @@
     <string name="view_page_source">View page source</string>
     <string name="view_page_resources">View page resources</string>
     <string name="page_resources">Page resources</string>
-    <string name="network_inspector">Network inspector</string>
+    <string name="network_inspector">Developer tools</string>
     <string name="inspector_pause">Pause</string>
     <string name="inspector_resume">Resume</string>
     <string name="inspector_clear">Clear</string>

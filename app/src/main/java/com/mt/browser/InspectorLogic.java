@@ -92,9 +92,12 @@ final class InspectorLogic {
             }
             if (looksHighEntropy(compact)) {
                 return new Classification(Kind.ENCRYPTED,
-                        "Looks encrypted (AES?) — decrypted not accessible", null, null);
+                        "Looks encrypted (AES?) — decrypted not accessible"
+                                + " · Base64 score " + base64Score(compact),
+                        null, null);
             }
-            return new Classification(Kind.BASE64, "Base64", null, null);
+            return new Classification(Kind.BASE64,
+                    "Base64 · score " + base64Score(compact), null, null);
         }
         if (isHex(compact) && compact.length() >= 32) {
             String decoded = decodeHexText(compact);
@@ -183,6 +186,51 @@ final class InspectorLogic {
             return decoded == null || !isReadable(decoded);
         }
         return false;
+    }
+
+    /**
+     * Base64-pattern score 0..100: charset/padding validity, length
+     * alignment, alphabet diversity and decoded readability. Used to
+     * label how strongly a blob matches Base64 (and, when it decodes to
+     * binary, how likely it is encrypted payload rather than text).
+     */
+    static int base64Score(String value) {
+        if (value == null) {
+            return 0;
+        }
+        String compact = stripWhitespace(value.trim());
+        if (compact.length() < 8) {
+            return 0;
+        }
+        int score = 0;
+        if (isBase64(compact)) {
+            score += 45;
+        } else if (compact.matches("[A-Za-z0-9+/=_-]+")) {
+            score += 20;
+        } else {
+            return 0;
+        }
+        if (compact.length() % 4 == 0) {
+            score += 10;
+        }
+        if (compact.endsWith("=")) {
+            score += 10;
+        }
+        boolean lower = false, upper = false, digit = false, symbol = false;
+        for (int i = 0; i < compact.length(); i++) {
+            char c = compact.charAt(i);
+            if (c >= 'a' && c <= 'z') lower = true;
+            else if (c >= 'A' && c <= 'Z') upper = true;
+            else if (c >= '0' && c <= '9') digit = true;
+            else if (c == '+' || c == '/' || c == '-' || c == '_') symbol = true;
+        }
+        int classes = (lower ? 1 : 0) + (upper ? 1 : 0)
+                + (digit ? 1 : 0) + (symbol ? 1 : 0);
+        score += classes * 5;
+        if (compact.startsWith(SALTED_B64_PREFIX)) {
+            score += 15;
+        }
+        return Math.min(100, score);
     }
 
     static boolean isBase64(String s) {

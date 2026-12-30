@@ -150,11 +150,13 @@ final class InspectorTools {
         String method;        // null = all
         String statusClass;   // null, "2xx","3xx","4xx","5xx","error","unknown"
         String type;          // null, badge label, "API", "Decrypted"
+        String capture;       // null, "JS-observed", "Native", "Decrypted", "Inferred"
 
         boolean isEmpty() {
             return (query == null || query.trim().isEmpty())
                     && domain == null && method == null
-                    && statusClass == null && type == null;
+                    && statusClass == null && type == null
+                    && capture == null;
         }
     }
 
@@ -181,12 +183,70 @@ final class InspectorTools {
             if (spec.type != null && !matchesType(e, spec.type)) {
                 continue;
             }
+            if (spec.capture != null && !matchesCapture(e, spec.capture)) {
+                continue;
+            }
             if (!needle.isEmpty() && !matchesKeyword(e, needle)) {
                 continue;
             }
             out.add(e);
         }
         return out;
+    }
+
+    /** Capture-source axis: how the entry was observed. */
+    static boolean matchesCapture(InspectorLog.Entry e, String capture) {
+        switch (capture) {
+            case "JS-observed":
+                return e.isApi();
+            case "Native":
+                return e.source == InspectorLog.Source.INTERCEPT;
+            case "Decrypted":
+                return e.hasDecrypted()
+                        || e.source == InspectorLog.Source.DECODED;
+            case "Inferred":
+                return e.classification.kind == InspectorLogic.Kind.ENCRYPTED
+                        && e.decryptedBody == null;
+            default:
+                return true;
+        }
+    }
+
+    /**
+     * Origin-aware bridge validation. A JS report carries the reporting
+     * frame's origin + URL and whether it claims to be the top frame.
+     * Accepted when: origin (if present) is http(s) and its host matches
+     * the frame URL host; a top-frame claim's frame host matches the tab
+     * page host (when known). Cross-origin iframe reports are accepted
+     * and labelled with their own origin — the hook runs inside that
+     * frame, so it only ever sees that frame's own activity. Missing
+     * origin (older hook) is accepted as unknown.
+     */
+    static boolean originAccepted(String frameOrigin, String frameUrl,
+                                  boolean topFrame, String pageUrl) {
+        String frameHost = hostOf(frameUrl);
+        if (frameOrigin != null && !frameOrigin.isEmpty()) {
+            if (!frameOrigin.startsWith("http://")
+                    && !frameOrigin.startsWith("https://")) {
+                return false;
+            }
+            String originHost = hostOf(frameOrigin);
+            if (originHost.isEmpty()) {
+                return false;
+            }
+            if (!frameHost.isEmpty() && !originHost.equals(frameHost)) {
+                return false;
+            }
+            frameHost = originHost;
+        }
+        if (topFrame) {
+            String pageHost = hostOf(pageUrl);
+            if (!pageHost.isEmpty() && !frameHost.isEmpty()
+                    && !pageHost.equals(frameHost)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static String statusClassOf(InspectorLog.Entry e) {

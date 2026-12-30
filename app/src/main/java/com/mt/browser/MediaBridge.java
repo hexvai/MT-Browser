@@ -80,7 +80,10 @@ public final class MediaBridge {
                     o.optLong("size", -1), o.optBoolean("trunc", false),
                     started, duration,
                     emptyToNull(cap(o.optString("err", ""), 512)),
-                    o.optLong("cl", -1));
+                    o.optLong("cl", -1),
+                    emptyToNull(cap(o.optString("org", ""), 512)),
+                    emptyToNull(cap(o.optString("frame", ""), 4096)),
+                    o.optBoolean("top", true));
         } catch (Exception ignored) {
             // Malformed page payload: drop it, never crash the bridge.
         }
@@ -120,6 +123,41 @@ public final class MediaBridge {
         log.addPlaintext(text, via, decoded, pageUrl, System.currentTimeMillis());
     }
 
+    /** Origin-aware plaintext report (frame origin + top/iframe). */
+    @JavascriptInterface
+    public void reportPlainEx(String kind, String text, String pageUrl,
+                              String frameOrigin, boolean topFrame) {
+        InspectorLog log = inspectorLog;
+        if (log == null || kind == null || text == null
+                || text.length() > InspectorLog.MAX_BODY_CHARS + 1024
+                || (pageUrl != null && pageUrl.length() > 4096)
+                || (frameOrigin != null && frameOrigin.length() > 512)) {
+            return;
+        }
+        String via;
+        boolean decoded = false;
+        switch (kind) {
+            case "cryptojs":
+                via = "CryptoJS AES.decrypt (site JS)";
+                break;
+            case "subtle":
+                via = "WebCrypto subtle.decrypt (site JS)";
+                break;
+            case "atob":
+                via = "atob decode (site JS)";
+                decoded = true;
+                break;
+            case "jsonparse":
+                via = "JSON.parse (site JS)";
+                break;
+            default:
+                return;
+        }
+        log.addPlaintext(text, via, decoded, pageUrl,
+                System.currentTimeMillis(),
+                emptyToNull(frameOrigin), topFrame);
+    }
+
     /**
      * Observable crypto activity from page JS. Payload carries operation,
      * algorithm/config names, sizes and an optional plaintext preview —
@@ -138,7 +176,10 @@ public final class MediaBridge {
                     emptyToNull(cap(o.optString("detail", ""), 512)),
                     o.optLong("in", -1), o.optLong("out", -1),
                     emptyToNull(cap(o.optString("preview", ""), 2000)),
-                    System.currentTimeMillis());
+                    System.currentTimeMillis(),
+                    emptyToNull(cap(o.optString("org", ""), 512)),
+                    emptyToNull(cap(o.optString("frame", ""), 4096)),
+                    o.optBoolean("top", true));
         } catch (Exception ignored) {
         }
     }
@@ -282,11 +323,17 @@ public final class MediaBridge {
                 // around every hook, original behavior/return preserved.
                 // Only result plaintext is reported — never keys.
                 + "var netCnt=0,plainCnt=0,cryptoCnt=0,lastPlain='';"
+                // Origin-aware reporting: every inspector report carries
+                // this frame's origin/URL and top-vs-iframe, so the native
+                // side can validate claims and label cross-origin frames.
+                + "var frameTop=true;try{frameTop=(window.top===window);}catch(e){frameTop=false;}"
+                + "function frameOrg(){try{return location.origin||'';}catch(e){return '';}}"
                 + "function sendCrypto(label,op,detail,inLen,outLen,preview){try{"
                 + "if(cryptoCnt>=300||!B.reportCrypto){return;}cryptoCnt++;"
                 + "B.reportCrypto(JSON.stringify({label:label,op:op,"
                 + "detail:capS(detail||'',512),in:inLen,out:outLen,"
-                + "preview:capS(preview||'',2000)}));}catch(e){}}"
+                + "preview:capS(preview||'',2000),org:frameOrg(),"
+                + "frame:capS(location.href,4096),top:frameTop}));}catch(e){}}"
                 + "function capS(s,n){return s&&s.length>n?s.slice(0,n):(s||'');}"
                 + "function isTextCt(ct){ct=(ct||'').toLowerCase();"
                 + "return !ct||ct.indexOf('json')>=0||ct.indexOf('text/')===0"
@@ -307,13 +354,16 @@ public final class MediaBridge {
                 + "return capS(o.join('&'),65536);}"
                 + "return '[non-text body]';}catch(e){return '';}}"
                 + "function sendNet(o){if(netCnt>=300||!B.reportNet){return;}"
-                + "netCnt++;try{B.reportNet(JSON.stringify(o));}catch(e){}}"
+                + "netCnt++;try{o.org=frameOrg();o.frame=capS(location.href,4096);"
+                + "o.top=frameTop;B.reportNet(JSON.stringify(o));}catch(e){}}"
                 + "function sendPlain(kind,text){try{"
                 + "if(!text||text.length<2||plainCnt>=100||!B.reportPlain){return;}"
                 + "var t=capS(text,524288);"
                 + "var sig=kind+'|'+t.length+'|'+t.slice(0,80);"
                 + "if(sig===lastPlain){return;}"
-                + "lastPlain=sig;plainCnt++;B.reportPlain(kind,t,location.href);"
+                + "lastPlain=sig;plainCnt++;"
+                + "if(B.reportPlainEx){B.reportPlainEx(kind,t,location.href,frameOrg(),frameTop);}"
+                + "else{B.reportPlain(kind,t,location.href);}"
                 + "}catch(e){}}"
                 + "var of=window.fetch;"
                 + "if(of){window.fetch=function(i,o){"
@@ -422,22 +472,36 @@ public final class MediaBridge {
                 + "try{var txt=out&&out.toString(CryptoJS.enc.Utf8);"
                 + "var isText=txt&&/^[\\x09\\x0A\\x0D\\x20-\\x7E]/.test(txt.slice(0,50));"
                 + "sendCrypto(isText?'Decrypted':'Captured','CryptoJS AES.decrypt',"
-                + "cjCfg(arguments[2]),cjLen(arguments[0]),txt?txt.length:-1,"
+                + "'AES '+(cjCfg(arguments[2])||'mode CBC (CryptoJS default)'),"
+                + "cjLen(arguments[0]),txt?txt.length:-1,"
                 + "isText?capS(txt,2000):'');"
                 + "if(txt){sendPlain('cryptojs',txt);}}catch(e){}return out;};"
                 + "if(CryptoJS.AES.encrypt){var oe=CryptoJS.AES.encrypt;"
                 + "CryptoJS.AES.encrypt=function(){var out=oe.apply(this,arguments);"
-                + "try{sendCrypto('Captured','CryptoJS AES.encrypt',cjCfg(arguments[2]),"
+                + "try{sendCrypto('Captured','CryptoJS AES.encrypt',"
+                + "'AES '+(cjCfg(arguments[2])||'mode CBC (CryptoJS default)'),"
                 + "cjLen(arguments[0]),cjLen(out),'');}catch(e){}return out;};}"
                 + "CryptoJS.AES.__mtWrapped=1;clearInterval(cjTimer);}}catch(e){}"
                 + "if(cjTries>=600){clearInterval(cjTimer);}},100);}catch(e){}"
                 + "try{if(window.crypto&&crypto.subtle){var S=crypto.subtle;"
                 + "var algName=function(a){try{return typeof a==='string'?a:(a&&a.name)||'';}"
                 + "catch(e){return '';}};"
+                // Algorithm params analysis: mode is in the name
+                // (AES-CBC/GCM/CTR); only lengths are read, never iv/key bytes.
+                + "var algDetail=function(a){try{var d=algName(a);"
+                + "if(a&&typeof a==='object'){"
+                + "var bl=function(v){try{return v&&v.byteLength!=null?v.byteLength:(v&&v.length!=null?v.length:-1);}catch(e){return -1;}};"
+                + "if(a.iv!=null){d+=' iv '+bl(a.iv)+'B';}"
+                + "if(a.counter!=null){d+=' counter '+bl(a.counter)+'B';}"
+                + "if(a.tagLength!=null){d+=' tag '+a.tagLength+'bit';}"
+                + "if(a.length!=null){d+=' key '+a.length+'bit';}"
+                + "if(a.hash){d+=' hash '+algName(a.hash);}"
+                + "if(a.additionalData!=null){d+=' aad '+bl(a.additionalData)+'B';}}"
+                + "return d;}catch(e){return algName(a);}};"
                 + "var bufLen=function(b){try{return b&&b.byteLength!=null?b.byteLength:-1;}"
                 + "catch(e){return -1;}};"
                 + "if(S.decrypt){var osd=S.decrypt;"
-                + "S.decrypt=function(){var alg=algName(arguments[0]);"
+                + "S.decrypt=function(){var alg=algDetail(arguments[0]);"
                 + "var inLen=bufLen(arguments[2]);var p=osd.apply(this,arguments);"
                 + "try{p.then(function(buf){try{"
                 + "var bytes=new Uint8Array(buf);"
@@ -453,7 +517,7 @@ public final class MediaBridge {
                 + "'WebCrypto subtle.decrypt','algorithm '+alg+' (failed)',inLen,-1,'');}"
                 + "catch(e){}});}catch(e){}return p;};}"
                 + "if(S.encrypt){var ose=S.encrypt;"
-                + "S.encrypt=function(){var alg=algName(arguments[0]);"
+                + "S.encrypt=function(){var alg=algDetail(arguments[0]);"
                 + "var inLen=bufLen(arguments[2]);var p=ose.apply(this,arguments);"
                 + "try{p.then(function(buf){try{sendCrypto('Captured',"
                 + "'WebCrypto subtle.encrypt','algorithm '+alg,inLen,bufLen(buf),'');}"

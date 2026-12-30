@@ -297,6 +297,34 @@ final class PageActionsController {
         dialog.show();
     }
 
+    /**
+     * Fetches the current page HTML (capped at 200k chars) for the page
+     * source dialog and the DevTools Source tab. Callback on UI thread,
+     * null when unavailable.
+     */
+    void fetchPageSource(Tab tab,
+                         java.util.function.Consumer<String> callback) {
+        if (tab == null || tab.webView == null || tab.start) {
+            callback.accept(null);
+            return;
+        }
+        tab.webView.evaluateJavascript(
+                "(function(){var h=document.documentElement.outerHTML;"
+                        + "return h.length>200000?h.substring(0,200000)+'\\n<!-- truncated -->':h;})();",
+                result -> host.runOnUiThread(() -> {
+                    String decoded = null;
+                    if (result != null && !result.equals("null")) {
+                        try {
+                            decoded = new org.json.JSONTokener(result)
+                                    .nextValue().toString();
+                        } catch (Exception ignored) {
+                            decoded = result;
+                        }
+                    }
+                    callback.accept(decoded);
+                }));
+    }
+
     void showPageSourceDialog() {
         Tab tab = host.getActiveTab();
         if (tab == null || tab.webView == null || tab.start) {
@@ -316,18 +344,7 @@ final class PageActionsController {
         shareBtn.setEnabled(false);
         copyBtn.setAlpha(0.4f);
         shareBtn.setAlpha(0.4f);
-        tab.webView.evaluateJavascript(
-                "(function(){var h=document.documentElement.outerHTML;"
-                        + "return h.length>200000?h.substring(0,200000)+'\\n<!-- truncated -->':h;})();",
-                result -> host.runOnUiThread(() -> {
-                    String decoded = null;
-                    if (result != null && !result.equals("null")) {
-                        try {
-                            decoded = new org.json.JSONTokener(result).nextValue().toString();
-                        } catch (Exception ignored) {
-                            decoded = result;
-                        }
-                    }
+        fetchPageSource(tab, decoded -> {
                     progressBar.setVisibility(View.GONE);
                     scrollView.setVisibility(View.VISIBLE);
                     if (decoded != null && !decoded.isEmpty()) {
@@ -339,7 +356,7 @@ final class PageActionsController {
                     } else {
                         sourceView.setText(R.string.page_source_unavailable);
                     }
-                }));
+        });
         copyBtn.setOnClickListener(v -> host.copyToClipboard(sourceView.getText().toString()));
         shareBtn.setOnClickListener(v -> {
             Intent shareIntent = new Intent(Intent.ACTION_SEND);

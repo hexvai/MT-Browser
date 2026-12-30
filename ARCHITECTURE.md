@@ -98,3 +98,42 @@ per-tab sniffer, and exposes facade delegates. Extracted:
 sections, `TabManager` overview UI, `FilterEngine`, `MediaSniffer`, and
 `BrowserSettings` remain large. They are cohesive and behavior-sensitive;
 split them one seam at a time with the same facade-delegate pattern.
+
+## Developer Tools (Phase 1, v1.0.4)
+
+One DevTools shell (`NetworkInspectorController`, menu "Developer tools",
+lime-green accent `UiTokens.devToolsAccent`) with tabs
+**Network | Response | Decryption | JSON | Source | Media | History**.
+Page Source and Capture media menu entries open the shell at the Source /
+Media tab; the floating sniffer button still opens the media sheet
+directly. Source reuses `PageActionsController.fetchPageSource`; Media
+embeds `MediaSheetController.buildMediaView` (same grouping, ClearKey
+cards, play/download/copy). No duplicate tools.
+
+### Capture sources (labelled on every entry, filterable)
+
+- **JS-observed** — fetch/XHR hooks in `MediaBridge.script()`: full
+  method/headers/payload/status/body/duration. This is the only source
+  with response bodies.
+- **Native** — `shouldInterceptRequest` document/API requests. WebView
+  does **not** expose status or response body here; entries say so.
+- **Decrypted / Decoded** — plaintext the site's own JS produced
+  (`JSON.parse`, CryptoJS `AES.decrypt`, WebCrypto `subtle.decrypt`,
+  `atob`). Keys/IVs are never read, guessed, logged or exported.
+- **Inferred** — heuristic classification (encrypted-looking envelope,
+  Base64 score, high-entropy blob). Never claimed as certain AES.
+
+### Origin-aware bridge
+
+Every inspector JS report carries the reporting frame's `location.origin`,
+frame URL and top-vs-iframe flag. Native validation
+(`InspectorTools.originAccepted`): origin must be http(s) and its host
+must match the frame URL host; a top-frame claim must match the tab page
+host or the report is dropped as spoofed. Cross-origin iframe reports are
+kept and labelled with their frame origin — the hook runs inside that
+frame and only ever sees that frame's own activity; no cross-origin DOM
+is read. Payloads are size-capped in JS and again natively; malformed
+payloads are dropped, never crash the bridge. Crypto analysis reads only
+algorithm/mode names and parameter *lengths* (iv/counter/tag/key bits),
+never key or IV bytes. Sensitive headers/tokens are masked in lists and
+always in HAR; reveal is per-detail-view only.

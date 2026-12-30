@@ -66,6 +66,12 @@ final class InspectorLog {
         final String error;
         /** Declared Content-Length, -1 when absent. */
         final long contentLength;
+        /** Origin of the frame that reported this (JS entries), or null. */
+        volatile String frameOrigin;
+        /** URL of the reporting frame, or null for native entries. */
+        volatile String frameUrl;
+        /** True when reported from the top frame, false for an iframe. */
+        volatile boolean topFrame = true;
 
         Entry(long seq, long timeMillis, String url, String method, int status,
               Source source, String requestHeaders, String responseHeaders,
@@ -100,6 +106,41 @@ final class InspectorLog {
             this.durationMs = durationMs;
             this.error = error;
             this.contentLength = contentLength;
+        }
+
+        /**
+         * Capture-source label distinguishing how this entry was observed:
+         * JS-observed (fetch/XHR hook), Native (shouldInterceptRequest),
+         * Decrypted/Decoded (page JS plaintext), Inferred (heuristic).
+         */
+        String captureLabel() {
+            switch (source) {
+                case FETCH:
+                    return "JS-observed · fetch";
+                case XHR:
+                    return "JS-observed · XHR";
+                case INTERCEPT:
+                    return "Native · WebView intercept";
+                case DECRYPTED:
+                    return "Decrypted · page JS";
+                case DECODED:
+                    return "Decoded · page JS";
+                default:
+                    return "Captured";
+            }
+        }
+
+        /** Frame description, e.g. "top frame" / "iframe · https://x". */
+        String frameLabel() {
+            if (source == Source.INTERCEPT) {
+                return "native (no frame)";
+            }
+            if (topFrame) {
+                return "top frame"
+                        + (frameOrigin != null ? " · " + frameOrigin : "");
+            }
+            return "iframe"
+                    + (frameOrigin != null ? " · " + frameOrigin : "");
         }
 
         boolean isApi() {
@@ -170,6 +211,8 @@ final class InspectorLog {
         final String preview;
         /** Correlated network entry seq, -1 when none. */
         volatile long entrySeq = -1;
+        volatile String frameOrigin;
+        volatile boolean topFrame = true;
 
         CryptoEvent(long seq, long timeMillis, String label, String operation,
                     String detail, long inputLength, long outputLength,
@@ -283,6 +326,53 @@ final class InspectorLog {
         }
     }
 
+    /**
+     * Origin-aware variant: the JS hook reports its frame origin/URL and
+     * whether it is the top frame. Reports whose claimed origin does not
+     * match the frame URL host, or that claim top-frame while the frame
+     * host differs from the tab page host, are dropped as spoofed.
+     * Cross-origin iframe reports are kept and labelled with their origin.
+     */
+    Entry addApi(String url, String method, int status, Source source,
+                 String requestHeaders, String responseHeaders,
+                 String requestBody, String responseBody, String contentType,
+                 long responseSize, boolean truncated, long timeMillis,
+                 long durationMs, String error, long contentLength,
+                 String frameOrigin, String frameUrl, boolean topFrame) {
+        synchronized (entries) {
+            if (!originAccepted(frameOrigin, frameUrl, topFrame)) {
+                return null;
+            }
+        }
+        Entry entry = addApi(url, method, status, source, requestHeaders,
+                responseHeaders, requestBody, responseBody, contentType,
+                responseSize, truncated, timeMillis, durationMs, error,
+                contentLength);
+        if (entry != null) {
+            entry.frameOrigin = capOrigin(frameOrigin);
+            entry.frameUrl = frameUrl != null && frameUrl.length() <= 4096
+                    ? frameUrl : null;
+            entry.topFrame = topFrame;
+        }
+        return entry;
+    }
+
+    /** Validates a JS frame claim against the tab's current page. */
+    boolean originAccepted(String frameOrigin, String frameUrl,
+                           boolean topFrame) {
+        return InspectorTools.originAccepted(frameOrigin, frameUrl, topFrame,
+                currentPageUrl);
+    }
+
+    private static String capOrigin(String origin) {
+        if (origin == null || origin.isEmpty() || origin.length() > 512
+                || !(origin.startsWith("http://")
+                || origin.startsWith("https://"))) {
+            return null;
+        }
+        return origin;
+    }
+
     /** Records observable crypto activity (never key material). */
     CryptoEvent addCrypto(String label, String operation, String detail,
                           long inputLength, long outputLength, String preview,
@@ -312,6 +402,24 @@ final class InspectorLog {
             }
             return event;
         }
+    }
+
+    CryptoEvent addCrypto(String label, String operation, String detail,
+                          long inputLength, long outputLength, String preview,
+                          long timeMillis, String frameOrigin,
+                          String frameUrl, boolean topFrame) {
+        synchronized (entries) {
+            if (!originAccepted(frameOrigin, frameUrl, topFrame)) {
+                return null;
+            }
+        }
+        CryptoEvent event = addCrypto(label, operation, detail, inputLength,
+                outputLength, preview, timeMillis);
+        if (event != null) {
+            event.frameOrigin = capOrigin(frameOrigin);
+            event.topFrame = topFrame;
+        }
+        return event;
     }
 
     List<CryptoEvent> cryptoSnapshot() {
@@ -475,6 +583,24 @@ final class InspectorLog {
             pushLocked(entry);
             return entry;
         }
+    }
+
+    Entry addPlaintext(String text, String via, boolean decoded,
+                       String pageUrl, long timeMillis, String frameOrigin,
+                       boolean topFrame) {
+        synchronized (entries) {
+            if (!originAccepted(frameOrigin, pageUrl, topFrame)) {
+                return null;
+            }
+        }
+        Entry entry = addPlaintext(text, via, decoded, pageUrl, timeMillis);
+        if (entry != null && entry.frameOrigin == null) {
+            entry.frameOrigin = capOrigin(frameOrigin);
+            entry.frameUrl = pageUrl != null && pageUrl.length() <= 4096
+                    ? pageUrl : null;
+            entry.topFrame = topFrame;
+        }
+        return entry;
     }
 
     private boolean repeatsCapturedBodyLocked(String text, long timeMillis) {

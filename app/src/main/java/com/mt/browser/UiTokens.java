@@ -50,6 +50,11 @@ final class UiTokens {
         return night ? 0xFF8AB4F8 : 0xFF1A56DB;
     }
 
+    /** Developer Tools accent: lime green (darker in light for contrast). */
+    static int devToolsAccent(boolean night) {
+        return night ? 0xFFA3E635 : 0xFF4D7C0F;
+    }
+
     static int dividerColor(boolean night) {
         return night ? 0xFF2A2D31 : 0xFFE3E5E8;
     }
@@ -107,14 +112,18 @@ final class UiTokens {
     }
 
     static void styleChip(TextView chip, boolean selected, boolean night) {
+        styleChipAccent(chip, selected, night, accentColor(night));
+    }
+
+    static void styleChipAccent(TextView chip, boolean selected,
+                                boolean night, int accent) {
         android.graphics.drawable.GradientDrawable bg =
                 new android.graphics.drawable.GradientDrawable();
         bg.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
         bg.setCornerRadius(dp(chip.getContext(), 19));
-        int accent = accentColor(night);
         if (selected) {
             bg.setColor(accent);
-            chip.setTextColor(night ? 0xFF0B1B33 : 0xFFFFFFFF);
+            chip.setTextColor(night ? 0xFF14240A : 0xFFFFFFFF);
         } else {
             bg.setColor((accent & 0x00FFFFFF) | 0x1F000000);
             chip.setTextColor(accent);
