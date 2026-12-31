@@ -498,9 +498,12 @@ public class MainActivity extends AppCompatActivity {
             sniffer.setEnabled(false);
         }
         Object bridge = tab.webView.getTag();
-        if (bridge instanceof MediaBridge
-                && StealthMode.shouldExposeBridge(StealthMode.isEnabled())) {
-            ((MediaBridge) bridge).setSniffer(sniffer);
+        if (bridge instanceof MediaBridge) {
+            // DevTools targets always bind; media target only outside
+            // Stealth Mode (media reports are also native-guarded).
+            if (!StealthMode.isEnabled()) {
+                ((MediaBridge) bridge).setSniffer(sniffer);
+            }
             ((MediaBridge) bridge).setResourceLog(tab.resources);
             ((MediaBridge) bridge).setInspectorLog(tab.inspector);
         }

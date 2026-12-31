@@ -8,35 +8,40 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 /**
- * Stealth Mode: a single global, persistent switch that completely disables
- * the MediaSniff engine and the Developer Tools inspection hooks.
+ * Stealth Mode: a single global, persistent switch that disables ONLY the
+ * MediaSniff engine. Developer Tools (network/decryption/JSON/source
+ * inspection, Page resources) stay fully on.
  *
  * <p>When ON:
  * <ul>
- *   <li>no media/inspector JavaScript is injected (document-start or
- *       evaluateJavascript),</li>
- *   <li>the {@code MTMedia} JavaScript interface is not exposed to pages
- *       (and is removed from existing WebViews),</li>
- *   <li>no media URL monitoring or inspector recording happens in
- *       {@code shouldInterceptRequest} (AdBlock interception is normal
- *       browsing and stays on),</li>
- *   <li>sniffer probes are cancelled and captured media/inspector data is
- *       cleared,</li>
- *   <li>WebView remote debugging is off.</li>
+ *   <li>the injected hook is the inspector-only variant: fetch/XHR/
+ *       JSON.parse/atob/CryptoJS/WebCrypto capture keeps working, but there
+ *       is no media scan, no media observers, no MPD polling and no
+ *       EME/SourceBuffer media hooks,</li>
+ *   <li>the {@code MTMedia} JavaScript interface stays exposed for
+ *       DevTools; its media report methods no-op (native guard),</li>
+ *   <li>{@code shouldInterceptRequest} skips media URL monitoring but keeps
+ *       inspector/resource recording and AdBlock interception,</li>
+ *   <li>sniffer probes are cancelled, captured media/ClearKeys are cleared,
+ *       the floating sniffer button is hidden and the media list / Capture
+ *       media entry points show a disabled-by-stealth message,</li>
+ *   <li>WebView remote debugging is off (it is never enabled in this app).</li>
  * </ul>
  *
- * <p>Already-loaded pages cannot be un-injected without a reload, so turning
- * stealth on runs a kill-switch script that restores the original
- * fetch/XHR/JSON.parse/atob/CryptoJS/WebCrypto/EME/history functions where
- * our wrapper is still the installed one and makes every remaining hook a
- * no-op. The fully clean state (no injected script at all) applies from the
- * next navigation; no reload is forced.
+ * <p>Toggling on a loaded page runs a media kill-switch script that stops
+ * the media observers/timers and restores the EME/SourceBuffer/history
+ * originals where our wrapper is still installed; the inspector wrappers
+ * are left untouched, so DevTools capture has no gap and nothing is
+ * double-wrapped. Toggling off re-installs the media parts into the loaded
+ * page. No reload is forced either way.
  *
- * <p>This is not invisibility: websites can still fingerprint the browser
- * through the user agent, WebView feature surface, timing and other signals
- * that have nothing to do with MediaSniff. User-installed userscripts and
- * AdBlock cosmetic/scriptlet injection are separate, user-controlled
- * features and keep working.
+ * <p>Honest limit: because DevTools stay on, the inspector hook script and
+ * the {@code MTMedia} interface are still present in pages, so a website
+ * can detect those; stealth only removes the media-sniffing surface. Sites
+ * can also fingerprint the browser through the user agent, WebView feature
+ * surface, timing and other signals. User-installed userscripts and AdBlock
+ * cosmetic/scriptlet injection are separate, user-controlled features and
+ * keep working.
  *
  * <p>The flag is global (not per browser profile) so it cannot silently
  * change when switching profiles, and it is cached in a volatile field so
@@ -103,19 +108,29 @@ final class StealthMode {
     // Gating decisions (pure, unit-tested)
     // ------------------------------------------------------------------
 
-    /** Media/inspector JS injection (document-start and fallback). */
-    static boolean shouldInjectHooks(boolean stealth) {
+    /** Media parts of the hook script (scan/observers/EME/SourceBuffer). */
+    static boolean shouldInjectMediaHooks(boolean stealth) {
         return !stealth;
     }
 
-    /** Exposing the MTMedia JavaScript interface to pages. */
+    /** Inspector parts of the hook script: DevTools stay on in stealth. */
+    static boolean shouldInjectInspectorHooks(boolean stealth) {
+        return true;
+    }
+
+    /** Exposing the MTMedia interface: needed by DevTools, always on. */
     static boolean shouldExposeBridge(boolean stealth) {
+        return true;
+    }
+
+    /** Sniffer URL monitoring in shouldInterceptRequest. */
+    static boolean shouldRecordMediaRequests(boolean stealth) {
         return !stealth;
     }
 
-    /** Sniffer URL monitoring + inspector/resource recording in intercept. */
-    static boolean shouldRecordRequests(boolean stealth) {
-        return !stealth;
+    /** Inspector/resource recording in shouldInterceptRequest: always on. */
+    static boolean shouldRecordInspectorRequests(boolean stealth) {
+        return true;
     }
 
     /** Floating sniffer button. */
@@ -123,23 +138,41 @@ final class StealthMode {
         return !stealth;
     }
 
-    /** Developer Tools / Page resources / media list entry points. */
+    /** Developer Tools / Page resources entry points: always allowed. */
     static boolean devToolsAllowed(boolean stealth) {
+        return true;
+    }
+
+    /** Media list / Capture media entry points. */
+    static boolean mediaCaptureAllowed(boolean stealth) {
         return !stealth;
     }
 
     /**
-     * Kill-switch for a page that already received the hook script: restores
-     * originals (registered by the script itself) and deletes our markers.
-     * A no-op on pages that never got the script.
+     * Media kill-switch for a page that already received the full hook
+     * script: stops media observers/timers, restores EME/SourceBuffer/
+     * history originals and deletes the media markers. Inspector wrappers
+     * stay installed. A no-op on pages without the script.
      */
     @NonNull
-    static String killSwitchScript() {
-        return "(function(){try{if(window.__mtmKill){window.__mtmKill();}}"
-                + "catch(e){}})();";
+    static String mediaKillSwitchScript() {
+        return "(function(){try{if(window.__mtmKillMedia)"
+                + "{window.__mtmKillMedia();}}catch(e){}})();";
     }
 
-    /** True for pages where re-injecting hooks after stealth-off is safe. */
+    /**
+     * Re-installs the media parts into a loaded page after stealth is
+     * turned off. A no-op when media is already on or the page never got
+     * the hook script (the caller then injects the full script, which
+     * itself no-ops if the hook is already present).
+     */
+    @NonNull
+    static String mediaOnScript() {
+        return "(function(){try{if(window.__mtmMediaOn)"
+                + "{window.__mtmMediaOn();}}catch(e){}})();";
+    }
+
+    /** True for pages where toggling media hooks in-place is safe. */
     static boolean isInjectablePage(@Nullable String url) {
         return url != null
                 && (url.startsWith("http://") || url.startsWith("https://"));

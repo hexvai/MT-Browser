@@ -804,7 +804,7 @@ final class BrowserController {
     void attachMediaDownloads() { mediaSheet.attachMediaDownloads(); }
     void detachMediaDownloads() { mediaSheet.detachMediaDownloads(); }
     void showMediaListDialog() {
-        if (!StealthMode.devToolsAllowed(StealthMode.isEnabled())) {
+        if (!StealthMode.mediaCaptureAllowed(StealthMode.isEnabled())) {
             android.widget.Toast.makeText(host, R.string.stealth_capture_disabled,
                     android.widget.Toast.LENGTH_SHORT).show();
             return;
@@ -813,30 +813,15 @@ final class BrowserController {
     }
     final PageResourcesController pageResources;
     void showPageResources() {
-        if (!StealthMode.devToolsAllowed(StealthMode.isEnabled())) {
-            stealthToast();
-            return;
-        }
+        // Page resources is Developer Tools: stays on in Stealth Mode.
         pageResources.show();
     }
     final NetworkInspectorController networkInspector;
     void showNetworkInspector() {
-        if (!StealthMode.devToolsAllowed(StealthMode.isEnabled())) {
-            stealthToast();
-            return;
-        }
         networkInspector.show();
     }
     void showDevTools(NetworkInspectorController.Section section) {
-        if (!StealthMode.devToolsAllowed(StealthMode.isEnabled())) {
-            stealthToast();
-            return;
-        }
         networkInspector.show(section);
-    }
-    private void stealthToast() {
-        android.widget.Toast.makeText(host, R.string.stealth_devtools_disabled,
-                android.widget.Toast.LENGTH_SHORT).show();
     }
     void enqueueDownload(String url, String userAgent,
                          String contentDisposition, String mimeType) {

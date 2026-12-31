@@ -1254,9 +1254,13 @@ final class NetworkInspectorController {
         }
         LinearLayout root = column();
         root.addView(UiTokens.emptyState(host,
-                host.getString(R.string.media_none)
-                        + "\nPlay a video on the page; captured HLS/DASH/MP4 "
-                        + "and ClearKeys appear here.", night()));
+                StealthMode.isEnabled()
+                        ? host.getString(R.string.stealth_capture_disabled)
+                                + "\nDeveloper Tools inspection stays on; only "
+                                + "media capture is off."
+                        : host.getString(R.string.media_none)
+                                + "\nPlay a video on the page; captured HLS/DASH/MP4 "
+                                + "and ClearKeys appear here.", night()));
         return root;
     }
 

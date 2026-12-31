@@ -680,17 +680,6 @@ final class InspectorLog {
         }
     }
 
-    /** Stealth Mode: drop current capture and archived sessions alike. */
-    void clearAll() {
-        synchronized (entries) {
-            entries.clear();
-            cryptoEvents.clear();
-            pastSessions.clear();
-            totalChars = 0;
-            currentPageUrl = "";
-        }
-    }
-
     List<Entry> snapshot() {
         synchronized (entries) {
             return new ArrayList<>(entries);

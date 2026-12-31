@@ -52,13 +52,12 @@ public final class MediaBridge {
     }
 
     /**
-     * Stealth Mode: drop every capture target so a bridge reference a loaded
-     * page captured before removeJavascriptInterface() becomes a no-op.
+     * Stealth Mode: drop only the media capture target. The bridge stays
+     * exposed and the inspector/resource targets stay bound so Developer
+     * Tools keep working; media report methods also check the stealth flag.
      */
-    public void detach() {
+    public void detachMedia() {
         sniffer = null;
-        resourceLog = null;
-        inspectorLog = null;
     }
 
     private static boolean stealth() {
@@ -72,9 +71,6 @@ public final class MediaBridge {
      */
     @JavascriptInterface
     public void reportNet(String payload) {
-        if (stealth()) {
-            return;
-        }
         InspectorLog log = inspectorLog;
         if (log == null || payload == null || payload.length() > 900_000) {
             return;
@@ -112,9 +108,6 @@ public final class MediaBridge {
      */
     @JavascriptInterface
     public void reportPlain(String kind, String text, String pageUrl) {
-        if (stealth()) {
-            return;
-        }
         InspectorLog log = inspectorLog;
         if (log == null || kind == null || text == null
                 || text.length() > InspectorLog.MAX_BODY_CHARS + 1024
@@ -147,9 +140,6 @@ public final class MediaBridge {
     @JavascriptInterface
     public void reportPlainEx(String kind, String text, String pageUrl,
                               String frameOrigin, boolean topFrame) {
-        if (stealth()) {
-            return;
-        }
         InspectorLog log = inspectorLog;
         if (log == null || kind == null || text == null
                 || text.length() > InspectorLog.MAX_BODY_CHARS + 1024
@@ -188,9 +178,6 @@ public final class MediaBridge {
      */
     @JavascriptInterface
     public void reportCrypto(String payload) {
-        if (stealth()) {
-            return;
-        }
         InspectorLog log = inspectorLog;
         if (log == null || payload == null || payload.length() > 8192) {
             return;
@@ -226,9 +213,6 @@ public final class MediaBridge {
     /** fetch/XHR seen by the page hook; deduped against intercept entries. */
     @JavascriptInterface
     public void reportAjax(String url) {
-        if (stealth()) {
-            return;
-        }
         if (url == null || url.length() > 4096
                 || !(url.startsWith("http://") || url.startsWith("https://"))) {
             return;
@@ -328,18 +312,29 @@ public final class MediaBridge {
      * on SPA navigation or video play so late videos are caught without reload.
      * Each restart re-arms the same bounded window; nothing runs permanently.
      */
+    /**
+     * @param mediaEnabled false in Stealth Mode: injects the inspector-only
+     *                     variant (DevTools capture on, no media scan,
+     *                     observers, MPD polling or EME/SourceBuffer hooks).
+     *                     The media parts can be installed later into the
+     *                     same page via {@code window.__mtmMediaOn}.
+     */
     @NonNull
-    public static String script() {
+    public static String script(boolean mediaEnabled) {
         return
                 "(function(){"
                 + "if(window.__mtm){return;}"
                 + "window.__mtm=1;"
-                // Stealth Mode kill-switch state: dead makes every hook a
-                // no-op; restoreFns holds original-function restorers that
-                // __mtmKill runs (only while our wrapper is still installed,
-                // so a page that wrapped us further is never broken).
-                + "var dead=false,restoreFns=[];"
+                // Stealth Mode state: dead makes every hook a no-op (full
+                // teardown); mediaDead gates only the media parts.
+                // restoreFns/mediaRestoreFns hold original-function
+                // restorers, run only while our wrapper is still installed,
+                // so a page that wrapped us further is never broken and
+                // nothing double-wraps across toggles.
+                + "var MEDIA=" + (mediaEnabled ? "1" : "0") + ";"
+                + "var dead=false,mediaDead=!MEDIA,restoreFns=[],mediaRestoreFns=[];"
                 + "function onRestore(f){restoreFns.push(f);}"
+                + "function onMediaRestore(f){mediaRestoreFns.push(f);}"
                 + "var B=window.MTMedia;"
                 + "if(!B||!B.report){return;}"
                 + "var seen={},cnt=0,MAX=120;"
@@ -355,7 +350,7 @@ public final class MediaBridge {
                 + "if(/\\.(mp4|m4v)$/.test(p)){return 'mp4';}"
                 + "return '';}"
                 + "function send(u,k){"
-                + "if(dead||!u||u.length>4096||cnt>=MAX||seen[u]){return;}"
+                + "if(dead||mediaDead||!u||u.length>4096||cnt>=MAX||seen[u]){return;}"
                 + "seen[u]=1;cnt++;"
                 + "try{B.report(u,k||'',location.href);}catch(e){}}"
                 + "function inspect(u,ct){"
@@ -612,12 +607,26 @@ public final class MediaBridge {
                 + "onRestore(function(){if(S.deriveKey===mtSubDer){S.deriveKey=odk;}});}"
                 + "}}catch(e){}"
                 + "function media(el){"
-                + "if(dead||!el||el.tagName!=='VIDEO'){return;}"
+                + "if(dead||mediaDead||!el||el.tagName!=='VIDEO'){return;}"
                 + "var s=el.currentSrc||el.src;"
                 + "if(!s||s.indexOf('blob:')===0||s.indexOf('data:')===0){return;}"
                 + "var a=abs(s);if(a&&a.indexOf('http')===0){send(a,kindOf(a,'')||'mp4');}}"
+                // Media listeners register once ever; they cannot be
+                // removed, so they no-op via mediaDead while stealth is on.
+                + "var mediaListeners=0;"
+                + "function installMediaListeners(){if(mediaListeners){return;}mediaListeners=1;"
                 + "['loadstart','loadedmetadata','playing'].forEach(function(n){"
                 + "document.addEventListener(n,function(e){media(e.target);},true);});"
+                + "document.addEventListener('DOMContentLoaded',queueScan);"
+                + "window.addEventListener('load',function(){queueScan();later(1500);later(4000);});"
+                + "window.addEventListener('popstate',restartObservers);"
+                + "window.addEventListener('hashchange',restartObservers);"
+                + "document.addEventListener('play',function(e){if(dead||mediaDead){return;}"
+                + "media(e.target);"
+                + "try{var v=e.target;var s=v&&(v.currentSrc||v.src);"
+                + "if(s&&s.indexOf('http')===0&&B.reportPlaying){B.reportPlaying(s);}}catch(err){}"
+                + "restartObservers();},true);"
+                + "}"
                 + "function norm(t){return t.replace(/\\\\\\//g,'/').replace(/\\\\u0026/g,'&').replace(/&amp;/g,'&');}"
 
                 // ---- URL scan: only <script> text/src and <video>/<source> ----
@@ -628,7 +637,7 @@ public final class MediaBridge {
                 + "function sigOf(el){var t=el.textContent||'';"
                 + "return (el.src||'')+'|'+t.length+'|'+t.slice(0,64)+'|'+t.slice(-64);}"
                 + "function scan(){"
-                + "if(dead||cnt>=MAX){return;}"
+                + "if(dead||mediaDead||cnt>=MAX){return;}"
                 + "try{"
                 + "var ss=document.getElementsByTagName('script');"
                 + "for(var i=0;i<ss.length&&cnt<MAX;i++){"
@@ -656,21 +665,18 @@ public final class MediaBridge {
                 // Idle-time scheduling: scanning never competes with page work.
                 + "var scanQueued=0;"
                 + "function queueScan(){"
-                + "if(dead||scanQueued||cnt>=MAX){return;}"
+                + "if(dead||mediaDead||scanQueued||cnt>=MAX){return;}"
                 + "scanQueued=1;"
                 + "var run=function(){scanQueued=0;scan();};"
                 + "if(window.requestIdleCallback){"
                 + "try{requestIdleCallback(run,{timeout:2000});return;}catch(e){}}"
                 + "setTimeout(run,50);}"
-                + "window.__mtmScan=queueScan;"
                 + "function later(ms){setTimeout(queueScan,ms);}"
-                + "document.addEventListener('DOMContentLoaded',queueScan);"
-                + "window.addEventListener('load',function(){queueScan();later(1500);later(4000);});"
 
                 // ---- MPD capture: PerformanceObserver (non-invasive), bounded polling ----
                 + "var seenMpd={},mpdCnt=0;"
                 + "function sendMpd(u){"
-                + "if(dead||!u||u.length>4096||mpdCnt>=60||seenMpd[u]){return;}"
+                + "if(dead||mediaDead||!u||u.length>4096||mpdCnt>=60||seenMpd[u]){return;}"
                 + "seenMpd[u]=1;mpdCnt++;"
                 + "try{B.reportMpd(u);}catch(e){}}"
                 + "function scanMpdPerf(){"
@@ -680,7 +686,7 @@ public final class MediaBridge {
                 + "if(n&&/\\.mpd(\\?|$)/i.test(n)){sendMpd(n);}}}catch(e){}}"
                 + "var mpdRuns=0,mpdTimer=0;"
                 + "function pollMpd(){"
-                + "mpdTimer=0;if(dead){return;}"
+                + "mpdTimer=0;if(dead||mediaDead){return;}"
                 + "if(mpdRuns>=12){return;}"
                 + "mpdRuns++;scanMpdPerf();"
                 + "mpdTimer=setTimeout(pollMpd,2500);}"
@@ -696,7 +702,7 @@ public final class MediaBridge {
                 + "if(po){try{po.disconnect();}catch(e){}po=null;}"
                 + "if(windowTimer){clearTimeout(windowTimer);windowTimer=0;}}"
                 + "function startObservers(){"
-                + "if(dead||mo||po){return;}"
+                + "if(dead||mediaDead||mo||po){return;}"
                 + "scans=0;"
                 + "try{"
                 + "mo=new MutationObserver(function(){"
@@ -719,34 +725,11 @@ public final class MediaBridge {
                 + "windowTimer=setTimeout(stopObservers,60000);"
                 + "startMpdPoll();"
                 + "}"
-                + "function restartObservers(){if(dead){return;}"
+                + "function restartObservers(){if(dead||mediaDead){return;}"
                 + "var now=Date.now();"
                 + "if(now-lastRestart<1000){queueScan();return;}"
                 + "lastRestart=now;"
                 + "stopObservers();startObservers();queueScan();later(1500);}"
-                + "window.__mtmRestart=restartObservers;"
-                + "try{setTimeout(scanMpdPerf,500);}catch(e){}"
-                + "startObservers();"
-                // SPA navigation hooks: pushState/replaceState are invisible to
-                // the DOM observer budget once the first window expires.
-                + "try{"
-                + "['pushState','replaceState'].forEach(function(name){"
-                + "var orig=history[name];"
-                + "if(typeof orig!=='function'||orig.__mtm){return;}"
-                + "var wrapped=function(){var r=orig.apply(this,arguments);"
-                + "restartObservers();return r;};"
-                + "wrapped.__mtm=1;history[name]=wrapped;"
-                + "(function(nm,origFn,wrapFn){onRestore(function(){"
-                + "if(history[nm]===wrapFn){history[nm]=origFn;}});})(name,orig,wrapped);});"
-                + "window.addEventListener('popstate',restartObservers);"
-                + "window.addEventListener('hashchange',restartObservers);"
-                + "}catch(e){}"
-                // A video starting to play is the strongest late-video signal.
-                + "document.addEventListener('play',function(e){if(dead){return;}"
-                + "media(e.target);"
-                + "try{var v=e.target;var s=v&&(v.currentSrc||v.src);"
-                + "if(s&&s.indexOf('http')===0&&B.reportPlaying){B.reportPlaying(s);}}catch(err){}"
-                + "restartObservers();},true);"
 
                 // ---- KID / KEY capture (stealth, same as extension) ----
                 + "var HX=function(b){var s='';for(var i=0;i<b.length;i++){var h=b[i].toString(16);"
@@ -776,9 +759,9 @@ public final class MediaBridge {
                 + "var b64u=function(s){try{var b=atob(s.replace(/-/g,'+').replace(/_/g,'/'));"
                 + "var h='';for(var i=0;i<b.length;i++){var x=b.charCodeAt(i).toString(16);"
                 + "if(x.length<2)x='0'+x;h+=x;}return h;}catch(e){return '';}};"
-                + "var sendKid=function(kids){if(dead||!kids||!kids.length){return;}"
+                + "var sendKid=function(kids){if(dead||mediaDead||!kids||!kids.length){return;}"
                 + "for(var i=0;i<kids.length;i++){try{B.reportKid(kids[i]);}catch(e){}}};"
-                + "var sendCaptured=function(kid,key){if(dead){return;}try{B.reportCaptured(kid,key);}catch(e){}};"
+                + "var sendCaptured=function(kid,key){if(dead||mediaDead){return;}try{B.reportCaptured(kid,key);}catch(e){}};"
                 + "var wrap=function(orig,name,arity,after){"
                 + "var f=function(){var ret;try{ret=orig.apply(this,arguments);}catch(e){throw e;}"
                 + "try{after(this,arguments,ret);}catch(e){}return ret;};"
@@ -788,22 +771,44 @@ public final class MediaBridge {
                 + "try{Object.defineProperty(f,'toString',{value:function(){return ts;},configurable:true});}catch(e){}"
                 + "try{delete f.prototype;}catch(e){}"
                 + "return f;};"
+                // ---- Media install / Stealth toggle ----
+                // installMedia (re)installs only the media parts; the
+                // inspector wrappers above are never touched by a toggle,
+                // so DevTools capture has no gap and nothing double-wraps.
+                + "var histWrapped={},mtGenReq=null,mtMksUpdate=null,mtAppend=null;"
+                + "function installMedia(){"
+                + "window.__mtmScan=queueScan;window.__mtmRestart=restartObservers;"
+                + "installMediaListeners();"
+                + "try{setTimeout(scanMpdPerf,500);}catch(e){}"
+                + "startObservers();"
+                // SPA navigation hooks: pushState/replaceState are invisible to
+                // the DOM observer budget once the first window expires.
+                + "try{"
+                + "['pushState','replaceState'].forEach(function(name){"
+                + "var orig=history[name];"
+                + "if(typeof orig!=='function'||orig.__mtm||histWrapped[name]===orig){return;}"
+                + "var wrapped=function(){var r=orig.apply(this,arguments);"
+                + "restartObservers();return r;};"
+                + "wrapped.__mtm=1;histWrapped[name]=wrapped;history[name]=wrapped;"
+                + "(function(nm,origFn,wrapFn){onMediaRestore(function(){"
+                + "if(history[nm]===wrapFn){history[nm]=origFn;}});})(name,orig,wrapped);});"
+                + "}catch(e){}"
                 // generateRequest -> KIDs
                 + "try{"
                 + "var gp=MediaKeySession.prototype.generateRequest;"
-                + "var mtGenReq=wrap(gp,'generateRequest',2,"
+                + "if(gp===mtGenReq){}else{mtGenReq=wrap(gp,'generateRequest',2,"
                 + "function(self,args,ret){"
                 + "try{var d=args[1];var k=PSSH(d);if(!k.length)k=TENC(d);"
                 + "if(k.length){sendKid(k);}}catch(e){}"
                 + "try{ret&&ret.catch&&ret.catch(function(){});}catch(e){}"
-                + "});MediaKeySession.prototype.generateRequest=mtGenReq;"
-                + "onRestore(function(){try{if(MediaKeySession.prototype.generateRequest===mtGenReq)"
+                + "});MediaKeySession.prototype.generateRequest=mtGenReq;}"
+                + "onMediaRestore(function(){try{if(MediaKeySession.prototype.generateRequest===mtGenReq)"
                 + "{MediaKeySession.prototype.generateRequest=gp;}}catch(e){}});"
                 + "}catch(e){}"
                 // update -> ClearKey JWK OR raw 16-byte key
                 + "try{"
                 + "var up=MediaKeySession.prototype.update;"
-                + "var mtMksUpdate=wrap(up,'update',1,"
+                + "if(up===mtMksUpdate){}else{mtMksUpdate=wrap(up,'update',1,"
                 + "function(self,args,ret){"
                 + "try{var r=args[0];if(!r||!r.byteLength){return;}"
                 + "var view=r instanceof ArrayBuffer?new Uint8Array(r):(ArrayBuffer.isView(r)?new Uint8Array(r.buffer,r.byteOffset,r.byteLength):new Uint8Array(r));"
@@ -821,37 +826,51 @@ public final class MediaBridge {
                 + "sendCaptured(kidHex,keyHex);}"
                 + "}catch(e){}"
                 + "try{ret&&ret.catch&&ret.catch(function(){});}catch(e){}"
-                + "});MediaKeySession.prototype.update=mtMksUpdate;"
-                + "onRestore(function(){try{if(MediaKeySession.prototype.update===mtMksUpdate)"
+                + "});MediaKeySession.prototype.update=mtMksUpdate;}"
+                + "onMediaRestore(function(){try{if(MediaKeySession.prototype.update===mtMksUpdate)"
                 + "{MediaKeySession.prototype.update=up;}}catch(e){}});"
                 + "}catch(e){}"
                 // SourceBuffer.appendBuffer fallback: scan init segment for KIDs
                 + "try{"
                 + "if(typeof SourceBuffer!=='undefined'&&SourceBuffer.prototype&&SourceBuffer.prototype.appendBuffer){"
                 + "var ab=SourceBuffer.prototype.appendBuffer;"
-                + "var mtAppend=wrap(ab,'appendBuffer',1,"
+                + "if(ab===mtAppend){}else{mtAppend=wrap(ab,'appendBuffer',1,"
                 + "function(self,args){"
                 + "try{var d=args[0];var k=TENC(d);if(!k.length)k=PSSH(d);"
                 + "if(k.length){sendKid(k);}}catch(e){}"
-                + "});SourceBuffer.prototype.appendBuffer=mtAppend;"
-                + "onRestore(function(){try{if(SourceBuffer.prototype.appendBuffer===mtAppend)"
+                + "});SourceBuffer.prototype.appendBuffer=mtAppend;}"
+                + "onMediaRestore(function(){try{if(SourceBuffer.prototype.appendBuffer===mtAppend)"
                 + "{SourceBuffer.prototype.appendBuffer=ab;}}catch(e){}});"
                 + "}"
                 + "}catch(e){}"
-                // Stealth Mode kill-switch: stop observers/timers, restore
-                // every original still installed, drop our markers. Listeners
-                // that cannot be removed stay but no-op via the dead flag.
-                + "window.__mtmKill=function(){dead=true;"
+                + "}"
+                // Media kill-switch: stop media observers/timers, restore
+                // EME/SourceBuffer/history originals, drop media markers.
+                // Inspector wrappers/markers stay; unremovable media
+                // listeners no-op via mediaDead.
+                + "function killMedia(){mediaDead=true;"
                 + "try{stopObservers();}catch(e){}"
                 + "try{if(mpdTimer){clearTimeout(mpdTimer);mpdTimer=0;}}catch(e){}"
                 + "try{if(moTimer){clearTimeout(moTimer);moTimer=0;}}catch(e){}"
-                + "for(var i=restoreFns.length-1;i>=0;i--){try{restoreFns[i]();}catch(e){}}"
-                + "restoreFns.length=0;seen={};seenMpd={};"
+                + "for(var i=mediaRestoreFns.length-1;i>=0;i--){try{mediaRestoreFns[i]();}catch(e){}}"
+                + "mediaRestoreFns.length=0;seen={};seenMpd={};cnt=0;mpdCnt=0;"
                 + "try{delete window.__mtmScan;}catch(e){window.__mtmScan=undefined;}"
                 + "try{delete window.__mtmRestart;}catch(e){window.__mtmRestart=undefined;}"
+                + "}"
+                + "window.__mtmKillMedia=killMedia;"
+                + "window.__mtmMediaOn=function(){if(dead||!mediaDead){return;}"
+                + "mediaDead=false;installMedia();queueScan();};"
+                // Full teardown (not used by Stealth, which keeps DevTools
+                // on): restore everything, drop all markers.
+                + "window.__mtmKill=function(){dead=true;killMedia();"
+                + "for(var i=restoreFns.length-1;i>=0;i--){try{restoreFns[i]();}catch(e){}}"
+                + "restoreFns.length=0;"
+                + "try{delete window.__mtmKillMedia;}catch(e){window.__mtmKillMedia=undefined;}"
+                + "try{delete window.__mtmMediaOn;}catch(e){window.__mtmMediaOn=undefined;}"
                 + "try{delete window.__mtm;}catch(e){window.__mtm=undefined;}"
                 + "try{delete window.__mtmKill;}catch(e){window.__mtmKill=undefined;}"
                 + "};"
+                + "if(MEDIA){installMedia();}"
                 + "})();";
     }
 }

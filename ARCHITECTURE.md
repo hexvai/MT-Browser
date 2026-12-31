@@ -393,33 +393,41 @@ nothing here. The existing FGS stays.
 - `FEATURE_TEST_REPORT.md` records per-feature test evidence and what is
   NOT device-tested; nothing is marked complete on static evidence alone.
 
-## Stealth Mode (v1.1.2)
+## Stealth Mode (v1.1.2, media-only since v1.1.3)
 
 Global persistent toggle (`StealthMode`, own SharedPreferences file so it
 cannot change with profile switches; menu Privacy & data + Settings switch,
-lime ghost chip in the top bar while on). ON disables the whole capture
-surface, not just its UI:
+lime ghost chip in the top bar while on). ON disables ONLY the MediaSniff
+engine; Developer Tools stay fully on:
 
-- No media/inspector JS injection: document-start handler unregistered
-  from live WebViews (`WebViewFactory.mediaHandlers`), fallback
-  `evaluateJavascript` paths gated, new WebViews never register it.
-- `MTMedia` interface removed from live WebViews and never added to new
-  ones; the bridge object is detached and every report method also checks
-  the stealth flag, so a reference a loaded page captured is a no-op.
-- Loaded pages get a kill-switch script (`window.__mtmKill`): restores
-  original fetch/XHR/JSON.parse/atob/CryptoJS/WebCrypto/EME/history
-  functions where our wrapper is still installed, stops observers/timers,
-  deletes `__mtm` markers; unremovable listeners no-op via a dead flag.
-  Fully clean state applies from the next navigation; no forced reload.
-- `shouldInterceptRequest` skips sniffer monitoring and inspector/resource
-  recording; AdBlock interception (normal browsing) stays. Sniffers are
+- The injected hook is the inspector-only variant
+  (`MediaBridge.script(false)`): fetch/XHR/JSON.parse/atob/CryptoJS/
+  WebCrypto capture keeps working, but there is no media scan, no media
+  observers, no MPD polling and no EME/SourceBuffer media hooks. The
+  document-start handler is swapped on live WebViews
+  (`WebViewFactory.registerHookScript`) so the next navigation gets the
+  right variant.
+- The `MTMedia` interface stays exposed for DevTools; its media report
+  methods no-op via the native stealth guard and the bridge's sniffer
+  target is detached (`detachMedia`), while inspector/resource targets
+  stay bound.
+- Loaded pages get a media kill-switch (`window.__mtmKillMedia`): stops
+  media observers/timers, restores EME/SourceBuffer/history originals
+  where our wrapper is still installed, deletes the media markers.
+  Inspector wrappers are untouched, so DevTools capture has no gap and
+  nothing double-wraps. Toggling off re-installs the media parts into the
+  loaded page (`window.__mtmMediaOn`); no reload either way.
+- `shouldInterceptRequest` skips media URL monitoring but keeps
+  inspector/resource recording and AdBlock interception. Sniffers are
   disabled + reset (pending probes self-discard via generation), captured
-  media/inspector/resource data cleared, floating button hidden, DevTools
-  entry points show a disabled-by-stealth message.
+  media/ClearKeys cleared, floating button hidden, media list / Capture
+  media show a disabled-by-stealth message. DevTools (incl. Page
+  resources) open normally; their Media tab shows the stealth empty state.
 - `WebView.setWebContentsDebuggingEnabled(false)` at app start and on
   every toggle; remote debugging is never enabled in any build type.
-- OFF restores interface + document-start hooks + per-tab Capture choice
-  and re-injects into the current page, so capture resumes without reload.
-- Not invisibility: UA/WebView fingerprinting remains possible. AdBlock
-  cosmetic/scriptlets and user-installed userscripts are separate
-  user-controlled features and keep working.
+- Honest limit: because DevTools stay on, the inspector hook script and
+  the `MTMedia` interface are still present in pages, so a website can
+  detect those; stealth removes only the media-sniffing surface. UA/
+  WebView fingerprinting also remains possible. AdBlock cosmetic/
+  scriptlets and user-installed userscripts are separate user-controlled
+  features and keep working.
