@@ -21,6 +21,7 @@ on a phone in this project history; everything else is listed as owed.
 | Web Apps | manifest parse/scope tests | shortcut intent audit | No (launcher pin owed) |
 | Private browsing | profile scoping tests | storage audit | No |
 | Phase 5 design (lime/dark/pill menu) | — | resource linking, lint | No (visual check owed) |
+| Stealth Mode (v1.1.2) | gating logic unit tests; node harness: hook wrap → kill-switch restores fetch/JSON.parse/atob/XHR, markers deleted, no reports after kill, re-inject works | debug+release+AAB builds, lint | No (toggle on loaded video page, next-navigation cleanliness, chip/menu/settings state owed) |
 
 ## Automated results (this build)
 
@@ -50,3 +51,7 @@ on a phone in this project history; everything else is listed as owed.
   installs; no service-worker isolation, storage shared with the profile.
 - Download SHA-256 unavailable for downloads completed before v1.0.8.
 - AdBlock filter lists and downloads are shared across profiles.
+- Stealth Mode cannot un-inject an already-loaded page without reload: the
+  kill-switch restores originals and no-ops remaining hooks, and the fully
+  clean state applies from the next navigation. It does not prevent
+  fingerprinting via UA, WebView features or timing.

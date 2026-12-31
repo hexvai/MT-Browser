@@ -63,6 +63,15 @@
             </FrameLayout>
 
             <ImageView
+                android:id="@+id/stealthChip"
+                android:layout_width="@dimen/icon_sm"
+                android:layout_height="@dimen/icon_sm"
+                android:contentDescription="@string/stealth_mode"
+                android:src="@drawable/ic_lucide_ghost"
+                android:visibility="gone"
+                app:tint="@color/tab_switcher_accent" />
+
+            <ImageView
                 android:id="@+id/incognitoChip"
                 android:layout_width="@dimen/icon_sm"
                 android:layout_height="@dimen/icon_sm"

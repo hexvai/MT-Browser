@@ -105,7 +105,9 @@ final class FloatingButtonController {
         floatingMode = FloatingButtonLogic.decide(
                 tab != null ? tab.url : null,
                 tab != null && tab.start,
-                host.browserSettings.isFloatingMediaEnabled(),
+                host.browserSettings.isFloatingMediaEnabled()
+                        && StealthMode.shouldShowFloatingButton(
+                                StealthMode.isEnabled()),
                 tab != null ? tab.mediaCount : 0,
                 host.fullscreenView != null,
                 keyboardOpen);

@@ -198,6 +198,8 @@ final class SettingsExtras {
             dialog.dismiss();
             host.privacyDashboard.show();
         });
+        addSwitchRow(group, R.string.stealth_mode, R.string.stealth_summary,
+                StealthMode.isEnabled(), host::setStealthMode);
 
         // Downloads: folder by type, schedule, speed limit.
         FastDownloadManager downloads = FastDownloadManager.get(host);

@@ -50,6 +50,13 @@ final class WebViewFactory {
     /** Userscript GM bridges by WebView (bound to a tab in installScriptlets). */
     private final Map<WebView, UserScriptBridge> userScriptBridges =
             Collections.synchronizedMap(new WeakHashMap<>());
+    /**
+     * Document-start media/inspector hook handlers by WebView, kept so
+     * Stealth Mode can unregister the injection from live WebViews instead
+     * of only affecting newly created ones.
+     */
+    private final Map<WebView, androidx.webkit.ScriptHandler> mediaHandlers =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     WebViewFactory(@NonNull MainActivity host) {
         this.host = host;
@@ -191,7 +198,9 @@ final class WebViewFactory {
                 Tab tab = host.tabManager.findTab(view);
                 if (tab != null && request.isForMainFrame()
                         && blockPopup(tab, request.getUrl().toString())) {
-                    recordResource(tab, request, true);
+                    if (StealthMode.shouldRecordRequests(StealthMode.isEnabled())) {
+                        recordResource(tab, request, true);
+                    }
                     return host.adBlocker.emptyResponse();
                 }
                 if (tab != null && request.isForMainFrame()) {
@@ -203,9 +212,17 @@ final class WebViewFactory {
                     tab.pageHost = host.extractDomain(request.getUrl().toString());
                     tab.clearBlocked();
                     tab.resources.clear();
-                    tab.inspector.newSession(request.getUrl().toString(), System.currentTimeMillis());
+                    if (StealthMode.shouldRecordRequests(StealthMode.isEnabled())) {
+                        tab.inspector.newSession(request.getUrl().toString(),
+                                System.currentTimeMillis());
+                    } else {
+                        // Stealth: no inspector session is started; any
+                        // pre-stealth capture was cleared at toggle time.
+                        tab.inspector.clearAll();
+                    }
                     host.browserController.notifyBlockedCountChanged();
-                    if (tab.sniffer != null) {
+                    if (tab.sniffer != null
+                            && StealthMode.shouldRecordRequests(StealthMode.isEnabled())) {
                         // New top-level navigation: reset here, in request order, so the new
                         // page's early requests can never be wiped by a late onPageStarted.
                         tab.sniffer.onMainFrameRequest(request.getUrl(),
@@ -219,7 +236,8 @@ final class WebViewFactory {
                 // Status: non-null intercept result (empty/stand-in) = Blocked,
                 // null (allowed/off/site-allowed) = Allowed. O(1) ring insert;
                 // type detection happens at display time.
-                if (tab != null) {
+                if (tab != null
+                        && StealthMode.shouldRecordRequests(StealthMode.isEnabled())) {
                     recordResource(tab, request, replaced != null);
                 }
                 if (replaced != null) {
@@ -229,7 +247,8 @@ final class WebViewFactory {
                     }
                     return replaced;
                 }
-                if (tab != null && tab.sniffer != null && !request.isForMainFrame()) {
+                if (tab != null && tab.sniffer != null && !request.isForMainFrame()
+                        && StealthMode.shouldRecordRequests(StealthMode.isEnabled())) {
                     tab.sniffer.onRequest(request.getUrl(), request.getRequestHeaders());
                 }
                 return super.shouldInterceptRequest(view, request);
@@ -238,7 +257,8 @@ final class WebViewFactory {
             @Override
             public void onPageCommitVisible(WebView view, String url) {
                 if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "onPageCommitVisible: " + url);
-                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+                        && StealthMode.shouldInjectHooks(StealthMode.isEnabled())) {
                     view.evaluateJavascript(MediaBridge.script(), null);
                     if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "Fallback script injection");
                 }
@@ -317,7 +337,9 @@ final class WebViewFactory {
                     }
                 }
                 host.onFloatingUrlChanged(tab);
-                view.evaluateJavascript("window.__mtmScan&&window.__mtmScan()", null);
+                if (StealthMode.shouldInjectHooks(StealthMode.isEnabled())) {
+                    view.evaluateJavascript("window.__mtmScan&&window.__mtmScan()", null);
+                }
                 if (tab == null || !tab.cosmeticInjected) {
                     injectCosmeticCss(view);
                 }
@@ -347,8 +369,10 @@ final class WebViewFactory {
                     if (spaNavigation) {
                         // SPA route change: re-arm the bounded media observers so
                         // a video appearing minutes later is caught without reload.
-                        view.evaluateJavascript(
-                                "window.__mtmRestart&&window.__mtmRestart()", null);
+                        if (StealthMode.shouldInjectHooks(StealthMode.isEnabled())) {
+                            view.evaluateJavascript(
+                                    "window.__mtmRestart&&window.__mtmRestart()", null);
+                        }
                         // Userscripts: re-evaluate matches for the new route;
                         // the wrapper guard prevents duplicate runs per URL.
                         injectUserScripts(view, tab, null);
@@ -412,7 +436,8 @@ final class WebViewFactory {
                 if (tab.sniffer != null) {
                     tab.sniffer.reset();
                     Object bridge = newWebView.getTag();
-                    if (bridge instanceof MediaBridge) {
+                    if (bridge instanceof MediaBridge
+                            && StealthMode.shouldExposeBridge(StealthMode.isEnabled())) {
                         ((MediaBridge) bridge).setSniffer(tab.sniffer);
                         ((MediaBridge) bridge).setResourceLog(tab.resources);
                         ((MediaBridge) bridge).setInspectorLog(tab.inspector);
@@ -743,16 +768,30 @@ final class WebViewFactory {
     @SuppressLint("JavascriptInterface")
     void installMediaBridge(@NonNull WebView wv) {
         MediaBridge bridge = new MediaBridge();
-        wv.addJavascriptInterface(bridge, MediaBridge.NAME);
         wv.setTag(bridge);
         // Userscript GM write-back: token-gated, see UserScriptBridge.
+        // User-installed userscripts are a separate user-controlled feature
+        // and keep working in Stealth Mode.
         UserScriptBridge userScriptBridge = new UserScriptBridge(host, wv);
         wv.addJavascriptInterface(userScriptBridge, UserScriptBridge.NAME);
         userScriptBridges.put(wv, userScriptBridge);
+        if (StealthMode.isEnabled()) {
+            // Stealth Mode: no MTMedia interface, no hook injection. The
+            // bridge object exists only as the tab-binding tag; it is never
+            // exposed to the page.
+            return;
+        }
+        exposeMediaBridge(wv, bridge);
+    }
+
+    /** Exposes MTMedia and registers the document-start hook script. */
+    @SuppressLint("JavascriptInterface")
+    private void exposeMediaBridge(@NonNull WebView wv, @NonNull MediaBridge bridge) {
+        wv.addJavascriptInterface(bridge, MediaBridge.NAME);
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             try {
-                WebViewCompat.addDocumentStartJavaScript(
-                        wv, MediaBridge.script(), Collections.singleton("*"));
+                mediaHandlers.put(wv, WebViewCompat.addDocumentStartJavaScript(
+                        wv, MediaBridge.script(), Collections.singleton("*")));
                 if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "Document-start script injected");
             } catch (Exception e) {
                 if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "Document-start script failed: " + e);
@@ -761,6 +800,83 @@ final class WebViewFactory {
         } else {
             if (MediaBridge.DEBUG_CAPTURE) android.util.Log.d("MTCAPTURE", "DOCUMENT_START_SCRIPT not supported");
         }
+    }
+
+    /**
+     * Applies a Stealth Mode toggle to every live tab without reloading.
+     *
+     * <p>ON: unregister the document-start hook, remove the MTMedia
+     * interface, detach the bridge, run the JS kill-switch in loaded pages
+     * (restores originals, remaining hooks no-op), disable + clear each
+     * sniffer (cancels pending probes) and clear inspector/resource data.
+     * The fully clean state applies from the next navigation.
+     *
+     * <p>OFF: re-expose the interface, re-register document-start hooks,
+     * rebind capture targets, restore each tab's Capture choice and inject
+     * the hook into the current page so capture resumes without a reload.
+     */
+    void applyStealthMode(boolean stealth) {
+        StealthMode.applyRemoteDebugging();
+        for (Tab tab : new ArrayList<>(host.tabs)) {
+            WebView wv = tab.webView;
+            Object tag = wv == null ? null : wv.getTag();
+            MediaBridge bridge = tag instanceof MediaBridge ? (MediaBridge) tag : null;
+            if (stealth) {
+                if (tab.sniffer != null) {
+                    tab.captureEnabled = tab.sniffer.isEnabled();
+                    tab.sniffer.setEnabled(false);
+                    // reset() bumps the probe generation: pending content
+                    // and metadata probes self-discard, captured media and
+                    // ClearKey entries are cleared.
+                    tab.sniffer.reset();
+                }
+                tab.mediaCount = 0;
+                tab.resources.clear();
+                tab.inspector.clearAll();
+                if (bridge != null) {
+                    bridge.detach();
+                }
+                if (wv != null) {
+                    androidx.webkit.ScriptHandler handler = mediaHandlers.remove(wv);
+                    if (handler != null) {
+                        try {
+                            handler.remove();
+                        } catch (Exception ignored) {
+                            // WebView may already be gone.
+                        }
+                    }
+                    try {
+                        wv.removeJavascriptInterface(MediaBridge.NAME);
+                    } catch (Exception ignored) {
+                    }
+                    if (StealthMode.isInjectablePage(tab.url)) {
+                        try {
+                            wv.evaluateJavascript(StealthMode.killSwitchScript(), null);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            } else {
+                if (tab.sniffer != null) {
+                    tab.sniffer.setEnabled(tab.captureEnabled);
+                }
+                if (wv != null && bridge != null) {
+                    exposeMediaBridge(wv, bridge);
+                    if (tab.sniffer != null) {
+                        bridge.setSniffer(tab.sniffer);
+                        bridge.setResourceLog(tab.resources);
+                        bridge.setInspectorLog(tab.inspector);
+                    }
+                    if (StealthMode.isInjectablePage(tab.url)) {
+                        try {
+                            wv.evaluateJavascript(MediaBridge.script(), null);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            }
+        }
+        host.updateFloatingMediaVisibility();
     }
 
 
@@ -842,7 +958,8 @@ final class WebViewFactory {
         // Source-list attribution is not retained by the engine, so the
         // selector itself is what is shown.
         Tab cosmeticTab = host.tabManager.findTab(view);
-        if (cosmeticTab != null) {
+        if (cosmeticTab != null
+                && StealthMode.shouldRecordRequests(StealthMode.isEnabled())) {
             java.util.List<String> selectors = new java.util.ArrayList<>();
             for (String line : css.split("\n")) {
                 int brace = line.indexOf("{display:none");

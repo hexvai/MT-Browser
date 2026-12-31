@@ -38,7 +38,9 @@ final class MenuController {
         Tab activeMenuTab = host.getActiveTab();
         boolean browsing = activeMenuTab != null && !activeMenuTab.start && host.webView != null;
         boolean night = host.browserSettings.isNightModeActive();
-        boolean snifferOn = activeMenuTab != null && activeMenuTab.sniffer != null
+        boolean stealth = StealthMode.isEnabled();
+        boolean snifferOn = !stealth && activeMenuTab != null
+                && activeMenuTab.sniffer != null
                 && activeMenuTab.sniffer.isEnabled();
 
         BottomSheetDialog dialog = new MTBottomSheetDialog(host);
@@ -130,12 +132,18 @@ final class MenuController {
         }));
         tools.add(new MenuGlassSpec(R.drawable.ic_lucide_cast,
                 host.getString(R.string.capture_media), snifferOn, v -> {
+            dialog.dismiss();
+            if (StealthMode.isEnabled()) {
+                Toast.makeText(host, R.string.stealth_capture_disabled,
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
             Tab tab = host.getActiveTab();
             if (tab != null && tab.sniffer != null) {
-                tab.sniffer.setEnabled(!tab.sniffer.isEnabled());
+                tab.captureEnabled = !tab.sniffer.isEnabled();
+                tab.sniffer.setEnabled(tab.captureEnabled);
                 host.updateMediaButton(tab.sniffer.groupedSize());
             }
-            dialog.dismiss();
         }));
         tools.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
                 host.getString(R.string.view_page_source), false, v -> {
@@ -174,6 +182,11 @@ final class MenuController {
         privacy.add(new MenuGlassSpec(R.drawable.ic_lucide_shield,
                 host.getString(R.string.privacy_dashboard), false, v -> {
             dialog.dismiss(); host.privacyDashboard.show();
+        }));
+        privacy.add(new MenuGlassSpec(R.drawable.ic_lucide_ghost,
+                host.getString(R.string.stealth_mode), stealth, v -> {
+            dialog.dismiss();
+            host.setStealthMode(!StealthMode.isEnabled());
         }));
         tools.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,
                 host.getString(R.string.userscripts), false, v -> {

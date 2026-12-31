@@ -122,6 +122,7 @@ public class MainActivity extends AppCompatActivity {
     ImageButton btnBookmark;
     View floatingMedia;
     View incognitoChip;
+    View stealthChip;
     final BrowserSettings browserSettings = new BrowserSettings(this);
     final MenuController menuController = new MenuController(this);
     final SettingsExtras settingsExtras = new SettingsExtras(this);
@@ -300,6 +301,8 @@ public class MainActivity extends AppCompatActivity {
                     return insets;
                 });
         incognitoChip = findViewById(R.id.incognitoChip);
+        stealthChip = findViewById(R.id.stealthChip);
+        updateStealthChip();
         View btnMore = findViewById(R.id.btnMore);
 
         applyCookieSettings();
@@ -487,8 +490,16 @@ public class MainActivity extends AppCompatActivity {
                 runOnUiThread(() -> updateMediaButton(count));
             }
         }, cookieProvider);
+        if (StealthMode.isEnabled()) {
+            // Born suspended: no monitoring until stealth is turned off,
+            // when applyStealthMode restores the tab's Capture choice.
+            sniffer.setEnabled(false);
+        } else if (!tab.captureEnabled) {
+            sniffer.setEnabled(false);
+        }
         Object bridge = tab.webView.getTag();
-        if (bridge instanceof MediaBridge) {
+        if (bridge instanceof MediaBridge
+                && StealthMode.shouldExposeBridge(StealthMode.isEnabled())) {
             ((MediaBridge) bridge).setSniffer(sniffer);
             ((MediaBridge) bridge).setResourceLog(tab.resources);
             ((MediaBridge) bridge).setInspectorLog(tab.inspector);
@@ -702,6 +713,28 @@ public class MainActivity extends AppCompatActivity {
     void setBottomNavActive(int id) { chromeController.setBottomNavActive(id); }
     void updateBottomNavigationVisibility(boolean v) { chromeController.updateBottomNavigationVisibility(v); }
     void updateIncognitoChip() { chromeController.updateIncognitoChip(); }
+
+    /** Stealth Mode toggle entry point (menu + Settings). */
+    void setStealthMode(boolean stealth) {
+        if (StealthMode.isEnabled() == stealth) {
+            updateStealthChip();
+            return;
+        }
+        StealthMode.setEnabled(this, stealth);
+        webViewFactory.applyStealthMode(stealth);
+        updateStealthChip();
+        updateMediaButton(0);
+        android.widget.Toast.makeText(this,
+                stealth ? R.string.stealth_on : R.string.stealth_off,
+                android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    void updateStealthChip() {
+        if (stealthChip != null) {
+            stealthChip.setVisibility(StealthMode.isEnabled()
+                    ? View.VISIBLE : View.GONE);
+        }
+    }
     void applyHomeCustomize() { homeController.applyHomeCustomize(); }
     void maybeShowClipboardLink() { homeController.maybeShowClipboardLink(); }
     void confirmExit() { homeController.confirmExit(); }

@@ -563,7 +563,8 @@ final class TabManager {
         tab.profileBound = isBoundToProfile(wv, tab.profileId);
         if (tab.sniffer != null) {
             Object bridge = wv.getTag();
-            if (bridge instanceof MediaBridge) {
+            if (bridge instanceof MediaBridge
+                    && StealthMode.shouldExposeBridge(StealthMode.isEnabled())) {
                 ((MediaBridge) bridge).setSniffer(tab.sniffer);
                 ((MediaBridge) bridge).setResourceLog(tab.resources);
                 ((MediaBridge) bridge).setInspectorLog(tab.inspector);

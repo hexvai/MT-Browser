@@ -566,7 +566,7 @@ public final class MediaSniffer {
 
     /** Page script saw a video start playing with this currentSrc. */
     public void onPlayingReport(@Nullable String url) {
-        if (!enabled || url == null || url.isEmpty() || url.length() > MAX_URL_LENGTH
+        if (StealthMode.isEnabled() || !enabled || url == null || url.isEmpty() || url.length() > MAX_URL_LENGTH
                 || !(url.startsWith("http://") || url.startsWith("https://"))) {
             return;
         }
@@ -681,7 +681,10 @@ public final class MediaSniffer {
 
     private void handleRequest(@Nullable Uri uri, @Nullable Map<String, String> headers,
                                @Nullable String method, boolean allowProbe) {
-        if (uri == null || !enabled || uri.toString().length() > MAX_URL_LENGTH) {
+        // Stealth Mode: no media URL monitoring at all, even if a caller
+        // or an already-loaded page still reaches this entry point.
+        if (StealthMode.isEnabled() || uri == null || !enabled
+                || uri.toString().length() > MAX_URL_LENGTH) {
             return;
         }
         final int gen = generation.get();
@@ -723,7 +726,7 @@ public final class MediaSniffer {
 
     public void onScriptReport(@Nullable String url, @Nullable String kind,
                                @Nullable String frame) {
-        if (!enabled) {
+        if (StealthMode.isEnabled() || !enabled) {
             return;
         }
         if (DEBUG_CAPTURE) Log.d(TAG, "onScriptReport: url=" + url + " kind=" + kind
@@ -776,7 +779,7 @@ public final class MediaSniffer {
      * captured before the MPD.
      */
     public void onMpdReport(@Nullable String mpdUrl) {
-        if (!enabled || mpdUrl == null || mpdUrl.isEmpty()
+        if (StealthMode.isEnabled() || !enabled || mpdUrl == null || mpdUrl.isEmpty()
                 || mpdUrl.length() > MAX_URL_LENGTH) {
             return;
         }
@@ -809,7 +812,7 @@ public final class MediaSniffer {
 
     /** Mirrors the extension's 'KID' message: placeholder entry filled in by the key later. */
     public void onKidReport(@Nullable String kidHex) {
-        if (!enabled || kidHex == null || kidHex.length() > 64) {
+        if (StealthMode.isEnabled() || !enabled || kidHex == null || kidHex.length() > 64) {
             return;
         }
         String kid = normalizeHex(kidHex);
@@ -869,7 +872,7 @@ public final class MediaSniffer {
      * attached to the current DASH item so playback can use it.
      */
     public void onClearKeyCaptured(@Nullable String kidHex, @Nullable String keyHex) {
-        if (!enabled || keyHex == null || keyHex.length() > 64
+        if (StealthMode.isEnabled() || !enabled || keyHex == null || keyHex.length() > 64
                 || (kidHex != null && kidHex.length() > 64)) {
             return;
         }
@@ -1058,7 +1061,7 @@ public final class MediaSniffer {
      * never waits for this.
      */
     private void scheduleEagerMeta(@NonNull MediaItem item) {
-        if (!probeEnabled || !enabled
+        if (StealthMode.isEnabled() || !probeEnabled || !enabled
                 || !(item.url.startsWith("http://") || item.url.startsWith("https://"))) {
             return;
         }
@@ -1529,7 +1532,7 @@ public final class MediaSniffer {
             }
         }
         MediaMeta fromUrl = MediaMeta.fromUrl(item.url, item.type);
-        if (!probeEnabled || !enabled
+        if (StealthMode.isEnabled() || !probeEnabled || !enabled
                 || !(item.url.startsWith("http://") || item.url.startsWith("https://"))) {
             mainHandler.post(() -> callback.accept(fromUrl));
             return;

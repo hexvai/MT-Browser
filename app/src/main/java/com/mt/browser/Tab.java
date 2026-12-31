@@ -29,6 +29,12 @@ final class Tab {
     /** GM write-back bridge bound to this tab's current WebView. */
     UserScriptBridge userScriptBridge;
     MediaSniffer sniffer;
+    /**
+     * Per-tab Capture audio/video choice, remembered across a Stealth Mode
+     * suspension so turning stealth off restores it instead of forcing
+     * capture back on for a tab the user had muted.
+     */
+    boolean captureEnabled = true;
     /** Playable media count from this tab's sniffer (floating button badge). */
     volatile int mediaCount;
     /**

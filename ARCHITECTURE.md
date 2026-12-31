@@ -392,3 +392,34 @@ nothing here. The existing FGS stays.
   recyclerview, swiperefreshlayout, okhttp, media3, webkit) — all in use.
 - `FEATURE_TEST_REPORT.md` records per-feature test evidence and what is
   NOT device-tested; nothing is marked complete on static evidence alone.
+
+## Stealth Mode (v1.1.2)
+
+Global persistent toggle (`StealthMode`, own SharedPreferences file so it
+cannot change with profile switches; menu Privacy & data + Settings switch,
+lime ghost chip in the top bar while on). ON disables the whole capture
+surface, not just its UI:
+
+- No media/inspector JS injection: document-start handler unregistered
+  from live WebViews (`WebViewFactory.mediaHandlers`), fallback
+  `evaluateJavascript` paths gated, new WebViews never register it.
+- `MTMedia` interface removed from live WebViews and never added to new
+  ones; the bridge object is detached and every report method also checks
+  the stealth flag, so a reference a loaded page captured is a no-op.
+- Loaded pages get a kill-switch script (`window.__mtmKill`): restores
+  original fetch/XHR/JSON.parse/atob/CryptoJS/WebCrypto/EME/history
+  functions where our wrapper is still installed, stops observers/timers,
+  deletes `__mtm` markers; unremovable listeners no-op via a dead flag.
+  Fully clean state applies from the next navigation; no forced reload.
+- `shouldInterceptRequest` skips sniffer monitoring and inspector/resource
+  recording; AdBlock interception (normal browsing) stays. Sniffers are
+  disabled + reset (pending probes self-discard via generation), captured
+  media/inspector/resource data cleared, floating button hidden, DevTools
+  entry points show a disabled-by-stealth message.
+- `WebView.setWebContentsDebuggingEnabled(false)` at app start and on
+  every toggle; remote debugging is never enabled in any build type.
+- OFF restores interface + document-start hooks + per-tab Capture choice
+  and re-injects into the current page, so capture resumes without reload.
+- Not invisibility: UA/WebView fingerprinting remains possible. AdBlock
+  cosmetic/scriptlets and user-installed userscripts are separate
+  user-controlled features and keep working.

@@ -803,13 +803,40 @@ final class BrowserController {
 
     void attachMediaDownloads() { mediaSheet.attachMediaDownloads(); }
     void detachMediaDownloads() { mediaSheet.detachMediaDownloads(); }
-    void showMediaListDialog() { mediaSheet.showMediaListDialog(); }
+    void showMediaListDialog() {
+        if (!StealthMode.devToolsAllowed(StealthMode.isEnabled())) {
+            android.widget.Toast.makeText(host, R.string.stealth_capture_disabled,
+                    android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        mediaSheet.showMediaListDialog();
+    }
     final PageResourcesController pageResources;
-    void showPageResources() { pageResources.show(); }
+    void showPageResources() {
+        if (!StealthMode.devToolsAllowed(StealthMode.isEnabled())) {
+            stealthToast();
+            return;
+        }
+        pageResources.show();
+    }
     final NetworkInspectorController networkInspector;
-    void showNetworkInspector() { networkInspector.show(); }
+    void showNetworkInspector() {
+        if (!StealthMode.devToolsAllowed(StealthMode.isEnabled())) {
+            stealthToast();
+            return;
+        }
+        networkInspector.show();
+    }
     void showDevTools(NetworkInspectorController.Section section) {
+        if (!StealthMode.devToolsAllowed(StealthMode.isEnabled())) {
+            stealthToast();
+            return;
+        }
         networkInspector.show(section);
+    }
+    private void stealthToast() {
+        android.widget.Toast.makeText(host, R.string.stealth_devtools_disabled,
+                android.widget.Toast.LENGTH_SHORT).show();
     }
     void enqueueDownload(String url, String userAgent,
                          String contentDisposition, String mimeType) {

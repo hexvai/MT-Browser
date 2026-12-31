@@ -800,4 +800,10 @@
     <string name="webapp_rename">Rename</string>
     <string name="webapp_remove_confirm">Remove %1$s from saved web apps? Its Home screen shortcut will be disabled.</string>
     <string name="webapp_removed">Web app removed</string>
+    <string name="stealth_mode">Stealth mode</string>
+    <string name="stealth_summary">Disables media capture and Developer Tools inspection: no sniffing scripts or interfaces are exposed to websites. Ad blocking and your userscripts keep working. Sites can still fingerprint the browser in other ways.</string>
+    <string name="stealth_on">Stealth mode on — media capture and inspection disabled</string>
+    <string name="stealth_off">Stealth mode off — media capture restored</string>
+    <string name="stealth_devtools_disabled">Developer Tools are disabled in Stealth mode</string>
+    <string name="stealth_capture_disabled">Media capture is disabled in Stealth mode</string>
 </resources>
