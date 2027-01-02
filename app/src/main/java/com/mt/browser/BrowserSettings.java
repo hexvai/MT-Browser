@@ -50,6 +50,14 @@ final class BrowserSettings {
     private static final String KEY_THEME_MODE = "theme_mode";
     private static final String KEY_HTTPS_FIRST = "https_first";
     private static final String KEY_HTTPS_HTTP_HOSTS = "https_http_allowed_hosts";
+    private static final String KEY_NATIVE_MEDIA_CAPTURE = "native_media_capture_enabled";
+    private static final String KEY_LOCAL_PROXY = "local_proxy_enabled";
+    private static final String KEY_NETWORK_INSPECTOR = "network_inspector_enabled";
+    /** Hot-path caches so intercept/proxy threads avoid SharedPreferences. */
+    private volatile boolean captureFlagsLoaded;
+    private volatile boolean nativeMediaCaptureEnabled = true;
+    private volatile boolean localProxyEnabled = false;
+    private volatile boolean networkInspectorEnabled = true;
     /** Private-tab HTTP exceptions: memory only, never persisted. */
     private final java.util.Set<String> sessionHttpHosts = new java.util.HashSet<>();
     private static final int DEFAULT_SEARCH_ENGINE = 1;
@@ -76,6 +84,7 @@ final class BrowserSettings {
                         BrowserProfiles.prefsName(PREF_BROWSER_SETTINGS, profileId),
                         MainActivity.MODE_PRIVATE);
                 prefsProfileId = profileId;
+                captureFlagsLoaded = false;
             }
         } catch (RuntimeException ignored) {
             // Activity not attached yet; caller will retry after onCreate.
@@ -205,6 +214,62 @@ final class BrowserSettings {
 
     boolean isFloatingMediaEnabled() {
         return prefs() == null || prefs().getBoolean(KEY_FLOATING_MEDIA, true);
+    }
+
+    // ---- Independent capture/proxy/inspector settings ----
+    private void loadCaptureFlags() {
+        synchronized (this) {
+            if (captureFlagsLoaded) {
+                return;
+            }
+            SharedPreferences p = prefs();
+            if (p == null) {
+                return;
+            }
+            nativeMediaCaptureEnabled = p.getBoolean(KEY_NATIVE_MEDIA_CAPTURE, true);
+            localProxyEnabled = p.getBoolean(KEY_LOCAL_PROXY, false);
+            networkInspectorEnabled = p.getBoolean(KEY_NETWORK_INSPECTOR, true);
+            captureFlagsLoaded = true;
+        }
+    }
+
+    boolean isNativeMediaCaptureEnabled() {
+        loadCaptureFlags();
+        return nativeMediaCaptureEnabled;
+    }
+
+    void setNativeMediaCaptureEnabled(boolean value) {
+        nativeMediaCaptureEnabled = value;
+        captureFlagsLoaded = true;
+        if (prefs() != null) {
+            prefs().edit().putBoolean(KEY_NATIVE_MEDIA_CAPTURE, value).apply();
+        }
+    }
+
+    boolean isLocalProxyEnabled() {
+        loadCaptureFlags();
+        return localProxyEnabled;
+    }
+
+    void setLocalProxyEnabled(boolean value) {
+        localProxyEnabled = value;
+        captureFlagsLoaded = true;
+        if (prefs() != null) {
+            prefs().edit().putBoolean(KEY_LOCAL_PROXY, value).apply();
+        }
+    }
+
+    boolean isNetworkInspectorEnabled() {
+        loadCaptureFlags();
+        return networkInspectorEnabled;
+    }
+
+    void setNetworkInspectorEnabled(boolean value) {
+        networkInspectorEnabled = value;
+        captureFlagsLoaded = true;
+        if (prefs() != null) {
+            prefs().edit().putBoolean(KEY_NETWORK_INSPECTOR, value).apply();
+        }
     }
 
     int searchEngine() {

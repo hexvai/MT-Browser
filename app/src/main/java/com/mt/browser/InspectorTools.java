@@ -200,7 +200,10 @@ final class InspectorTools {
             case "JS-observed":
                 return e.isApi();
             case "Native":
-                return e.source == InspectorLog.Source.INTERCEPT;
+                return e.source == InspectorLog.Source.INTERCEPT
+                        || e.source == InspectorLog.Source.NATIVE_MEDIA;
+            case "Proxy":
+                return e.source == InspectorLog.Source.PROXY;
             case "Decrypted":
                 return e.hasDecrypted()
                         || e.source == InspectorLog.Source.DECODED;

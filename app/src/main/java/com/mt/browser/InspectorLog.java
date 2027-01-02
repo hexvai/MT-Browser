@@ -35,7 +35,7 @@ final class InspectorLog {
     static final int MAX_SESSIONS = 10;
     static final long MAX_SESSIONS_CHARS = 12L * 1024 * 1024;
 
-    enum Source { FETCH, XHR, INTERCEPT, DECRYPTED, DECODED }
+    enum Source { FETCH, XHR, INTERCEPT, DECRYPTED, DECODED, PROXY, NATIVE_MEDIA }
 
     enum Filter { ALL, API, JSON, ENCRYPTED, DECRYPTED }
 
@@ -72,6 +72,8 @@ final class InspectorLog {
         volatile String frameUrl;
         /** True when reported from the top frame, false for an iframe. */
         volatile boolean topFrame = true;
+        /** True for a proxy CONNECT tunnel: TLS contents are opaque. */
+        volatile boolean proxyTunnel;
 
         Entry(long seq, long timeMillis, String url, String method, int status,
               Source source, String requestHeaders, String responseHeaders,
@@ -121,6 +123,12 @@ final class InspectorLog {
                     return "JS-observed · XHR";
                 case INTERCEPT:
                     return "Native · WebView intercept";
+                case NATIVE_MEDIA:
+                    return "Native · media capture";
+                case PROXY:
+                    return proxyTunnel
+                            ? "Proxy · CONNECT tunnel (TLS opaque)"
+                            : "Proxy · local HTTP proxy";
                 case DECRYPTED:
                     return "Decrypted · page JS";
                 case DECODED:
@@ -132,8 +140,11 @@ final class InspectorLog {
 
         /** Frame description, e.g. "top frame" / "iframe · https://x". */
         String frameLabel() {
-            if (source == Source.INTERCEPT) {
+            if (source == Source.INTERCEPT || source == Source.NATIVE_MEDIA) {
                 return "native (no frame)";
+            }
+            if (source == Source.PROXY) {
+                return proxyTunnel ? "CONNECT tunnel" : "local proxy";
             }
             if (topFrame) {
                 return "top frame"
@@ -159,6 +170,19 @@ final class InspectorLog {
             }
             if (source == Source.DECODED) {
                 return "Decoded";
+            }
+            if (source == Source.PROXY || source == Source.NATIVE_MEDIA) {
+                if (contentType != null && (contentType.toLowerCase(Locale.ROOT)
+                        .contains("mpegurl")
+                        || contentType.toLowerCase(Locale.ROOT).contains("dash+xml")
+                        || contentType.toLowerCase(Locale.ROOT).startsWith("video/")
+                        || contentType.toLowerCase(Locale.ROOT).startsWith("audio/"))) {
+                    return "Media";
+                }
+                if (source == Source.PROXY) {
+                    return proxyTunnel ? "Tunnel" : "Proxy";
+                }
+                return "Native";
             }
             if (decryptedBody != null) {
                 return "Decrypted";
@@ -268,6 +292,8 @@ final class InspectorLog {
     private long nextSeq = 1;
     private long totalChars;
     volatile boolean paused;
+    /** Network Inspector enable/disable setting; defaults on. */
+    volatile boolean recordingEnabled = true;
     private final ArrayDeque<CryptoEvent> cryptoEvents = new ArrayDeque<>();
     private final ArrayDeque<Session> pastSessions = new ArrayDeque<>();
     private long sessionIdSeq = 1;
@@ -286,7 +312,7 @@ final class InspectorLog {
                  String requestHeaders, String responseHeaders,
                  String requestBody, String responseBody, String contentType,
                  long responseSize, boolean truncated, long timeMillis) {
-        if (paused || !isRecordable(url)) {
+        if (paused || !recordingEnabled || !isRecordable(url)) {
             return null;
         }
         synchronized (entries) {
@@ -308,7 +334,7 @@ final class InspectorLog {
                  String requestBody, String responseBody, String contentType,
                  long responseSize, boolean truncated, long timeMillis,
                  long durationMs, String error, long contentLength) {
-        if (paused || !isRecordable(url)) {
+        if (paused || !recordingEnabled || !isRecordable(url)) {
             return null;
         }
         synchronized (entries) {
@@ -377,7 +403,7 @@ final class InspectorLog {
     CryptoEvent addCrypto(String label, String operation, String detail,
                           long inputLength, long outputLength, String preview,
                           long timeMillis) {
-        if (paused || operation == null) {
+        if (paused || !recordingEnabled || operation == null) {
             return null;
         }
         synchronized (entries) {
@@ -514,7 +540,7 @@ final class InspectorLog {
      */
     Entry addIntercept(String url, String method, String requestHeaders,
                        long timeMillis) {
-        if (paused || !isRecordable(url)) {
+        if (paused || !recordingEnabled || !isRecordable(url)) {
             return null;
         }
         synchronized (entries) {
@@ -535,6 +561,79 @@ final class InspectorLog {
     }
 
     /**
+     * Metadata observed by the independent Native Media Capture engine or
+     * the local HTTP proxy. Only actually-observed fields are stored; status
+     * -1 / empty headers mean "not visible", never invented. Sensitive header
+     * values are masked at display/export time by InspectorTools.
+     */
+    Entry addCaptured(String url, String method, int status, Source source,
+                      String requestHeaders, String responseHeaders,
+                      String contentType, long contentLength,
+                      long timeMillis, String error) {
+        if (source != Source.NATIVE_MEDIA && source != Source.PROXY) {
+            return null;
+        }
+        if (paused || !recordingEnabled || !isRecordable(url)) {
+            return null;
+        }
+        synchronized (entries) {
+            if (source == Source.NATIVE_MEDIA) {
+                for (Entry entry : entries) {
+                    if (entry.source == Source.NATIVE_MEDIA
+                            && entry.url.equals(url)) {
+                        return null;
+                    }
+                }
+            }
+            Entry entry = new Entry(nextSeq++, timeMillis, url, method, status,
+                    source, requestHeaders, responseHeaders, null, null,
+                    contentType, contentLength, false, -1L, error, contentLength);
+            pushLocked(entry);
+            return entry;
+        }
+    }
+
+    Entry addNativeMediaCapture(NativeMediaItem item) {
+        if (item == null) {
+            return null;
+        }
+        String headers = ProxyRequest.formatHeaders(
+                item.capturedHeaders != null ? item.capturedHeaders : item.headers);
+        return addCaptured(item.url, item.method, -1, Source.NATIVE_MEDIA,
+                headers, null, null, -1L, item.timestampMillis, null);
+    }
+
+    Entry addProxyCapture(ProxyRequest request, ProxyResponse response) {
+        if (request == null) {
+            return null;
+        }
+        String requestHeaders = request.headersText();
+        String responseHeaders = response == null ? null : response.headersText();
+        int status = response == null ? -1 : response.statusCode;
+        String contentType = response == null ? null : response.contentType;
+        long contentLength = response == null ? -1L : response.contentLength;
+        String error = response == null ? null : response.error;
+        Entry entry = addCaptured(request.url, request.method, status,
+                Source.PROXY, requestHeaders, responseHeaders, contentType,
+                contentLength, request.timestampMillis, error);
+        if (entry != null && response != null && response.tunneled) {
+            entry.proxyTunnel = true;
+        }
+        return entry;
+    }
+
+    /** Clears current and archived sessions (Settings → Clear captured data). */
+    void clearAll() {
+        synchronized (entries) {
+            entries.clear();
+            cryptoEvents.clear();
+            pastSessions.clear();
+            totalChars = 0;
+            currentStartedAt = System.currentTimeMillis();
+        }
+    }
+
+    /**
      * Records plaintext the site's own JS produced (decrypted or decoded).
      * Attaches to the most recent encrypted/Base64 response without
      * plaintext yet; otherwise becomes a standalone entry. Plaintext that
@@ -545,7 +644,7 @@ final class InspectorLog {
      */
     Entry addPlaintext(String text, String via, boolean decoded,
                        String pageUrl, long timeMillis) {
-        if (paused || text == null) {
+        if (paused || !recordingEnabled || text == null) {
             return null;
         }
         String trimmed = text.trim();

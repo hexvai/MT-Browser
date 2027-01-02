@@ -805,4 +805,18 @@
     <string name="stealth_on">Stealth mode on — media capture off, Developer Tools on</string>
     <string name="stealth_off">Stealth mode off — media capture restored</string>
     <string name="stealth_capture_disabled">Media capture is disabled in Stealth mode</string>
+    <!-- Dual Media Capture + Local Proxy -->
+    <string name="native_media_capture">Native media capture</string>
+    <string name="native_media_capture_summary">Metadata-only capture from WebView request intercept (URL, method, Referer, User-Agent). No page JavaScript hooks.</string>
+    <string name="local_proxy">Local HTTP proxy</string>
+    <string name="local_proxy_summary">Optional loopback proxy for HTTP request/response metadata. HTTPS uses standard CONNECT tunnels only; TLS is never intercepted. Off = direct WebView browsing.</string>
+    <string name="local_proxy_status">Local proxy status</string>
+    <string name="local_proxy_off">Off — direct WebView browsing</string>
+    <string name="network_inspector_setting">Network Inspector</string>
+    <string name="network_inspector_setting_summary">Record observed request/response metadata in the Network Inspector (memory only, sensitive headers masked).</string>
+    <string name="clear_captured_data">Clear captured data</string>
+    <string name="clear_captured_data_summary">Clear captured media, segment counts and Network Inspector data on all open tabs.</string>
+    <string name="clear_captured_data_done">Captured data cleared</string>
+    <string name="media_segment_ts">TS segments: %1$d</string>
+    <string name="media_segment_m4s">M4S segments: %1$d</string>
 </resources>

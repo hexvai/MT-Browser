@@ -381,7 +381,8 @@ final class NetworkInspectorController {
                     v -> filter.type = v));
             List<String> captures = new ArrayList<>();
             captures.add("JS-observed"); captures.add("Native");
-            captures.add("Decrypted"); captures.add("Inferred");
+            captures.add("Proxy"); captures.add("Decrypted");
+            captures.add("Inferred");
             root.addView(filterRow("Capture", null, captures, filter.capture,
                     v -> filter.capture = v));
             root.addView(divider());
@@ -389,7 +390,8 @@ final class NetworkInspectorController {
 
         TextView summary = smallText(visible.size() + " of " + all.size()
                 + " requests · memory only · JS-observed = fetch/XHR hook, "
-                + "Native = WebView intercept (no body/status) · "
+                + "Native = WebView intercept/media metadata, "
+                + "Proxy = local HTTP proxy (HTTPS stays opaque CONNECT) · "
                 + "long-press to compare");
         summary.setPadding(host.dp(14), host.dp(6), host.dp(14), host.dp(2));
         root.addView(summary);
@@ -623,20 +625,42 @@ final class NetworkInspectorController {
     private View headersView(InspectorLog.Entry entry) {
         LinearLayout root = column();
         root.setPadding(host.dp(14), host.dp(8), host.dp(14), host.dp(14));
+        String statusText = entry.status > 0 ? String.valueOf(entry.status)
+                : entry.status == 0 ? "error"
+                : (entry.source == InspectorLog.Source.PROXY
+                        || entry.source == InspectorLog.Source.NATIVE_MEDIA)
+                        ? "— (not captured)" : "— (not exposed by WebView)";
+        String sourceNote = "";
+        if (entry.source == InspectorLog.Source.INTERCEPT) {
+            sourceNote = "\nNote: native WebView intercept — response body and "
+                    + "status are not exposed by WebView";
+        } else if (entry.source == InspectorLog.Source.NATIVE_MEDIA) {
+            sourceNote = "\nNote: native media capture — request metadata only; "
+                    + "response status/headers are not exposed by WebView";
+        } else if (entry.source == InspectorLog.Source.PROXY) {
+            sourceNote = entry.proxyTunnel
+                    ? "\nNote: HTTPS CONNECT tunnel — TLS headers/body inside "
+                    + "the tunnel are not visible to the local proxy"
+                    : "\nNote: metadata observed by the local HTTP proxy; "
+                    + "response bodies are not stored";
+        }
+        boolean sizeKnown = entry.responseSize >= 0
+                || entry.responseBody != null;
+        String sizeLine = sizeKnown
+                ? InspectorLogic.formatSize(InspectorTools.sizeOf(entry))
+                : (entry.source == InspectorLog.Source.PROXY
+                        || entry.source == InspectorLog.Source.NATIVE_MEDIA)
+                        ? "not captured (metadata only)" : "0 B";
         root.addView(monoText("URL: " + entry.url
                 + "\nMethod: " + entry.method
-                + "\nStatus: " + (entry.status > 0 ? entry.status
-                : entry.status == 0 ? "error" : "— (not exposed by WebView)")
+                + "\nStatus: " + statusText
                                 + "\nCapture: " + entry.captureLabel()
                 + "\nFrame: " + entry.frameLabel()
-                + (entry.source == InspectorLog.Source.INTERCEPT
-                ? "\nNote: native WebView intercept — response body and "
-                + "status are not exposed by WebView" : "")
+                + sourceNote
                 + "\nType: " + entry.classification.label
                 + (entry.contentType != null
                 ? "\nContent-Type: " + entry.contentType : "")
-                + "\nResponse size: "
-                + InspectorLogic.formatSize(InspectorTools.sizeOf(entry))
+                + "\nResponse size: " + sizeLine
                 + (entry.contentLength >= 0 ? " (Content-Length "
                 + InspectorLogic.formatSize(entry.contentLength) + ")" : "")
                 + (entry.truncated ? " · stored truncated at 512 KB" : "")));
@@ -656,8 +680,16 @@ final class NetworkInspectorController {
                     : revealed[0] ? entry.requestHeaders
                     : InspectorTools.maskHeaders(entry.requestHeaders)));
             headersBox.addView(sectionTitle("Response headers"));
+            String noResponseHeaders = entry.source == InspectorLog.Source.NATIVE_MEDIA
+                    ? "(not exposed by WebView for native media capture)"
+                    : entry.source == InspectorLog.Source.PROXY
+                    ? (entry.proxyTunnel
+                    ? "(not visible inside opaque CONNECT tunnel)"
+                    : "(none captured by local proxy)")
+                    : "(not exposed by WebView for this request)";
             headersBox.addView(monoText(entry.responseHeaders == null
-                    ? "(not exposed by WebView for this request)"
+                    || entry.responseHeaders.isEmpty()
+                    ? noResponseHeaders
                     : revealed[0] ? entry.responseHeaders
                     : InspectorTools.maskHeaders(entry.responseHeaders)));
         };
@@ -1894,10 +1926,12 @@ final class NetworkInspectorController {
             holder.badge.setText(entry.badge());
             badgeColors(holder.badge, badgeColor(entry.badge()));
             long size = InspectorTools.sizeOf(entry);
+            boolean sizeKnown = entry.responseSize >= 0
+                    || entry.responseBody != null;
             holder.meta.setText(entry.captureLabel() + " · "
                     + InspectorTools.hostOf(entry.url)
                     + " · " + timeText(entry.timeMillis)
-                    + " · " + InspectorLogic.formatSize(size)
+                    + " · " + (sizeKnown ? InspectorLogic.formatSize(size) : "—")
                     + " · " + InspectorTools.formatDuration(entry.durationMs)
                     + (entry.error != null ? " · " + entry.error : ""));
             boolean isCompareA = compareA != null && compareA.seq == entry.seq;

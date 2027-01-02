@@ -201,6 +201,28 @@ final class SettingsExtras {
         addSwitchRow(group, R.string.stealth_mode, R.string.stealth_summary,
                 StealthMode.isEnabled(), host::setStealthMode);
 
+        // Dual media capture + optional loopback proxy + Network Inspector.
+        addSwitchRow(group, R.string.native_media_capture,
+                R.string.native_media_capture_summary,
+                settings.isNativeMediaCaptureEnabled(),
+                host::setNativeMediaCaptureEnabled);
+        addSwitchRow(group, R.string.local_proxy,
+                R.string.local_proxy_summary,
+                settings.isLocalProxyEnabled(),
+                host::setLocalProxyEnabled);
+        addNavRow(group, R.string.local_proxy_status,
+                host.localProxyStatusText(), v -> Toast.makeText(host,
+                        host.localProxyStatusText(), Toast.LENGTH_LONG).show());
+        addSwitchRow(group, R.string.network_inspector_setting,
+                R.string.network_inspector_setting_summary,
+                settings.isNetworkInspectorEnabled(),
+                host::setNetworkInspectorEnabled);
+        addNavRow(group, R.string.clear_captured_data,
+                host.getString(R.string.clear_captured_data_summary), v -> {
+                    dialog.dismiss();
+                    host.clearCapturedData();
+                });
+
         // Downloads: folder by type, schedule, speed limit.
         FastDownloadManager downloads = FastDownloadManager.get(host);
         addSwitchRow(group, R.string.download_folder_by_type, null,

@@ -142,7 +142,7 @@ final class MenuController {
             if (tab != null && tab.sniffer != null) {
                 tab.captureEnabled = !tab.sniffer.isEnabled();
                 tab.sniffer.setEnabled(tab.captureEnabled);
-                host.updateMediaButton(tab.sniffer.groupedSize());
+                host.updateMediaButton(host.mediaCountForTab(tab));
             }
         }));
         tools.add(new MenuGlassSpec(R.drawable.ic_lucide_file_code,

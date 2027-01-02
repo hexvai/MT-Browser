@@ -484,7 +484,8 @@ final class TabManager {
 
         Tab tab = host.tabs.get(index);
         host.mediaSniffer = tab.sniffer;
-        host.updateMediaButton(tab.sniffer == null ? 0 : tab.sniffer.groupedSize());
+        host.ensureTabCapture(tab);
+        host.updateMediaButton(host.mediaCountForTab(tab));
         host.urlBar.clearFocus();
         host.urlBar.setText(tab.start || tab.url == null ? "" : tab.url);
         host.browserController.updateGoButton();
@@ -573,6 +574,7 @@ final class TabManager {
         } else {
             tab.sniffer = host.createSniffer(tab);
         }
+        host.ensureTabCapture(tab);
         host.webViewFactory.installScriptlets(tab);
         host.webContainer.addView(wv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -696,6 +698,15 @@ final class TabManager {
             tab.sniffer.release();
             tab.sniffer = null;
         }
+        if (tab.nativeCapture != null) {
+            tab.nativeCapture.release();
+            tab.nativeCapture = null;
+        }
+        if (tab.mediaRepository != null) {
+            tab.mediaRepository.release();
+            tab.mediaRepository = null;
+        }
+        tab.inspector.clearAll();
         tab.resources.clear();
         tab.preview = null;
         tab.previewUnavailable = false;

@@ -29,6 +29,12 @@ final class Tab {
     /** GM write-back bridge bound to this tab's current WebView. */
     UserScriptBridge userScriptBridge;
     MediaSniffer sniffer;
+    /** Independent metadata-only native media capture for this tab. */
+    NativeMediaCapture nativeCapture;
+    /** Per-tab merged media repository (Existing + Native + Proxy). */
+    MediaRepository mediaRepository;
+    /** Wall-clock start of the current top-level navigation (stale proxy drop). */
+    volatile long pageCaptureStartedAt;
     /**
      * Per-tab Capture audio/video choice, remembered across a Stealth Mode
      * suspension so turning stealth off restores it instead of forcing

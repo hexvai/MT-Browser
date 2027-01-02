@@ -143,10 +143,19 @@ final class MediaSheetController {
             return null;
         }
         final MediaSniffer sniffer = tab.sniffer;
+        final MediaRepository repo = tab.mediaRepository;
+        if (repo != null) {
+            repo.syncExisting();
+        }
         final List<MediaItem> items = sniffer.getItems();
         final List<MediaSniffer.ClearKeyEntry> keys = sniffer.getClearKeyEntries();
         final List<MediaSniffer.ClearKeyEntry> usableKeys = completeKeys(keys);
-        if (items.isEmpty() && usableKeys.isEmpty()) {
+        final List<MediaRepository.Entry> repoExtras = repo == null
+                ? new ArrayList<>() : repo.extraEntries();
+        final List<MediaRepository.SegmentInfo> repoSegments = repo == null
+                ? new ArrayList<>() : repo.segmentAggregatesSnapshot();
+        if (items.isEmpty() && usableKeys.isEmpty()
+                && repoExtras.isEmpty() && repoSegments.isEmpty()) {
             return null;
         }
 
@@ -197,10 +206,15 @@ final class MediaSheetController {
         }
         ClearKeyMatcher.Result keyMatch = ClearKeyMatcher.match(groupInfos, keyInfos);
         titleView.setText(host.getString(R.string.media_title,
-                groupList.size() + keyMatch.unmatched.size()));
+                groupList.size() + keyMatch.unmatched.size()
+                        + repoExtras.size() + repoSegments.size()));
 
         clearAllBtn.setOnClickListener(v -> {
             sniffer.reset();
+            if (repo != null) {
+                repo.clear();
+            }
+            tab.mediaCount = 0;
             close.run();
             host.updateMediaButton(0);
         });
@@ -293,7 +307,18 @@ final class MediaSheetController {
             Runnable refreshMeta = () -> {
                 defaultItem[0] = pickDefaultVersion(versions, sniffer);
                 mediaType.setText(defaultItem[0].type);
-                mediaMeta.setText(groupMetaLine(versions, sniffer));
+                String meta = groupMetaLine(versions, sniffer);
+                if (repo != null) {
+                    String source = repo.sourceLabelForUrls(versions);
+                    if (!source.isEmpty()) {
+                        meta = source + " \u00B7 " + meta;
+                    }
+                    String seg = repo.segmentSummaryForVersions(versions);
+                    if (!seg.isEmpty()) {
+                        meta = meta + " \u00B7 " + seg;
+                    }
+                }
+                mediaMeta.setText(meta);
                 mediaMeta.setVisibility(View.VISIBLE);
             };
             refreshMeta.run();
@@ -406,11 +431,17 @@ final class MediaSheetController {
             cardParent.addView(itemView);
         }
 
+        if (repo != null) {
+            appendRepositoryExtras(mediaList, repo, repoExtras, dialog, sheetOpen);
+            appendRepositorySegments(mediaList, repo, repoSegments);
+        }
+
         // Refresh if a ClearKey arrives, an .mpd is detected, or background
-        // MPD parsing prunes segment items while the surface is open
-        // (coalesced poll; ordinary captures do not rebuild the list).
+        // MPD parsing prunes segment items while the surface is open, or a
+        // Native/Proxy metadata item/segment count changes (coalesced poll).
         final String keySignature = keySignature(keys)
                 + "#" + sniffer.dashDisplayVersion();
+        final int repoVersion = repo == null ? -1 : repo.version();
         final android.os.Handler pollHandler =
                 new android.os.Handler(android.os.Looper.getMainLooper());
         Runnable poll = new Runnable() {
@@ -419,7 +450,8 @@ final class MediaSheetController {
                     return;
                 }
                 if (!(keySignature(sniffer.getClearKeyEntries())
-                        + "#" + sniffer.dashDisplayVersion()).equals(keySignature)) {
+                        + "#" + sniffer.dashDisplayVersion()).equals(keySignature)
+                        || (repo != null && repo.version() != repoVersion)) {
                     refresh.run();
                     return;
                 }
@@ -428,6 +460,128 @@ final class MediaSheetController {
         };
         pollHandler.postDelayed(poll, 1500L);
         return content;
+    }
+
+    /** Appends playable Native/Proxy entries not already represented by a sniffer group. */
+    private void appendRepositoryExtras(@NonNull LinearLayout parent,
+                                        @NonNull MediaRepository repo,
+                                        @NonNull List<MediaRepository.Entry> extras,
+                                        @Nullable android.app.Dialog dialog,
+                                        @NonNull boolean[] sheetOpen) {
+        for (MediaRepository.Entry entry : extras) {
+            final MediaItem media = MediaRepository.toMediaItem(entry);
+            if (media == null) {
+                continue;
+            }
+            View itemView = host.getLayoutInflater().inflate(
+                    R.layout.item_media, parent, false);
+            TextView mediaType = itemView.findViewById(R.id.mediaType);
+            TextView mediaTitle = itemView.findViewById(android.R.id.text1);
+            TextView mediaUrl = itemView.findViewById(android.R.id.text2);
+            TextView mediaMeta = itemView.findViewById(R.id.mediaMeta);
+            TextView drmIndicator = itemView.findViewById(R.id.mediaDrmIndicator);
+            ImageButton downloadBtn = itemView.findViewById(R.id.mediaDownloadBtn);
+            ImageButton playBtn = itemView.findViewById(R.id.mediaPlayBtn);
+            ImageButton copyBtn = itemView.findViewById(R.id.mediaCopyBtn);
+
+            mediaType.setText(MediaRepository.shortTypeLabel(entry.type));
+            mediaTitle.setText(mediaName(entry.url));
+            mediaUrl.setText(shortUrl(InspectorTools.maskUrlForList(entry.url)));
+            String source = repo.sourceLabelForEntry(entry);
+            String details = MediaRepository.metadataLine(entry);
+            StringBuilder meta = new StringBuilder();
+            if (source != null && !source.isEmpty()) {
+                meta.append(source);
+            }
+            if (details != null && !details.isEmpty()) {
+                if (meta.length() > 0) meta.append(" \u00B7 ");
+                meta.append(details);
+            }
+            mediaMeta.setText(meta.toString());
+            mediaMeta.setVisibility(View.VISIBLE);
+            drmIndicator.setVisibility(View.GONE);
+
+            final MediaDownloadRow downloadRow = new MediaDownloadRow(
+                    media.url, downloadBtn, mediaUrl, mediaUrl.getText().toString());
+            FastDownloadManager.Task active = findActiveMediaTask(media.url);
+            if (active != null) {
+                downloadRow.itemUrl = media.url;
+                downloadRow.taskId = active.id;
+                mediaDownloadRows.put(media.url, downloadRow);
+                applyMediaTaskState(downloadRow, active);
+            }
+            downloadBtn.setOnClickListener(v -> {
+                downloadRow.itemUrl = media.url;
+                downloadRow.taskId = null;
+                downloadRow.terminalShown = false;
+                mediaDownloadRows.put(media.url, downloadRow);
+                if (host.permissionManager.needsLegacyStoragePermission()) {
+                    pendingMediaDownload = media;
+                    host.permissionManager.requestLegacyStoragePermission();
+                    return;
+                }
+                startMediaDownload(media, downloadRow);
+            });
+            playBtn.setOnClickListener(v -> playMedia(media, dialog));
+            copyBtn.setOnClickListener(v -> host.copyToClipboard(media.url));
+            itemView.setOnClickListener(v -> playMedia(media, dialog));
+            itemView.setOnLongClickListener(v -> {
+                host.copyToClipboard(media.url);
+                return true;
+            });
+            parent.addView(itemView);
+        }
+    }
+
+    /** Bounded segment summary cards: counts per stream, never one card per segment. */
+    private void appendRepositorySegments(@NonNull LinearLayout parent,
+                                          @NonNull MediaRepository repo,
+                                          @NonNull List<MediaRepository.SegmentInfo> segments) {
+        for (final MediaRepository.SegmentInfo info : segments) {
+            final boolean ts = NativeMediaClassifier.FORMAT_TS_SEGMENT.equals(info.format);
+            View itemView = host.getLayoutInflater().inflate(
+                    R.layout.item_media, parent, false);
+            TextView mediaType = itemView.findViewById(R.id.mediaType);
+            TextView mediaTitle = itemView.findViewById(android.R.id.text1);
+            TextView mediaUrl = itemView.findViewById(android.R.id.text2);
+            TextView mediaMeta = itemView.findViewById(R.id.mediaMeta);
+            TextView drmIndicator = itemView.findViewById(R.id.mediaDrmIndicator);
+            ImageButton downloadBtn = itemView.findViewById(R.id.mediaDownloadBtn);
+            ImageButton playBtn = itemView.findViewById(R.id.mediaPlayBtn);
+            ImageButton copyBtn = itemView.findViewById(R.id.mediaCopyBtn);
+
+            mediaType.setText(ts ? "TS" : "M4S");
+            String countLabel = host.getString(ts
+                    ? R.string.media_segment_ts : R.string.media_segment_m4s,
+                    info.count);
+            mediaTitle.setText(countLabel);
+            mediaUrl.setText(shortUrl(InspectorTools.maskUrlForList(info.streamKey)));
+            String source = MediaRepository.labelForMask(info.sourceMask);
+            StringBuilder meta = new StringBuilder();
+            if (!source.isEmpty()) meta.append(source).append(" \u00B7 ");
+            meta.append(ts ? "TS Segment" : "DASH Segment")
+                    .append(" \u00B7 ").append(countLabel);
+            final String sample = info.sampleUrl();
+            if (sample != null && !sample.isEmpty()) {
+                meta.append(" \u00B7 sample: ")
+                        .append(shortUrl(InspectorTools.maskUrlForList(sample)));
+            }
+            mediaMeta.setText(meta.toString());
+            mediaMeta.setVisibility(View.VISIBLE);
+            drmIndicator.setVisibility(View.GONE);
+            playBtn.setVisibility(View.GONE);
+            downloadBtn.setVisibility(View.GONE);
+            copyBtn.setOnClickListener(v -> host.copyToClipboard(
+                    sample != null && !sample.isEmpty() ? sample : info.streamKey));
+            itemView.setOnClickListener(v -> host.copyToClipboard(
+                    sample != null && !sample.isEmpty() ? sample : info.streamKey));
+            itemView.setOnLongClickListener(v -> {
+                host.copyToClipboard(
+                        sample != null && !sample.isEmpty() ? sample : info.streamKey);
+                return true;
+            });
+            parent.addView(itemView);
+        }
     }
 
     private android.widget.Button copyButton(int labelRes, View.OnClickListener click) {

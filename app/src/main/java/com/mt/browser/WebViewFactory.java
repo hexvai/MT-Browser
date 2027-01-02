@@ -204,6 +204,7 @@ final class WebViewFactory {
                 if (tab != null && request.isForMainFrame()) {
                     // Main-frame request in flight, redirects included: this is
                     // the URL an SSL error must match to count as a page failure.
+                    tab.pageCaptureStartedAt = System.currentTimeMillis();
                     tab.mainPageUrl = request.getUrl().toString();
                     // Cache the host once per navigation instead of parsing tab.url for
                     // every subresource request on host page.
@@ -214,6 +215,13 @@ final class WebViewFactory {
                     // and resource recording are not gated by it.
                     tab.inspector.newSession(request.getUrl().toString(),
                             System.currentTimeMillis());
+                    if (tab.mediaRepository != null) {
+                        tab.mediaRepository.onMainFrame();
+                    }
+                    if (tab.nativeCapture != null) {
+                        tab.nativeCapture.onMainFrameRequest(
+                                request.getUrl().toString());
+                    }
                     host.browserController.notifyBlockedCountChanged();
                     if (tab.sniffer != null
                             && StealthMode.shouldRecordMediaRequests(
@@ -223,6 +231,8 @@ final class WebViewFactory {
                         tab.sniffer.onMainFrameRequest(request.getUrl(),
                                 request.getRequestHeaders());
                     }
+                    // Refresh the merged badge after both stores were reset.
+                    host.onCapturedMediaChanged(tab);
                 }
                 WebResourceResponse replaced = host.adBlocker == null ? null
                         : host.adBlocker.intercept(request.getUrl().toString(),
@@ -245,6 +255,14 @@ final class WebViewFactory {
                         && StealthMode.shouldRecordMediaRequests(
                                 StealthMode.isEnabled())) {
                     tab.sniffer.onRequest(request.getUrl(), request.getRequestHeaders());
+                }
+                if (tab != null && tab.nativeCapture != null
+                        && host.browserSettings.isNativeMediaCaptureEnabled()
+                        && StealthMode.shouldRecordMediaRequests(
+                                StealthMode.isEnabled())) {
+                    // Independent metadata-only capture: no JS hooks involved.
+                    tab.nativeCapture.onRequest(request.getUrl().toString(),
+                            request.getMethod(), request.getRequestHeaders());
                 }
                 return super.shouldInterceptRequest(view, request);
             }
@@ -440,6 +458,7 @@ final class WebViewFactory {
                 } else {
                     tab.sniffer = host.createSniffer(tab);
                 }
+                host.ensureTabCapture(tab);
                 installScriptlets(tab);
                 if (tab.desktopSite) {
                     host.browserController.setDesktopSite(tab, true);
@@ -456,7 +475,7 @@ final class WebViewFactory {
                 if (index == host.activeTabIndex) {
                     host.webView = newWebView;
                     host.mediaSniffer = tab.sniffer;
-                    host.updateMediaButton(tab.sniffer == null ? 0 : tab.sniffer.groupedSize());
+                    host.updateMediaButton(host.mediaCountForTab(tab));
                     host.browserController.applyStartScreen(tab);
                 }
 
@@ -837,6 +856,13 @@ final class WebViewFactory {
                     // ClearKey entries are cleared.
                     tab.sniffer.reset();
                 }
+                if (tab.nativeCapture != null) {
+                    tab.nativeCapture.setEnabled(false);
+                    tab.nativeCapture.clear();
+                }
+                if (tab.mediaRepository != null) {
+                    tab.mediaRepository.clear();
+                }
                 tab.mediaCount = 0;
                 if (bridge != null) {
                     bridge.detachMedia();
@@ -854,6 +880,10 @@ final class WebViewFactory {
             } else {
                 if (tab.sniffer != null) {
                     tab.sniffer.setEnabled(tab.captureEnabled);
+                }
+                if (tab.nativeCapture != null) {
+                    tab.nativeCapture.setEnabled(
+                            host.browserSettings.isNativeMediaCaptureEnabled());
                 }
                 if (wv != null) {
                     registerHookScript(wv, false);
@@ -916,7 +946,8 @@ final class WebViewFactory {
                 || "empty".equalsIgnoreCase(secFetchDest == null ? "" : secFetchDest)
                 || (accept != null && accept.toLowerCase(java.util.Locale.ROOT)
                         .contains("application/json"));
-        if (apiLike && !blocked) {
+        if (apiLike && !blocked
+                && host.browserSettings.isNetworkInspectorEnabled()) {
             StringBuilder formatted = new StringBuilder();
             if (headers != null) {
                 for (java.util.Map.Entry<String, String> header : headers.entrySet()) {

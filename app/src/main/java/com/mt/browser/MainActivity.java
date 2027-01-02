@@ -112,6 +112,8 @@ public class MainActivity extends AppCompatActivity {
     final WebViewFactory webViewFactory = new WebViewFactory(this);
     final TabManager tabManager = new TabManager(this);
     final BrowserController browserController = new BrowserController(this);
+    /** Optional loopback HTTP proxy engine (process-scoped; no VPN). */
+    private static LocalProxyEngine localProxyEngine;
     private final ActivityResultLauncher<Intent> fileChooserLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
             result -> permissionManager.onFileChooserResult(result));
@@ -285,6 +287,17 @@ public class MainActivity extends AppCompatActivity {
         historyStore = new HistoryStore(this);
         faviconLoader = new FaviconLoader(this);
         browserController.attachMediaDownloads();
+        if (localProxyEngine == null) {
+            localProxyEngine = new LocalProxyEngine();
+        }
+        // Apply the persisted toggle before attaching listeners so an
+        // unsupported WebView provider reports its status in Settings without
+        // prompting a Toast on every launch.
+        localProxyEngine.init(null, null);
+        if (browserSettings.isLocalProxyEnabled()) {
+            localProxyEngine.setEnabled(true);
+        }
+        localProxyEngine.init(this::onProxyEvent, this::onProxyStatusChanged);
 
         btnGo = findViewById(R.id.btnGo);
         btnBookmark = findViewById(R.id.btnBookmark);
@@ -485,9 +498,16 @@ public class MainActivity extends AppCompatActivity {
             };
         }
         MediaSniffer sniffer = new MediaSniffer(count -> {
-            tab.mediaCount = count;
+            MediaRepository repo = tab.mediaRepository;
+            final int merged = repo == null ? count : repo.totalDisplayCount();
+            tab.mediaCount = merged;
             if (tab == getActiveTab()) {
-                runOnUiThread(() -> updateMediaButton(count));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()
+                            && tab == getActiveTab()) {
+                        updateMediaButton(merged);
+                    }
+                });
             }
         }, cookieProvider);
         if (StealthMode.isEnabled()) {
@@ -507,7 +527,247 @@ public class MainActivity extends AppCompatActivity {
             ((MediaBridge) bridge).setResourceLog(tab.resources);
             ((MediaBridge) bridge).setInspectorLog(tab.inspector);
         }
+        attachTabCapture(tab, sniffer);
         return sniffer;
+    }
+
+    // --------------------------------------------------------- media capture
+
+    /** Creates/attaches the per-tab native capture engine and repository. */
+    private void attachTabCapture(@NonNull final Tab tab,
+                                  @NonNull MediaSniffer sniffer) {
+        tab.inspector.recordingEnabled = browserSettings.isNetworkInspectorEnabled();
+        if (tab.nativeCapture == null) {
+            tab.nativeCapture = new NativeMediaCapture();
+        }
+        if (tab.mediaRepository == null || tab.mediaRepository.sniffer() != sniffer) {
+            tab.mediaRepository = new MediaRepository(sniffer);
+        } else {
+            tab.mediaRepository.syncExisting();
+        }
+        final NativeMediaCapture capture = tab.nativeCapture;
+        final MediaRepository repo = tab.mediaRepository;
+        repo.attachNative(capture);
+        capture.setListener(item -> {
+            if (item == null) {
+                return;
+            }
+            MediaRepository current = tab.mediaRepository;
+            if (current != null) {
+                current.recordNative(item);
+            }
+            InspectorLog log = tab.inspector;
+            if (log != null && !item.segment) {
+                log.addNativeMediaCapture(item);
+            }
+            if (!item.segment) {
+                onCapturedMediaChanged(tab);
+            }
+        });
+        capture.setEnabled(browserSettings.isNativeMediaCaptureEnabled()
+                && !StealthMode.isEnabled());
+    }
+
+    /** Ensures a tab that already has a sniffer also has capture/repository. */
+    void ensureTabCapture(@Nullable Tab tab) {
+        if (tab == null) {
+            return;
+        }
+        tab.inspector.recordingEnabled = browserSettings.isNetworkInspectorEnabled();
+        if (tab.sniffer != null) {
+            attachTabCapture(tab, tab.sniffer);
+        }
+    }
+
+    /** Merged media count for the floating badge / Media sheet. */
+    int mediaCountForTab(@NonNull Tab tab) {
+        MediaRepository repo = tab.mediaRepository;
+        if (repo != null) {
+            return repo.totalDisplayCount();
+        }
+        return tab.sniffer == null ? 0 : tab.sniffer.groupedSize();
+    }
+
+    /** Coalesced UI refresh after Native/Proxy events (safe off UI thread). */
+    void onCapturedMediaChanged(@NonNull final Tab tab) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (!tabs.contains(tab) || tab.mediaRepository == null) {
+                return;
+            }
+            int count = mediaCountForTab(tab);
+            tab.mediaCount = count;
+            if (tab == getActiveTab()) {
+                updateMediaButton(count);
+            }
+        });
+    }
+
+    void setNativeMediaCaptureEnabled(boolean enabled) {
+        browserSettings.setNativeMediaCaptureEnabled(enabled);
+        boolean active = enabled && !StealthMode.isEnabled();
+        for (Tab tab : new ArrayList<>(tabs)) {
+            if (tab.nativeCapture != null) {
+                tab.nativeCapture.setEnabled(active);
+            }
+        }
+    }
+
+    void setLocalProxyEnabled(boolean enabled) {
+        browserSettings.setLocalProxyEnabled(enabled);
+        if (localProxyEngine == null) {
+            localProxyEngine = new LocalProxyEngine();
+        }
+        localProxyEngine.init(this::onProxyEvent, this::onProxyStatusChanged);
+        localProxyEngine.setEnabled(enabled);
+    }
+
+    void setNetworkInspectorEnabled(boolean enabled) {
+        browserSettings.setNetworkInspectorEnabled(enabled);
+        for (Tab tab : new ArrayList<>(tabs)) {
+            tab.inspector.recordingEnabled = enabled;
+        }
+    }
+
+    @NonNull
+    String localProxyStatusText() {
+        return localProxyEngine == null
+                ? getString(R.string.local_proxy_off)
+                : localProxyEngine.statusText();
+    }
+
+    /** Clears captured media, segments and Network Inspector data on all tabs. */
+    void clearCapturedData() {
+        for (Tab tab : new ArrayList<>(tabs)) {
+            if (tab.sniffer != null) {
+                tab.sniffer.reset();
+            }
+            if (tab.nativeCapture != null) {
+                tab.nativeCapture.clear();
+            }
+            if (tab.mediaRepository != null) {
+                tab.mediaRepository.clear();
+            }
+            tab.inspector.clearAll();
+            tab.mediaCount = 0;
+        }
+        updateMediaButton(0);
+        Toast.makeText(this, R.string.clear_captured_data_done,
+                Toast.LENGTH_SHORT).show();
+    }
+
+    private void onProxyStatusChanged(@NonNull LocalProxyEngine.Status status) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (status.state == LocalProxyEngine.State.ERROR
+                || status.state == LocalProxyEngine.State.UNSUPPORTED) {
+            Toast.makeText(this, status.message, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void onProxyEvent(@NonNull final ProxyRequest request,
+                              @NonNull final ProxyResponse response) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            routeProxyEvent(request, response);
+        });
+    }
+
+    private void routeProxyEvent(@NonNull ProxyRequest request,
+                                 @NonNull ProxyResponse response) {
+        Tab tab = findTabForProxy(request);
+        if (tab == null) {
+            return;
+        }
+        if (request.timestampMillis > 0
+                && request.timestampMillis < tab.pageCaptureStartedAt) {
+            // In-flight request from the previous page: do not attribute it
+            // to the newly navigated page.
+            return;
+        }
+        MediaRepository repo = tab.mediaRepository;
+        if (repo != null) {
+            repo.recordProxy(request, response);
+        }
+        if (tab.inspector.recordingEnabled) {
+            tab.inspector.addProxyCapture(request, response);
+        }
+        String format = NativeMediaClassifier.classifyUrl(request.url);
+        if (format.isEmpty() && !response.tunneled) {
+            format = NativeMediaClassifier.classifyContentType(response.contentType);
+        }
+        if (NativeMediaClassifier.isPlayable(format)) {
+            int count = mediaCountForTab(tab);
+            tab.mediaCount = count;
+            if (tab == getActiveTab()) {
+                updateMediaButton(count);
+            }
+        }
+    }
+
+    @Nullable
+    private Tab findTabForProxy(@NonNull ProxyRequest request) {
+        String refererHost = hostOfUrl(request.header("Referer"));
+        String requestHost = request.host == null
+                ? "" : request.host.toLowerCase(Locale.ROOT);
+        Tab active = getActiveTab();
+        if (!refererHost.isEmpty()) {
+            if (active != null && tabMatchesHost(active, refererHost)) {
+                return active;
+            }
+            for (Tab tab : tabs) {
+                if (tabMatchesHost(tab, refererHost)) {
+                    return tab;
+                }
+            }
+        }
+        if (!requestHost.isEmpty()) {
+            if (active != null && tabMatchesHost(active, requestHost)) {
+                return active;
+            }
+            for (Tab tab : tabs) {
+                if (tabMatchesHost(tab, requestHost)) {
+                    return tab;
+                }
+            }
+        }
+        return active;
+    }
+
+    private static boolean tabMatchesHost(@NonNull Tab tab,
+                                          @NonNull String hostLower) {
+        String pageHost = tab.pageHost == null ? ""
+                : tab.pageHost.toLowerCase(Locale.ROOT);
+        if (!pageHost.isEmpty() && pageHost.equals(hostLower)) {
+            return true;
+        }
+        String urlHost = hostOfUrl(tab.url);
+        if (!urlHost.isEmpty() && urlHost.equals(hostLower)) {
+            return true;
+        }
+        String mainHost = hostOfUrl(tab.mainPageUrl);
+        return !mainHost.isEmpty() && mainHost.equals(hostLower);
+    }
+
+    @NonNull
+    private static String hostOfUrl(@Nullable String url) {
+        if (url == null || url.isEmpty()) {
+            return "";
+        }
+        try {
+            String host = Uri.parse(url).getHost();
+            return host == null ? "" : host.toLowerCase(Locale.ROOT);
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
 
@@ -770,6 +1030,10 @@ public class MainActivity extends AppCompatActivity {
         browserSettings.applyThemeMode();
         applyCookieSettings();
         tabManager.swapTabsForProfileSwitch();
+        if (localProxyEngine != null) {
+            localProxyEngine.init(this::onProxyEvent, this::onProxyStatusChanged);
+            localProxyEngine.setEnabled(browserSettings.isLocalProxyEnabled());
+        }
         applyHomeCustomize();
         updateIncognitoChip();
         BrowserProfiles.Profile profile = BrowserProfiles.byId(this, profileId);
@@ -854,6 +1118,14 @@ public class MainActivity extends AppCompatActivity {
         }
         browserController.detachMediaDownloads();
         tabManager.releaseAllTabs();
+        if (localProxyEngine != null) {
+            if (isFinishing() || !isChangingConfigurations()) {
+                localProxyEngine.shutdown();
+                localProxyEngine = null;
+            } else {
+                localProxyEngine.detachListeners();
+            }
+        }
         super.onDestroy();
     }
 }
