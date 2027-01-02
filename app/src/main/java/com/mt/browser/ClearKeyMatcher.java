@@ -40,6 +40,11 @@ final class ClearKeyMatcher {
         Result result = new Result();
         Set<String> seen = new LinkedHashSet<>();
         for (KeyInfo key : keys) {
+            // KID-only placeholders are not usable keys and must never surface
+            // as an unmatched/stale key row next to a captured key pair.
+            if (key == null || key.key == null || key.key.isEmpty()) {
+                continue;
+            }
             if (!seen.add(key.line().toLowerCase(Locale.ROOT))) {
                 continue;
             }

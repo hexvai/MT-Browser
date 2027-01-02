@@ -95,6 +95,26 @@ public class V113HelpersTest {
         assertEquals("bb:k2", ClearKeyMatcher.keyLines(result.byGroup.get(1)));
     }
 
+    @Test public void clearKeyMatcherSkipsKeylessPlaceholders() {
+        ClearKeyMatcher.GroupInfo group = new ClearKeyMatcher.GroupInfo();
+        group.urls.add("https://cdn.example/cens.mpd");
+        ClearKeyMatcher.Result result = ClearKeyMatcher.match(
+                Collections.singletonList(group),
+                java.util.Arrays.asList(
+                        // A KID-only placeholder must not show up as "kid:".
+                        new ClearKeyMatcher.KeyInfo(
+                                "0865f9ed4580a4af3c117a339c44cdfe", "",
+                                "https://cdn.example/cens.mpd"),
+                        new ClearKeyMatcher.KeyInfo(
+                                "65f9ed4580a4af3c117a339c44cdfe3b",
+                                "3e7d40c4b2ca331fe48bd65acae439d7",
+                                "https://cdn.example/cens.mpd")));
+        assertEquals(1, result.byGroup.get(0).size());
+        assertEquals(0, result.unmatched.size());
+        assertEquals("65f9ed4580a4af3c117a339c44cdfe3b:3e7d40c4b2ca331fe48bd65acae439d7",
+                ClearKeyMatcher.keyLines(result.byGroup.get(0)));
+    }
+
     @Test public void blockStatsEstimate() {
         assertEquals(50_000L, BlockStats.estimateBytes("image"));
         assertTrue(BlockStats.formatBytes(2_000_000L).contains("MB"));

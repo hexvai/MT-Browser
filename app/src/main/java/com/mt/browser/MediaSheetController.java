@@ -145,7 +145,8 @@ final class MediaSheetController {
         final MediaSniffer sniffer = tab.sniffer;
         final List<MediaItem> items = sniffer.getItems();
         final List<MediaSniffer.ClearKeyEntry> keys = sniffer.getClearKeyEntries();
-        if (items.isEmpty() && keys.isEmpty()) {
+        final List<MediaSniffer.ClearKeyEntry> usableKeys = completeKeys(keys);
+        if (items.isEmpty() && usableKeys.isEmpty()) {
             return null;
         }
 
@@ -191,7 +192,7 @@ final class MediaSheetController {
             groupInfos.add(info);
         }
         List<ClearKeyMatcher.KeyInfo> keyInfos = new ArrayList<>();
-        for (MediaSniffer.ClearKeyEntry key : keys) {
+        for (MediaSniffer.ClearKeyEntry key : usableKeys) {
             keyInfos.add(new ClearKeyMatcher.KeyInfo(key.kid, key.key, key.mpd));
         }
         ClearKeyMatcher.Result keyMatch = ClearKeyMatcher.match(groupInfos, keyInfos);
@@ -371,7 +372,9 @@ final class MediaSheetController {
                 final String cardUrl = mpdUrl;
                 TextView urlLine = new TextView(host);
                 urlLine.setText(InspectorTools.maskUrlForList(cardUrl));
-                urlLine.setTextSize(12);
+                urlLine.setSingleLine(true);
+                urlLine.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+                urlLine.setTextSize(11.5f);
                 urlLine.setTextIsSelectable(true);
                 urlLine.setTextColor(host.resolveThemeColor(
                         com.google.android.material.R.attr.colorOnSurfaceVariant));
@@ -380,8 +383,10 @@ final class MediaSheetController {
                     TextView keyLine = new TextView(host);
                     keyLine.setText(key.line());
                     keyLine.setTypeface(android.graphics.Typeface.MONOSPACE);
-                    keyLine.setTextSize(12);
+                    keyLine.setTextSize(11.5f);
+                    keyLine.setLineSpacing(0f, 1.15f);
                     keyLine.setTextIsSelectable(true);
+                    keyLine.setPadding(0, host.dp(2), 0, host.dp(2));
                     keyLine.setTextColor(host.resolveThemeColor(
                             com.google.android.material.R.attr.colorOnSurface));
                     keySection.addView(keyLine);
@@ -435,9 +440,23 @@ final class MediaSheetController {
         return button;
     }
 
+    private static List<MediaSniffer.ClearKeyEntry> completeKeys(
+            List<MediaSniffer.ClearKeyEntry> keys) {
+        List<MediaSniffer.ClearKeyEntry> out = new ArrayList<>();
+        for (MediaSniffer.ClearKeyEntry key : keys) {
+            if (key != null && !key.key.isEmpty()) {
+                out.add(key);
+            }
+        }
+        return out;
+    }
+
     private static String keySignature(List<MediaSniffer.ClearKeyEntry> keys) {
         StringBuilder out = new StringBuilder();
         for (MediaSniffer.ClearKeyEntry key : keys) {
+            if (key.key.isEmpty()) {
+                continue;
+            }
             out.append(key.kid).append(':').append(key.key).append(';');
         }
         return out.toString();
